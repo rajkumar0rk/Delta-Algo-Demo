@@ -10,6 +10,7 @@ from bot import Bot
 from signals import BAR_SECONDS,signal,indicators,quantize_stop,size_contracts,trailing_points
 from options_paper import good_quote,paper_stats
 from preliq import pre_liq_buffer,pre_liq_stop,effective_stop,estimate_liquidation,stop_crossed
+from portfolio_margin import portfolio_synthetic_stop,portfolio_size_contracts
 
 class FuturesPaperBot(Bot):
     def __init__(self,cfg):
@@ -35,41 +36,51 @@ class FuturesPaperBot(Bot):
     def open_paper(self,s,last,mark):
         if self.db.get("paper_position"):return
         balance=float(self.db.get("paper_wallet",self.cfg.portfolio))
-        day=datetime.now(timezone.utc).astimezone(__import__("zoneinfo").ZoneInfo(
-            "Asia/Kolkata")).strftime("%Y-%m-%d")
-        d=self.db.get("paper_day")
-        if not d or d["day"]!=day:
-            d={"day":day,"start":balance,"entries":0}
-            self.db.set("paper_day",d)
-        if d["entries"]>=self.cfg.max_trades:return
-        if balance<=d["start"]-self.cfg.daily_loss_limit:return
         if abs(last-s["signal_close"])/s["signal_close"]>0.002:return
         side=s["side"]
         fill=self.quote["ask"] if side=="buy" else self.quote["bid"]
-        contracts=size_contracts(fill,self.value,self.cfg.margin,self.cfg.leverage)
+        contracts=(portfolio_size_contracts(fill,self.value,self.cfg.margin,
+                   self.cfg.leverage,getattr(self.cfg,"portfolio_shock_pct",1.0))
+                   if getattr(self.cfg,"margin_mode","isolated")=="portfolio"
+                   else size_contracts(fill,self.value,self.cfg.margin,self.cfg.leverage))
         contracts=min(contracts,int(self.quote["bid_size"]),int(self.quote["ask_size"]))
         if contracts<1:return
         qty=contracts*self.value
         notional=qty*fill
-        margin=notional/self.cfg.leverage
+        margin=(notional*max(.005,getattr(self.cfg,"portfolio_shock_pct",1.0)/100)
+                if getattr(self.cfg,"margin_mode","isolated")=="portfolio"
+                else notional/self.cfg.leverage)
         fee=notional*.0005*1.18
         if balance<margin+fee:return
         sign=1 if side=="buy" else -1
         stop=quantize_stop(fill-sign*s["stop_distance_points"],self.tick,side)
         maint=float(self.product.get("maintenance_margin",.25))/100
-        liq=estimate_liquidation(fill,side,self.cfg.leverage,
-                                 float(self.product.get("maintenance_margin",.25)))
+        portfolio_mode=getattr(self.cfg,"margin_mode","isolated")=="portfolio"
+        if portfolio_mode:
+            liq,_=portfolio_synthetic_stop(fill,qty,side,balance,self.tick,
+                    (float(getattr(self.cfg,"eth_preliq_buffer_usd",0.20)) if self.cfg.asset=="ETH"
+                     else float(getattr(self.cfg,"preliq_btc_points",1.0))),
+                    getattr(self.cfg,"portfolio_shock_pct",1.0))
+        else:
+            liq=estimate_liquidation(fill,side,self.cfg.leverage,
+                                     float(self.product.get("maintenance_margin",.25)))
         pre_stop=None
         buff=None
         if getattr(self.cfg,"preliq_enabled",True):
-            buff=pre_liq_buffer(self.cfg.asset,fill,self.tick,
+            buff=(float(getattr(self.cfg,"eth_preliq_buffer_usd",0.20))
+                  if self.cfg.asset=="ETH" else pre_liq_buffer("BTC",fill,self.tick,
                      getattr(self.cfg,"preliq_btc_points",1),
-                     getattr(self.cfg,"preliq_reference_btc_price",80000))
-            pre_stop=pre_liq_stop(side,liq,buff,self.tick)
-            try:stop=effective_stop(side,stop,pre_stop,fill)
-            except ValueError:
-                # Do not filter entry: immediate near-entry emergency stop instead.
-                stop=quantize_stop(fill-sign*self.tick,self.tick,side)
+                     getattr(self.cfg,"preliq_reference_btc_price",80000)))
+            if portfolio_mode:
+                liq,pre_stop=portfolio_synthetic_stop(fill,qty,side,balance,
+                    self.tick,buff,getattr(self.cfg,"portfolio_shock_pct",1.0))
+            else:
+                pre_stop=pre_liq_stop(side,liq,buff,self.tick)
+            if pre_stop is not None:
+                try:stop=effective_stop(side,stop,pre_stop,fill)
+                except ValueError:
+                    # Never add an entry-blocking filter; keep ATR protection.
+                    pass
         activation,distance=trailing_points(self.cfg.asset,fill)
         position={
             "asset":self.cfg.asset,"symbol":self.cfg.symbol,
@@ -89,7 +100,6 @@ class FuturesPaperBot(Bot):
             "entry_fee_gst_usd":fee,"margin_usd":margin,
             "liq_proxy":liq,"preliq_stop":pre_stop,
             "preliq_buffer":buff,"stop":stop})
-        d["entries"]+=1;self.db.set("paper_day",d)
 
     def close_paper(self,reason,mark):
         p=self.db.get("paper_position")
@@ -103,7 +113,10 @@ class FuturesPaperBot(Bot):
         liq_penalty=0
         if reason=="liquidation_proxy":
             liq_penalty=p["qty"]*fill*.0005*1.18
-            realized=max(-p["margin_usd"],gross-liq_penalty)
+            # In portfolio mode collateral is account-wide, not isolated $10.
+            loss_cap=(float(self.db.get("paper_wallet")) if getattr(
+                self.cfg,"margin_mode","isolated")=="portfolio" else p["margin_usd"])
+            realized=max(-loss_cap,gross-liq_penalty)
         else:
             realized=gross-fee
         net=realized-p["entry_fee_gst_usd"]
@@ -135,7 +148,8 @@ class FuturesPaperBot(Bot):
         p=self.db.get("paper_position")
         if not p:return
         sign=1 if p["side"]=="buy" else -1
-        crossed_liq=(mark<=p["liq_proxy"] if sign==1 else mark>=p["liq_proxy"])
+        crossed_liq=(p.get("liq_proxy") is not None and
+                    (mark<=p["liq_proxy"] if sign==1 else mark>=p["liq_proxy"]))
         if crossed_liq:
             self.close_paper("liquidation_proxy",mark)
             return
