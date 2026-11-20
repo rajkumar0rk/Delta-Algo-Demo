@@ -1,0 +1,96 @@
+name: Add BTC and ETH 1h options PAPER services on Oracle VPS
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/deploy-btc-eth-options-1h-sidecars.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify Python, installer, and every existing regression
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python -m pip install -r vps-btc-ema-st/requirements.txt
+          python -m compileall -q vps-btc-ema-st
+          bash -n deploy/install_options_1h_sidecars.sh
+          cd vps-btc-ema-st
+          MODE=demo TRADING_ENABLED=false DELTA_DEMO_API_KEY='' DELTA_DEMO_API_SECRET='' \
+            python -m pytest -q tests/
+      - name: Assert options cannot submit orders and current futures untouched
+        shell: bash
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          o=Path('vps-btc-ema-st/options_paper.py').read_text()
+          c=Path('vps-btc-ema-st/config.py').read_text()
+          deploy=Path('deploy/install_options_1h_sidecars.sh').read_text()
+          assert '.place_order(' not in o and '.cancel_order(' not in o
+          assert 'OPTIONS_TIMEFRAME' in c and 'options_timeframe' in o
+          assert 'delta-algo-demo@' in deploy and 'OPTIONS_1H_BOTH_PAPER_BOTS_VERIFIED' in deploy
+          assert 'systemctl --user stop' not in deploy
+          assert 'systemctl --user restart' not in deploy
+          print('Approved: two options paper-only sidecars; no restarts or order writes')
+          PY
+  deploy:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Deploy only two read-only hourly options paper services
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for value in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS"; do
+            [[ -n "$value" ]] || { echo "::error::Missing Oracle VPS secret"; exit 2; }
+          done
+          port="${VPS_PORT:-22}"
+          [[ "$port" =~ ^[0-9]+$ ]] || exit 2
+          KEY="$RUNNER_TEMP/options1h.key"
+          KNOWN="$RUNNER_TEMP/options1h.known"
+          umask 077
+          printf '%s\n' "$VPS_SSH_KEY" > "$KEY"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$KNOWN"
+          chmod 600 "$KEY" "$KNOWN"
+          trap 'rm -f "$KEY" "$KNOWN"' EXIT
+          HOST="$VPS_USER@$VPS_HOST"
+          OPTS=(-i "$KEY" -p "$port" -o StrictHostKeyChecking=yes
+                -o "UserKnownHostsFile=$KNOWN" -o IdentitiesOnly=yes
+                -o BatchMode=yes -o ConnectTimeout=15)
+          echo "Upload immutable, credential-free code. Never modify active release pointer."
+          ssh "${OPTS[@]}" "$HOST" "mkdir -p \$HOME/delta-algo-demo/releases/$GITHUB_SHA"
+          RSYNC_SSH="ssh -i $KEY -p $port -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$KNOWN -o IdentitiesOnly=yes -o BatchMode=yes"
+          rsync -az --delete -e "$RSYNC_SSH" \
+            --exclude='.git/' --exclude='.github/' --exclude='.venv/' \
+            --exclude='.env' --exclude='lane-env/' --exclude='state/' \
+            --exclude='__pycache__/' --exclude='.pytest_cache/' \
+            ./ "$HOST:delta-algo-demo/releases/$GITHUB_SHA/"
+          echo "Install and start ONLY BTC_options_1h and ETH_options_1h."
+          ssh "${OPTS[@]}" "$HOST" \
+            "bash \$HOME/delta-algo-demo/releases/$GITHUB_SHA/deploy/install_options_1h_sidecars.sh '$GITHUB_SHA'"
+          {
+            echo "## BTC and ETH 1-hour options PAPER"
+            echo "Both additional 1H options bots started with fresh paper heartbeats."
+            echo "Original seven services remained active. **Nine services total.**"
+            echo "Release pinned: `$GITHUB_SHA`."
+            echo "No real or Demo options exchange order writes."
+          } >> "$GITHUB_STEP_SUMMARY"
