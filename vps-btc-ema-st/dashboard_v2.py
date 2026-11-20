@@ -255,9 +255,24 @@ def _read_lane(lane,units,now):
             result["paper_equity_bid_usd"]=_clean(_get(conn,"paper_equity_bid_estimate"))
             result["starting_paper_wallet_usd"]=_clean(stats.get("starting_balance_usd") or 100)
             result["closed_equity_usd"]=_clean(stats.get("closed_equity_usd") if stats else cash)
-            result["closed_net_usd"]=_clean(stats.get("net_profit_usd") if stats else (
-                float(cash)-100.0 if cash is not None and position is None else None))
-            result["trades_count"]=_clean(stats.get("trades",0))
+            # Closed (realized) paper net must not depend on whether a trade
+            # is OPEN. In the earlier UI, BTC 15m displayed an em dash while
+            # showing 0 closed trades, because the missing paper_stats fallback
+            # returned None whenever paper_position existed. The cash wallet
+            # may already include entry fees, so cash - $100 is NOT an
+            # accurate closed P&L fallback either. Read completed trades only.
+            paper_totals=conn.execute(
+                "SELECT COUNT(*) AS trades, COALESCE(SUM(net_pnl_usd),0) AS net "
+                "FROM paper_trades").fetchone()
+            closed_count=int(paper_totals["trades"])
+            if stats.get("net_profit_usd") is not None:
+                realized=float(stats["net_profit_usd"])
+            elif cash is not None or stats:
+                realized=float(paper_totals["net"])
+            else:
+                realized=None
+            result["closed_net_usd"]=_clean(realized)
+            result["trades_count"]=closed_count
             result["profit_factor"]=_clean(stats.get("profit_factor"))
             result["drawdown_pct"]=_clean(stats.get("max_closed_equity_drawdown_pct"))
             winners=stats.get("winners")
