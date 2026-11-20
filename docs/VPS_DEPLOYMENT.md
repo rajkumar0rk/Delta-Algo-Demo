@@ -233,10 +233,13 @@ MODE=demo ASSET=BTC MARKET=futures TRADING_ENABLED=false .venv/bin/python app.py
 Doctor must display `EXCHANGE CONFIRMED MARGIN MODE portfolio`.
 If Delta rejects the read-only account-mode query or returns a different
 mode, **do not enable exchange orders**. The authenticated account-mode
-check requires /v2/users/trading_preferences and /v2/sub_accounts; some
-subaccount keys may not expose both endpoints, in which case the app refuses
-orders rather than guessing. Doctor does not prove true available risk margin,
-slippage or a guaranteed liquidation buffer.
+check uses the read-only /v2/users/trading_preferences and /v2/profile
+endpoints, verifies that their user IDs match, and checks the actual
+exchange-reported margin_mode. /v2/sub_accounts may legitimately be empty for
+the authenticated key; it is not used as the account-mode source. The app
+refuses orders if authenticated identity or reported margin mode cannot be
+verified. Doctor does not prove true available risk margin, slippage, or
+a guaranteed liquidation buffer.
 
 After verification only, set `PORTFOLIO_MARGIN_CONFIRMED=true` in
 `shared/.env` and choose **ONE** demo futures lane. Example ETH:
