@@ -1,0 +1,73 @@
+name: Read-only public HTTPS dashboard preflight (no bot changes)
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/audit-public-dashboard-ingress-20261120.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: demo-dashboard-public-https-preflight
+  cancel-in-progress: false
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - name: Inspect only dashboard listener, privilege and HTTP/S port conflicts
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for x in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS"; do
+            [[ -n "$x" ]] || { echo "Missing VPS secret or host"; exit 2; }
+          done
+          port="${VPS_PORT:-22}"
+          [[ "$port" =~ ^[0-9]+$ ]] || exit 2
+          umask 077
+          printf '%s\n' "$VPS_SSH_KEY" > "$RUNNER_TEMP/preflight.key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$RUNNER_TEMP/preflight.known"
+          chmod 600 "$RUNNER_TEMP/preflight.key" "$RUNNER_TEMP/preflight.known"
+          trap 'rm -f "$RUNNER_TEMP/preflight.key" "$RUNNER_TEMP/preflight.known"' EXIT
+          ssh -i "$RUNNER_TEMP/preflight.key" -p "$port" \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/preflight.known" \
+            -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=15 \
+            "$VPS_USER@$VPS_HOST" bash -s <<'REMOTE'
+          set -Eeuo pipefail
+          echo "PUBLIC_DASH_PREFLIGHT_BEGIN"
+          printf 'USER='; id -un
+          printf 'OS='; . /etc/os-release; echo "$PRETTY_NAME"
+          printf 'KERNEL='; uname -r
+          printf 'SUDO_NOPASS='
+          if sudo -n true 2>/dev/null; then echo yes; else echo no; fi
+          printf 'CADDY_PATH='; command -v caddy || true
+          printf 'CADDY_VERSION='
+          if command -v caddy >/dev/null; then caddy version || true; else echo not_installed; fi
+          printf 'OCI_CLI_PATH='; command -v oci || echo unavailable
+          printf 'APT_AVAILABLE='; command -v apt-get || echo no
+          echo "ALL_TCP_LISTENERS"
+          ss -ltn | sed -n '1,55p'
+          echo "SYSTEM_SERVICES"
+          for u in caddy nginx apache2; do
+            printf '%s=' "$u"
+            systemctl is-active "$u" 2>/dev/null || true
+          done
+          echo "DASHBOARD_LOCAL_HEALTH"
+          curl -fsS --max-time 5 http://127.0.0.1:8765/api/health || true
+          echo
+          echo "DASHBOARD_LOCAL_API_META"
+          curl -fsS --max-time 5 http://127.0.0.1:8765/api/dashboard \
+            | python3 -c 'import sys,json;d=json.load(sys.stdin);print("bots",d.get("bot_services"),"healthy",d.get("healthy_bots"),"services",d.get("total_services"))' || true
+          echo "FIREWALL_TOOL_STATUS"
+          if command -v ufw >/dev/null; then sudo -n ufw status 2>/dev/null | sed -n '1,18p' || true; fi
+          if command -v iptables >/dev/null; then
+            sudo -n iptables -S INPUT 2>/dev/null | grep -E '^-P|dport (22|80|443|8765)|--dports' | head -25 || true
+          fi
+          echo "PUBLIC_DASH_PREFLIGHT_DONE: read-only; zero service or order changes"
+          REMOTE
