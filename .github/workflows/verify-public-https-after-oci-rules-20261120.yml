@@ -1,0 +1,78 @@
+name: Verify public HTTPS after Oracle ingress rules (read-only)
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/verify-public-https-after-oci-rules-20261120.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify-public:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - name: Test public IP from an independent runner
+        shell: bash
+        run: |
+          set +e
+          for url in "https://129.225.82.40/api/dashboard" "http://129.225.82.40/"; do
+            echo "PUBLIC_URL=$url"
+            curl --silent --show-error --connect-timeout 5 --max-time 12 \
+              --output /dev/null --write-out 'HTTP=%{http_code} TLS_VERIFY=%{ssl_verify_result} REMOTE=%{remote_ip}\n' "$url"
+            echo "CURL_EXIT=$?"
+          done
+          exit 0
+      - name: Read-only VPS proxy, firewall and dashboard inspection
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for v in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS"; do
+            [[ -n "$v" ]] || { echo "SSH secrets missing"; exit 2; }
+          done
+          umask 077
+          printf '%s\n' "$VPS_SSH_KEY" > "$RUNNER_TEMP/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$RUNNER_TEMP/known"
+          chmod 600 "$RUNNER_TEMP/key" "$RUNNER_TEMP/known"
+          trap 'rm -f "$RUNNER_TEMP/key" "$RUNNER_TEMP/known"' EXIT
+          ssh -i "$RUNNER_TEMP/key" -p "${VPS_PORT:-22}" \
+             -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$RUNNER_TEMP/known" \
+             -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=15 \
+             "$VPS_USER@$VPS_HOST" bash -s <<'REMOTE'
+          set -Eeuo pipefail
+          echo "CADDY_SERVICE_STATUS"
+          systemctl is-active caddy || true
+          systemctl show caddy -p ActiveState -p SubState -p ExecMainStatus -p Result --no-pager || true
+          echo "TCP_LISTENERS"
+          ss -ltn '( sport = :80 or sport = :443 or sport = :8765 )'
+          echo "CADDYFILE_VALIDATE_NO_SECRET_DUMP"
+          if command -v caddy >/dev/null; then
+            sudo -n caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile 2>&1 | tail -8 || true
+          fi
+          echo "CADDY_JOURNAL_LAST_12_LINES"
+          sudo -n journalctl -u caddy -n 12 --no-pager -o cat 2>/dev/null \
+             | sed -E 's/(Authorization:|password=|username=)[^ ]+/[redacted]/g' | cut -c 1-450 || true
+          echo "FIREWALL_SUMMARY"
+          sudo -n ufw status 2>/dev/null | head -25 || true
+          sudo -n iptables -S INPUT 2>/dev/null | grep -E '^-P|dport (22|80|443|8765)|--dports' | head -25 || true
+          echo "LOCAL_DASHBOARD_HEALTH"
+          curl -fsS --max-time 5 http://127.0.0.1:8765/api/health || true
+          echo
+          echo "LOCAL_HTTPS_UNAUTH_HTTP_CODE_CERT_VERIFY_ON"
+          curl --silent --show-error --connect-timeout 4 --max-time 10 \
+             --resolve 129.225.82.40:443:127.0.0.1 \
+             --output /dev/null --write-out 'HTTP=%{http_code} TLS_VERIFY=%{ssl_verify_result}\n' \
+             https://129.225.82.40/api/dashboard || true
+          echo "BOT_HEARTBEATS"
+          curl -fsS --max-time 6 http://127.0.0.1:8765/api/dashboard | python3 -c '
+          import sys,json
+          d=json.load(sys.stdin)
+          print("active_bot_units",d.get("active_bot_units"),"healthy_bots",d.get("healthy_bots"),"alerts",d.get("alerts"))' || true
+          echo "READ_ONLY_PUBLIC_HTTPS_AUDIT_COMPLETE"
+          REMOTE
