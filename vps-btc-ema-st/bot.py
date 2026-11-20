@@ -9,7 +9,7 @@ from pathlib import Path
 from delta import Delta,DeltaError
 from store import Store
 from audit import sync_fills,summarize_fills
-from signals import BAR_SECONDS,closed_bars,signal,indicators,quantize_stop,size_contracts,trailing_points
+from signals import BAR_SECONDS,closed_bars,signal,indicators,quantize_stop,size_contracts,trailing_points,strategy_seconds,PROFILE_LEGACY
 from preliq import (pre_liq_buffer,pre_liq_stop,effective_stop,
                     reported_liquidation,estimate_liquidation,stop_crossed)
 from portfolio_margin import portfolio_synthetic_stop,portfolio_size_contracts
@@ -59,6 +59,14 @@ class Bot:
         self.tick=0
         self.value=0
 
+    @property
+    def strategy_profile(self):
+        return getattr(self.cfg,"futures_strategy_profile",PROFILE_LEGACY)
+
+    @property
+    def strategy_bar_seconds(self):
+        return strategy_seconds(self.strategy_profile)
+
     def emit(self,level,kind,**items):
         self.db.event(level,kind,**items)
         if level in ("ERROR","WARN"):print(level,kind,items,flush=True)
@@ -89,10 +97,12 @@ class Bot:
 
     def bar_snapshot(self):
         now=time.time()
-        start=int((now-10)//BAR_SECONDS)*BAR_SECONDS-1000*BAR_SECONDS
+        duration=self.strategy_bar_seconds
+        start=int((now-10)//duration)*duration-1000*duration
         # Candle history usually timestamped by bar open; no live/partial bars.
-        raw=self.delta.candles(start,int(now)+1,symbol=self.cfg.symbol)
-        frame=closed_bars(raw,now)
+        raw=self.delta.candles(start,int(now)+1,symbol=self.cfg.symbol,
+                               resolution="1h" if duration==3600 else "15m")
+        frame=closed_bars(raw,now,bar_seconds=duration)
         if len(frame)<100:raise ValueError("Insufficient history")
         self.db.set("last_market_bar",str(frame.index[-1]))
         return frame
@@ -253,7 +263,7 @@ class Bot:
                         self.halt("Leverage change not confirmed")
         self.emit("INFO","startup",mode=self.cfg.mode,trading=self.cfg.trading,
                   product_id=self.pid,leverage=self.cfg.leverage,
-                  margin_budget=self.cfg.margin)
+                  margin_budget=self.cfg.margin,strategy_profile=self.strategy_profile)
 
     def place(self,action,payload):
         client_id=payload["client_order_id"]
@@ -359,7 +369,8 @@ class Bot:
                     "strategy_atr_stop":strategy_atr_stop,
                     "best":entry,"trail_active":False,"stop_id":None,
                     "pm_equity_at_entry":pending.get("equity_before"),
-                    "entry_oid":pending["client_id"],"entry_time":time.time()}
+                    "entry_oid":pending["client_id"],"entry_time":time.time(),
+                    "strategy_profile":pending.get("strategy_profile",PROFILE_LEGACY)}
             self.db.set("active",active)
             self.db.set("pending",None)
             if getattr(self.cfg,"preliq_enabled",True):
@@ -453,7 +464,7 @@ class Bot:
                 desired=max(desired,guarded) if side==1 else min(desired,guarded)
 
         best=float(active["best"])
-        activation,distance=trailing_points(self.cfg.asset,entry)
+        activation,distance=trailing_points(self.cfg.asset,entry,profile=self.strategy_profile)
         if (mark-entry)*side>=activation:
             active["trail_active"]=True
         if active["trail_active"]:
@@ -509,7 +520,7 @@ class Bot:
                 if self.cfg.trading:
                     self.emergency_close(active,"opposite_supertrend_flip")
                 return
-        s=signal(frame,asset=self.cfg.asset)
+        s=signal(frame,asset=self.cfg.asset,profile=self.strategy_profile)
         self.db.set("latest_signal",s or {"bar_ts":bar_ts,"side":"none"})
         if s:self.emit("INFO","signal",**s)
         if not s or not self.cfg.trading or self.is_halted():return
@@ -573,6 +584,7 @@ class Bot:
                  "reduce_only":False,"bracket_stop_loss_price":str(stop),
                  "bracket_stop_trigger_method":"mark_price"}
         self.db.set("pending",{"client_id":client_id,"side":s["side"],
+                "strategy_profile":self.strategy_profile,
                 "contracts":contracts,"stop_distance":s["stop_distance_points"],
                 "bracket_stop":stop,"submitted_at":time.time(),"bar_ts":bar_ts,
                 "equity_before":equity})
@@ -598,7 +610,8 @@ class Bot:
                     raise RuntimeError("Trading halted after exchange liquidation or fill audit")
         # Pull candles once per completed 15m bar, not 1m.
         last=self.db.get("processed_bar")
-        closed_ts=int((time.time()-10)//BAR_SECONDS)*BAR_SECONDS-BAR_SECONDS
+        duration=self.strategy_bar_seconds
+        closed_ts=int((time.time()-10)//duration)*duration-duration
         if last is None or closed_ts>last:
             frame=self.bar_snapshot()
             self.on_bar(frame,price,mark)
@@ -629,6 +642,16 @@ class Bot:
             self.halt("Unresolved order intents; manual reconciliation required")
         if self.db.get("first_started_us") is None:
             self.db.set("first_started_us",int(time.time()*1_000_000))
+        # A release or profile switch must never take over an existing trade.
+        # Persistent journals survive deployments; refuse to change strategy
+        # while a position/order belongs to a prior profile.
+        saved_profile=self.db.get("strategy_profile")
+        if saved_profile!=self.strategy_profile:
+            if (self.db.get("active") or self.db.get("pending") or
+                self.db.get("exit_pending") or self.db.unresolved()):
+                raise RuntimeError("Cannot switch futures strategy profile with an open or unresolved position/order")
+            self.db.set("strategy_profile",self.strategy_profile)
+            self.db.set("processed_bar",None)
         self.configure_product()
         while True:
             try:self.tick_once()
