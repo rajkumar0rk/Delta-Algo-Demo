@@ -107,7 +107,7 @@ def test_strategy_switch_refuses_legacy_open_position_offline(tmp_path,monkeypat
     cfg=SimpleNamespace(asset="ETH",market="futures",mode="demo",
         trading=False,futures_paper=True,state_dir=tmp_path,
         symbol="ETHUSD",base_url="https://cdn-ind.testnet.deltaex.org",
-        key="",secret="",futures_strategy_profile=PROFILE,poll=3)
+        key="",secret="",futures_strategy_profile=PROFILE,poll=3,portfolio=100)
     bot=FuturesPaperBot(cfg)
     bot.db.set("strategy_profile","legacy_15m")
     bot.db.set("paper_position",{"entry":4000,"size":5})
@@ -170,7 +170,7 @@ def test_persistent_journal_account_identity_cannot_change(tmp_path):
     b=Bot(c)
     b.db.set("strategy_exchange_account_id","999")
     b.delta.account_identity=lambda:{"user_id":"777","margin_mode":"isolated"}
-    with pytest.raises(RuntimeError,match="another exchange account"):
+    with pytest.raises(RuntimeError,match="different exchange account"):
         b.verify_dedicated_account()
     b.db.close()
 
