@@ -10,8 +10,7 @@ sudo -n true || { echo "Passwordless sudo unavailable"; exit 2; }
 [[ "$(systemctl is-active caddy.service)" == "active" ]] || {
   echo "Caddy not running; refusing firewall change"; exit 2;
 }
-[[ "$(curl -fsS --max-time 5 http://127.0.0.1:8765/api/health | python3 -c 'import sys,json;print(json.load(sys.stdin).get("read_only"))')" == True ]] && true
-# Use a second independent check so failures do not silently pass.
+# Fail closed if local app is not explicitly read-only.
 curl -fsS --max-time 5 http://127.0.0.1:8765/api/health | python3 -c 'import sys,json;d=json.load(sys.stdin);assert d["read_only"] is True'
 ss -ltn '( sport = :80 or sport = :443 )' | grep -q ':443' || {
   echo "Caddy is not listening on HTTPS port"; exit 2;
