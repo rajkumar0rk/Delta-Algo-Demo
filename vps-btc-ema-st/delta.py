@@ -91,7 +91,8 @@ class Delta:
     def position(self,product_id):
         return self.request("GET","/v2/positions",{"product_id":int(product_id)},auth=True)
     def wallet(self):
-        return self.request("GET","/v2/wallet/balances",auth=True)
+        # Preserve net_equity in envelope.meta; result is otherwise just a list.
+        return self.request("GET","/v2/wallet/balances",auth=True,envelope=True)
     def open_orders(self,product_id):
         return self.request("GET","/v2/orders",
                             {"product_ids":int(product_id),"states":"open,pending"},auth=True)
