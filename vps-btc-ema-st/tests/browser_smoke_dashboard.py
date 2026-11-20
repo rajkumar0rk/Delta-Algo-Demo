@@ -98,13 +98,13 @@ def main():
                 assert "ETH · Options 1H" in page.locator("#details-title").inner_text()
                 assert "1H" in page.locator("#detail-config").inner_text()
 
+                # Hourly 1H option configs deliberately fail closed on isolated CI
+                # without lane env; use a valid legacy paper lane for ledger requests.
+                page.locator("#detail-select").select_option("BTC_options")
                 page.locator('[data-nav="ledger"]').click()
                 assert page.locator("#view-ledger").is_visible()
                 assert page.locator("#ledger-select option").count()==8
-                # Isolated CI has NO per-lane env files; new 1h options correctly
-                # fails closed (409). Select the legacy 15m paper lane to test
-                # the empty-journal history path without weakening config checks.
-                page.locator("#ledger-select").select_option("BTC_options")
+                assert page.locator("#ledger-kind").input_value()=="trades"
                 page.locator("#ledger-kind").select_option("events")
                 page.wait_for_timeout(1000)
                 print("LEDGER_DIAGNOSTICS",json.dumps({
