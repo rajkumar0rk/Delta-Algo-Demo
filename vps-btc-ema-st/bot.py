@@ -58,6 +58,34 @@ class Bot:
         self.pid=None
         self.tick=0
         self.value=0
+        self._verified_account_id=None
+
+    def verify_dedicated_account(self):
+        """No new-profile exchange orders before checking exact account identity.
+
+        The 'manual account' must be DIFFERENT, because Delta nets all same-
+        contract positions inside one account, even if client IDs differ.
+        """
+        if not (self.cfg.trading and self.strategy_profile=="ema20_st_1h_100_50"):
+            return
+        expected=str(getattr(self.cfg,"expected_exchange_account_id",""))
+        manual=str(getattr(self.cfg,"manual_main_account_id",""))
+        if not expected or expected==manual or not getattr(self.cfg,"dedicated_subaccount_confirmed",False):
+            raise RuntimeError("Dedicated Delta subaccount ownership not configured")
+        account=self.delta.account_identity()
+        actual=str(account["user_id"])
+        if actual!=expected or actual==manual:
+            raise RuntimeError("Authenticated Delta account ID differs from expected bot-only subaccount")
+        if account["margin_mode"]!="isolated":
+            raise RuntimeError("100x isolated backtest profile cannot order-write in Portfolio Margin")
+        previous=self.db.get("strategy_exchange_account_id")
+        if previous is not None and str(previous)!=actual:
+            raise RuntimeError("Strategy journal belongs to a different exchange account; refusing takeover")
+        if previous is None:
+            if self.db.get("active") or self.db.get("pending") or self.db.unresolved():
+                raise RuntimeError("Cannot establish identity on journal with existing position or pending orders")
+            self.db.set("strategy_exchange_account_id",actual)
+        self._verified_account_id=actual
 
     @property
     def strategy_profile(self):
@@ -238,6 +266,8 @@ class Bot:
         self.pid=int(p["id"])
         if not (0<self.value<1 and self.tick>0):raise ValueError("Invalid product specification")
         self.product=p
+        if self.cfg.trading:
+            self.verify_dedicated_account()
         self.db.set("product",{"id":self.pid,"symbol":self.cfg.symbol,"contract_value":self.value,
                                "tick_size":self.tick,"mode":self.cfg.mode})
         if self.cfg.trading:
@@ -626,6 +656,20 @@ class Bot:
         lock=open(self.cfg.state_dir/"runner.lock","w")
         try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:raise RuntimeError("Another bot runner already holds lock")
+        if self.cfg.trading and self.strategy_profile=="ema20_st_1h_100_50":
+            # Account-id verification is read-only, and runs BEFORE any orders.
+            # Never allow a bot with another account's credentials to reuse
+            # an old journal or to claim this product/account in parallel.
+            self.verify_dedicated_account()
+            import re
+            assert re.fullmatch(r"[0-9]+",self._verified_account_id)
+            account_lock=APP_DIR/"state"/self.cfg.mode/(
+                f"account_{self._verified_account_id}_{self.cfg.symbol.lower()}_runner.lock")
+            account_lock.parent.mkdir(parents=True,exist_ok=True)
+            account_handle=open(account_lock,"w")
+            try:fcntl.flock(account_handle,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise RuntimeError("Same-account/same-contract strategy already running; use separate Delta subaccount")
         if self.cfg.trading and getattr(self.cfg,"margin_mode","isolated")=="portfolio":
             # Different futures products may run independently, but multiple
             # runners on the SAME product must never own the net position.
@@ -648,7 +692,8 @@ class Bot:
         saved_profile=self.db.get("strategy_profile")
         if saved_profile!=self.strategy_profile:
             if (self.db.get("active") or self.db.get("pending") or
-                self.db.get("exit_pending") or self.db.unresolved()):
+                self.db.get("exit_pending") or self.db.unresolved() or
+                self.db.get("paper_position")):
                 raise RuntimeError("Cannot switch futures strategy profile with an open or unresolved position/order")
             self.db.set("strategy_profile",self.strategy_profile)
             self.db.set("processed_bar",None)
