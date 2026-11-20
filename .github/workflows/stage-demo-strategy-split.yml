@@ -27,6 +27,7 @@ jobs:
         run: |
           python -m pip install -r vps-btc-ema-st/requirements.txt
           python -m compileall -q vps-btc-ema-st/
+          bash -n deploy/configure_demo_strategy_split.sh deploy/preflight.sh deploy/activate.sh
           cd vps-btc-ema-st
           MODE=demo TRADING_ENABLED=false DELTA_DEMO_API_KEY='' DELTA_DEMO_API_SECRET='' python -m pytest -q tests/
   stage:
@@ -70,6 +71,18 @@ jobs:
             --exclude='state/' --exclude='__pycache__/' --exclude='.pytest_cache/' \
             ./ "$HOST:delta-algo-demo/staging/$GITHUB_SHA/"
           ssh "${OPTS[@]}" "$HOST" "test -f \$HOME/delta-algo-demo/staging/$GITHUB_SHA/vps-btc-ema-st/signals.py"
+          echo "READ-ONLY CURRENT SERVICE STATE (no orders or modifications)"
+          ssh "${OPTS[@]}" "$HOST" 'bash -s' <<'REMOTE'
+          set -e
+          export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          printf 'DEPLOYED_RELEASE='
+          readlink -f "$HOME/delta-algo-demo/current" || true
+          for lane in BTC_futures ETH_futures BTC_futures_paper15m ETH_futures_paper15m; do
+              printf '%s_SERVICE=' "$lane"
+              systemctl --user is-active "delta-algo-demo@$lane.service" 2>/dev/null || true
+          done
+          REMOTE
           echo "STAGED: ~/delta-algo-demo/staging/$GITHUB_SHA"
           echo "NOT DEPLOYED: current symlink, shared config, state, services and open orders untouched."
           echo "### Staged but not activated" >> "$GITHUB_STEP_SUMMARY"
