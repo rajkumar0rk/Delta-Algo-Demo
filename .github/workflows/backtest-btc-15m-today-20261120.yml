@@ -1,0 +1,75 @@
+name: BTCUSD 15m EMA-ST today-only replay (download real Delta candles)
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/backtest-btc-15m-today-20261120.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  download-and-replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prepare public read-only research environment
+        shell: bash
+        run: |
+          python -m pip install --disable-pip-version-check -r vps-btc-ema-st/requirements.txt
+          python -m py_compile scripts/backtest_btc_15m_today_20261120.py
+      - name: Download TODAY candles and replay 15m BTC strategy only (IST)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python -u scripts/backtest_btc_15m_today_20261120.py --source auto 2>&1 | tee "$RUNNER_TEMP/btc_15m_today_backtest.log"
+          test -s analysis/btc_ema_st_15m_today_20261120/btc_1m_2026-11-20_IST.csv
+          test -s analysis/btc_ema_st_15m_today_20261120/btc_15m_2026-11-20_IST.csv
+          test -s analysis/btc_ema_st_15m_today_20261120/trades_today.csv
+          test -s analysis/btc_ema_st_15m_today_20261120/summary.json
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          p=Path('analysis/btc_ema_st_15m_today_20261120/summary.json')
+          j=json.loads(p.read_text())
+          assert j['start_ist'].startswith('2026-11-20T00:00')
+          assert j['cutoff_ist'].startswith('2026-11-20T19:58')
+          assert j['model']=='actual_legacy_15m_signals__one_minute_OHLC_execution_proxy'
+          print('VERIFIED_TODAY_ONLY',j['completed_trades'],
+                j['net_realized_profit_usd'],j['data_source_url'],flush=True)
+          PY
+      - name: Upload downloaded today's data + report + complete trade log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: btcusd-2026-11-20-ist-15m-backtest
+          path: |
+            analysis/btc_ema_st_15m_today_20261120/*.csv
+            analysis/btc_ema_st_15m_today_20261120/*.json
+            analysis/btc_ema_st_15m_today_20261120/*.md
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Summarize today's verified replay and provenance
+        if: success()
+        run: |
+          python - <<'PY'
+          import json,os
+          from pathlib import Path
+          r=json.loads(Path('analysis/btc_ema_st_15m_today_20261120/summary.json').read_text())
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as out:
+              out.write('## BTCUSD 15m — Nov 20, 2026, 00:00–19:58 IST only\n\n')
+              out.write(f"Market data: **{r['data_source_url']}** ({r['source']}); "
+                        f"{r['data_quality']['downloaded_complete_1m_bars']} one-minute candles, "
+                        f"{r['data_quality']['downloaded_complete_15m_today_bars']} completed 15m candles.\n\n")
+              out.write(f"Completed trades: **{r['completed_trades']}** | "
+                        f"Net realized: **${r['net_realized_profit_usd']:+.2f}** | "
+                        f"Ending modeled cash: **${r['ending_paper_cash_usd']:.2f}** | "
+                        f"PF: **{r['profit_factor']}**\n\n")
+              out.write('Download the artifact for today-only raw 1m + 15m candles, trade CSV, signal CSV and detailed report.\n\n')
+              out.write('**LIMITATION:** Historical candle OHLC contains neither archived bid/ask nor tick mark-price, '
+                        'so this is a 1-minute candle execution approximation, not exact live Demo paper parity. '
+                        'No trading API writes were made.\n')
+          PY
