@@ -69,7 +69,6 @@ EnvironmentFile=$ROOT/shared/lane-env/%i.env
 ExecStart=$ROOT/current/vps-btc-ema-st/.venv/bin/python $ROOT/current/vps-btc-ema-st/app.py run
 Restart=no
 NoNewPrivileges=true
-PrivateTmp=true
 UMask=0077
 TimeoutStopSec=20
 [Install]
@@ -87,7 +86,6 @@ ExecStart=$ROOT/current/vps-btc-ema-st/.venv/bin/python $ROOT/current/vps-btc-em
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true
-PrivateTmp=true
 UMask=0077
 [Install]
 WantedBy=default.target
