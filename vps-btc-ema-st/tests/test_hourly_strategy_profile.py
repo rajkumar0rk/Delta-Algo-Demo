@@ -71,7 +71,12 @@ def test_live_config_requires_isolated_for_100x_research_profile(monkeypatch):
         "FUTURES_PAPER_ENABLED":"false","DELTA_DEMO_API_KEY":"TEST_ONLY",
         "DELTA_DEMO_API_SECRET":"TEST_ONLY","FUTURES_STRATEGY_PROFILE":PROFILE,
         "MARGIN_MODE":"portfolio","PORTFOLIO_MARGIN_CONFIRMED":"true",
-        "ISOLATED_MARGIN_CONFIRMED":"false","LEVERAGE":"100"}
+        "ISOLATED_MARGIN_CONFIRMED":"false","LEVERAGE":"100",
+        "STRATEGY_INSTANCE_ID":"eth_ema20st_a",
+        "DEDICATED_SUBACCOUNT_CONFIRMED":"true",
+        "EXPECTED_DELTA_ACCOUNT_ID":"202",
+        "MAIN_MANUAL_DELTA_ACCOUNT_ID":"101",
+        "STATE_DIR":str(monkeypatch.tempdir) if hasattr(monkeypatch,"tempdir") else "/tmp/unit-eth-ema20st-a"}
     for name,value in values.items():monkeypatch.setenv(name,value)
     with pytest.raises(ValueError,match="requires Delta Demo Isolated Margin"):
         Config.read()
@@ -110,3 +115,75 @@ def test_strategy_switch_refuses_legacy_open_position_offline(tmp_path,monkeypat
     with pytest.raises(RuntimeError,match="Cannot switch futures strategy profile"):
         bot.loop()
     bot.db.close()
+
+def test_two_ether_strategies_require_different_subaccount_ids(tmp_path):
+    from delta import Delta,DeltaError
+    from types import SimpleNamespace
+    cfg=SimpleNamespace(
+       asset="ETH",market="futures",mode="demo",trading=True,
+       state_dir=tmp_path/"eth_bot_a",symbol="ETHUSD",
+       base_url="https://cdn-ind.testnet.deltaex.org",key="test",secret="test",
+       margin_mode="isolated",futures_strategy_profile=PROFILE,
+       dedicated_subaccount_confirmed=True,
+       expected_exchange_account_id="202",manual_main_account_id="101")
+    b=Bot(cfg)
+    b.delta.account_identity=lambda:{"user_id":"202","margin_mode":"isolated"}
+    b.verify_dedicated_account()
+    assert b.db.get("strategy_exchange_account_id")=="202"
+    assert b._verified_account_id=="202"
+    b.db.close()
+    c=SimpleNamespace(**{**vars(cfg),"state_dir":tmp_path/"eth_bot_b",
+        "expected_exchange_account_id":"203"})
+    other=Bot(c)
+    other.delta.account_identity=lambda:{"user_id":"203","margin_mode":"isolated"}
+    other.verify_dedicated_account()
+    assert other._verified_account_id=="203"
+    other.db.close()
+
+def test_wrong_delta_account_id_and_manual_account_id_fail_closed(tmp_path):
+    from types import SimpleNamespace
+    c=SimpleNamespace(
+        asset="ETH",market="futures",mode="demo",trading=True,
+        state_dir=tmp_path,symbol="ETHUSD",
+        base_url="https://cdn-ind.testnet.deltaex.org",key="test",secret="test",
+        margin_mode="isolated",futures_strategy_profile=PROFILE,
+        dedicated_subaccount_confirmed=True,expected_exchange_account_id="202",
+        manual_main_account_id="101")
+    b=Bot(c)
+    b.delta.account_identity=lambda:{"user_id":"101","margin_mode":"isolated"}
+    with pytest.raises(RuntimeError,match="differs"):
+        b.verify_dedicated_account()
+    b.delta.account_identity=lambda:{"user_id":"202","margin_mode":"portfolio"}
+    with pytest.raises(RuntimeError,match="Portfolio Margin"):
+        b.verify_dedicated_account()
+    assert b.db.get("strategy_exchange_account_id") is None
+    b.db.close()
+
+def test_persistent_journal_account_identity_cannot_change(tmp_path):
+    from types import SimpleNamespace
+    c=SimpleNamespace(
+        asset="BTC",market="futures",mode="demo",trading=True,
+        state_dir=tmp_path,symbol="BTCUSD",
+        base_url="https://cdn-ind.testnet.deltaex.org",key="test",secret="test",
+        futures_strategy_profile=PROFILE,dedicated_subaccount_confirmed=True,
+        expected_exchange_account_id="777",manual_main_account_id="101")
+    b=Bot(c)
+    b.db.set("strategy_exchange_account_id","999")
+    b.delta.account_identity=lambda:{"user_id":"777","margin_mode":"isolated"}
+    with pytest.raises(RuntimeError,match="another exchange account"):
+        b.verify_dedicated_account()
+    b.db.close()
+
+def test_subaccount_identity_uses_authenticated_profile_not_api_key():
+    from types import SimpleNamespace
+    from delta import Delta,DeltaError
+    d=Delta(SimpleNamespace(base_url="https://cdn-ind.testnet.deltaex.org",key="x",secret="y"))
+    d.request=lambda method,path,**kw: (
+        {"user_id":202} if path=="/v2/users/trading_preferences"
+        else {"id":202,"margin_mode":"isolated"})
+    assert d.account_identity()=={"user_id":"202","margin_mode":"isolated"}
+    d.request=lambda method,path,**kw: (
+        {"user_id":202} if path=="/v2/users/trading_preferences"
+        else {"id":201,"margin_mode":"isolated"})
+    with pytest.raises(DeltaError,match="does not match"):
+        d.account_identity()
