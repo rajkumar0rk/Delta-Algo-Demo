@@ -136,7 +136,7 @@ function makeLaneCard(s){
  const bottom=node("div",null,"lane-bottom");
  bottom.append(node("span",(s.timeframe)+" · "+(s.paper?"PAPER":"DEMO ORDERS")),node("strong",ago(s.heartbeat_age_seconds)));
  box.append(bottom);
- box.addEventListener("click",()=>{selected=s.id;syncSelectors();setView("strategies")});
+ box.addEventListener("click",()=>{selected=s.id;syncSelectors();configureHistoryKind();setView("strategies")});
  return box;
 }
 function renderOverview(){
