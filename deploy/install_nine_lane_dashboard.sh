@@ -18,8 +18,58 @@ APP="$ROOT/releases/$SHA/vps-btc-ema-st"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
 [[ -S "$XDG_RUNTIME_DIR/bus" ]] || { echo "No user systemd bus"; exit 2; }
-exec 9>"$ROOT/shared/.install_nine_lane_dashboard.lock"
-flock -n 9 || { echo "Another dashboard upgrade is running"; exit 2; }
+LOCK="$ROOT/shared/.install_nine_lane_dashboard.lock"
+exec 9>"$LOCK"
+if ! flock -n 9; then
+    # Recovery ONLY for a verified abandoned localhost:8766 dashboard
+    # preview. In a previous release, this Python child inherited fd 9,
+    # surviving its parent installer and retaining a stale flock forever.
+    # Real in-progress installer shells or trading bots must never be killed.
+    command -v fuser >/dev/null || { echo "Dashboard lock held; no fuser available"; exit 2; }
+    preview_holder=()
+    other_holders=()
+    for pid in $(fuser "$LOCK" 2>/dev/null || true); do
+        [[ "$pid" == "$" ]] && continue
+        [[ "$pid" =~ ^[0-9]+$ ]] || continue
+        [[ -r "/proc/$pid/cmdline" ]] || continue
+        cmd="$(tr '\\0' ' ' < "/proc/$pid/cmdline")"
+        if [[ "$cmd" == *"/releases/"* && "$cmd" == *"dashboard_v2:app"* \
+           && "$cmd" == *"--host 127.0.0.1"* && "$cmd" == *"--port 8766"* ]]; then
+            preview_holder+=("$pid")
+        else
+            other_holders+=("$pid")
+        fi
+    done
+    if [[ "${#preview_holder[@]}" -ne 1 || "${#other_holders[@]}" -ne 0 ]]; then
+        echo "Dashboard installation lock held by unknown/in-progress process; refusing takeover" >&2
+        exit 2
+    fi
+    orphan="${preview_holder[0]}"
+    # Double-check no user systemd managed bot or dashboard owns this PID.
+    for unit in delta-algo-demo-dashboard.service \
+        delta-algo-demo@BTC_futures.service \
+        delta-algo-demo@ETH_futures.service \
+        delta-algo-demo@BTC_futures_paper15m.service \
+        delta-algo-demo@ETH_futures_paper15m.service \
+        delta-algo-demo@BTC_options.service \
+        delta-algo-demo@ETH_options.service \
+        delta-algo-demo@BTC_options_1h.service \
+        delta-algo-demo@ETH_options_1h.service; do
+        running_pid="$(systemctl --user show "$unit" -p MainPID --value 2>/dev/null || true)"
+        if [[ "$running_pid" == "$orphan" ]]; then
+            echo "Refusing to stop systemd-managed service PID $orphan" >&2
+            exit 2
+        fi
+    done
+    # Revalidate the exact process signature before signalling.
+    [[ -r "/proc/$orphan/cmdline" ]] || exit 2
+    latest_cmd="$(tr '\\0' ' ' < "/proc/$orphan/cmdline")"
+    [[ "$latest_cmd" == *"dashboard_v2:app"* && "$latest_cmd" == *"--port 8766"* \
+        && "$latest_cmd" == *"--host 127.0.0.1"* ]] || exit 2
+    echo "RECOVER_ABANDONED_DASHBOARD_PREVIEW pid=$orphan port=8766; no bot affected"
+    kill -TERM "$orphan"
+    flock -w 8 9 || { echo "Dashboard lock still held after preview cleanup"; exit 2; }
+fi
 
 all_lanes=(
   BTC_futures_paper15m ETH_futures_paper15m
@@ -59,11 +109,13 @@ if [[ ! -x "$APP/.venv/bin/python" ]]; then python3 -m venv "$APP/.venv"; fi
 # Test the EXACT new code on loopback port 8766 before touching the existing
 # port 8765 dashboard. No exchange calls and no state mutations.
 (
+    # A preview must NEVER inherit the long-lived installer flock.
+    # exec makes preview=$! the actual uvicorn PID so kill/wait work.
+    exec 9>&-
     cd "$APP"
-    "$APP/.venv/bin/python" -m uvicorn dashboard_v2:app \
-        --host 127.0.0.1 --port 8766 --no-access-log --no-proxy-headers \
-        > "$ROOT/shared/.dashboard_nine_preview.log" 2>&1
-) &
+    exec "$APP/.venv/bin/python" -m uvicorn dashboard_v2:app \
+        --host 127.0.0.1 --port 8766 --no-access-log --no-proxy-headers
+) > "$ROOT/shared/.dashboard_nine_preview.log" 2>&1 &
 preview=$!
 stop_preview(){ kill "$preview" 2>/dev/null || true; wait "$preview" 2>/dev/null || true; }
 trap stop_preview EXIT
