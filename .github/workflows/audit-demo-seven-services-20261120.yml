@@ -42,6 +42,25 @@ jobs:
           root="$HOME/delta-algo-demo"
           export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
           export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          echo "===== DASHBOARD UPGRADE LOCK DIAGNOSTICS (READ ONLY) ====="
+          lock="$root/shared/.install_nine_lane_dashboard.lock"
+          if [[ -f "$lock" ]]; then
+            echo "LOCK_PRESENT=yes"
+            if command -v fuser >/dev/null; then
+              for pid in $(fuser "$lock" 2>/dev/null || true); do
+                [[ -r "/proc/$pid/cmdline" ]] || continue
+                cmd="$(tr '\\0' ' ' < "/proc/$pid/cmdline")"
+                echo "DASHBOARD_LOCK_HOLDER pid=$pid cmd=${cmd:0:400}"
+              done
+            fi
+            if command -v lsof >/dev/null; then
+              lsof -nP "$lock" || true
+            fi
+            if flock -n "$lock" true; then echo "DASHBOARD_LOCK_FREE=yes"
+            else echo "DASHBOARD_LOCK_FREE=no"; fi
+          else
+            echo "LOCK_PRESENT=no"
+          fi
           echo "===== LIVE VPS SERVICE STATUS ====="
           printf 'CURRENT_RELEASE='
           readlink -f "$root/current" || true
