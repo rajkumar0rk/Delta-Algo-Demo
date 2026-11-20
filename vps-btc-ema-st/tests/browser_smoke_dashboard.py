@@ -102,6 +102,16 @@ def main():
                 assert page.locator("#view-ledger").is_visible()
                 assert page.locator("#ledger-select option").count()==8
                 page.locator("#ledger-kind").select_option("events")
+                page.wait_for_timeout(1000)
+                print("LEDGER_DIAGNOSTICS",json.dumps({
+                    "count":page.locator("#ledger-count").inner_text(),
+                    "body":page.locator("#ledger-body").inner_text()[:450],
+                    "note":page.locator("#ledger-note").inner_text()[:450],
+                    "selectedLane":page.evaluate("selected"),
+                    "kind":page.evaluate("historyKind"),
+                    "view":page.evaluate("view"),
+                    "errors":errors,
+                }),flush=True)
                 page.wait_for_function(
                     "() => document.querySelector('#ledger-count').textContent !== '—'",
                     timeout=10000)
