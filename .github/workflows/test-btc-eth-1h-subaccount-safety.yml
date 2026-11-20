@@ -36,7 +36,7 @@ jobs:
           DELTA_DEMO_API_KEY: ''
           DELTA_DEMO_API_SECRET: ''
         run: python -m pytest -q tests/
-      - name: Safety assertions: 1h per-subaccount mode is opt-in
+      - name: "Safety assertions — 1h per-subaccount mode is opt-in"
         run: |
           python - <<'PY'
           from pathlib import Path
