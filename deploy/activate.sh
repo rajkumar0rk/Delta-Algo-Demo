@@ -109,6 +109,27 @@ if ! systemctl --user daemon-reload || \
   else rm -f "$ROOT/current"; fi
   exit 1
 fi
+# Verify the application API, not just systemd process status, before success.
+HEALTHY=false
+for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+  if curl -fsS --max-time 3 http://127.0.0.1:8765/api/compare >/dev/null 2>&1; then
+    HEALTHY=true
+    break
+  fi
+  sleep 1
+done
+if [[ "$HEALTHY" != true ]]; then
+  echo "New dashboard failed local API smoke check; rolling back release" >&2
+  if [[ -n "$PREVIOUS" ]]; then
+    ln -sfn "$PREVIOUS" "$ROOT/current.next"
+    mv -Tf "$ROOT/current.next" "$ROOT/current"
+    systemctl --user restart delta-algo-demo-dashboard.service || true
+  else
+    systemctl --user stop delta-algo-demo-dashboard.service || true
+    rm -f "$ROOT/current"
+  fi
+  exit 1
+fi
 echo "DEPLOYMENT SUCCESS: $SHA"
 echo "APP: $ROOT/current/vps-btc-ema-st"
 echo "CONFIG: $ROOT/shared/.env ; $ROOT/shared/lane-env (persistent)"
