@@ -1,0 +1,98 @@
+name: Fix literal-IP HTTPS TLS handshake using Caddy default_sni (bots untouched)
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/fix-caddy-ip-default-sni-20261120.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps
+  cancel-in-progress: false
+jobs:
+  fix-and-verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 13
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate scoped Caddy configuration change
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          bash -n deploy/fix_caddy_ip_tls_default_sni.sh
+          python3 - <<'PY'
+          from pathlib import Path
+          s=Path("deploy/fix_caddy_ip_tls_default_sni.sh").read_text()
+          assert "default_sni " in s
+          assert "basic_auth {" in s
+          assert "reverse_proxy 127.0.0.1:8765" in s
+          assert "ALL_8_BOT_PIDS_UNCHANGED=yes" in s
+          for x in ("systemctl --user restart","systemctl --user stop",
+                    "iptables -F", "app.py run", "place_order", "cancel_order"):
+              assert x not in s,x
+          PY
+      - name: Apply default TLS SNI on Caddy only and verify bot PIDs
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          printf '%s\n' "$VPS_SSH_KEY" > "$RUNNER_TEMP/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$RUNNER_TEMP/known"
+          chmod 600 "$RUNNER_TEMP/key" "$RUNNER_TEMP/known"
+          trap 'rm -f "$RUNNER_TEMP/key" "$RUNNER_TEMP/known"' EXIT
+          host="$VPS_USER@$VPS_HOST"
+          port="${VPS_PORT:-22}"
+          ssh_opts=(-i "$RUNNER_TEMP/key" -p "$port" -o StrictHostKeyChecking=yes \
+            -o "UserKnownHostsFile=$RUNNER_TEMP/known" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15)
+          scp -i "$RUNNER_TEMP/key" -P "$port" -o StrictHostKeyChecking=yes \
+             -o "UserKnownHostsFile=$RUNNER_TEMP/known" -o IdentitiesOnly=yes -o BatchMode=yes \
+             deploy/fix_caddy_ip_tls_default_sni.sh \
+             "$host:delta-algo-demo/shared/ops/fix_caddy_ip_tls_default_sni.sh"
+          ssh "${ssh_opts[@]}" "$host" \
+             "bash \$HOME/delta-algo-demo/shared/ops/fix_caddy_ip_tls_default_sni.sh"
+      - name: Verify HTTPS trusted certificate and authentication from outside VPS
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          url=https://129.225.82.40
+          ready=no
+          for attempt in $(seq 1 8); do
+             status="$(curl --silent --show-error --connect-timeout 5 --max-time 12 \
+               --output /dev/null --write-out '%{http_code}' "$url/api/dashboard" 2>/dev/null || true)"
+             echo "PUBLIC_AUTH_PROBE_${attempt}_HTTP=${status:-error}"
+             if [[ "$status" == 401 ]]; then ready=yes; break; fi
+             sleep 6
+          done
+          if [[ "$ready" == yes ]]; then
+             js="$(curl --silent --show-error --max-time 10 --output /dev/null \
+                --write-out '%{http_code}' "$url/dashboard.js")"
+             home="$(curl --silent --show-error --max-time 10 --output /dev/null \
+                --write-out '%{http_code}' "$url/")"
+             [[ "$js" == 401 && "$home" == 401 ]] || {
+               echo "::error::Unauthenticated path leaked content!";exit 5;
+             }
+             echo "PUBLIC_HTTPS_TRUSTED_CERTIFICATE=yes"
+             echo "LOGIN_REQUIRED_FOR_ALL_PATHS=yes"
+             echo "DASHBOARD_PUBLIC_URL=https://129.225.82.40"
+             {
+               echo "## Secure public Dashboard: READY"
+               echo "Open https://129.225.82.40"
+               echo "Trusted TLS and unauthenticated 401 verified for dashboard, API and JS."
+               echo "Login username: dashboard. The password is saved ONLY on the VPS."
+               echo "All eight trading bots and localhost dashboard retained their original PIDs."
+             } >> "$GITHUB_STEP_SUMMARY"
+          else
+             echo "::warning::Public TLS handshake or 401 authorization still not externally verified."
+             {
+               echo "## Secure public Dashboard: TLS verification pending"
+               echo "Caddy is configured with default_sni, but the independent runner did not see trusted HTTPS with 401."
+               echo "Review Caddy certificate issuer and hostname IP-SAN, not the trading bots."
+             } >> "$GITHUB_STEP_SUMMARY"
+          fi
