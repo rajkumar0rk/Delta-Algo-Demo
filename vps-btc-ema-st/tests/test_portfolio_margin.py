@@ -94,30 +94,83 @@ def test_eth_fixed_020_and_pm_proxy():
     assert portfolio_size_contracts(entry,.01,10,100,1.0)==25
     assert portfolio_size_contracts(entry,.01,10,100,2.0)==12
 
-def test_portfolio_exchange_mode_refused_without_account_verification(tmp_path):
-    cfg=SimpleNamespace(state_dir=tmp_path,mode="demo",market="futures",asset="ETH",
+def _portfolio_bot(tmp_path,asset="ETH"):
+    cfg=SimpleNamespace(state_dir=tmp_path,mode="demo",market="futures",asset=asset,
         trading=True,margin_mode="portfolio",portfolio_shock_pct=1.,
         eth_preliq_buffer_usd=.20,preliq_enabled=True,
         base_url="https://cdn-ind.testnet.deltaex.org",key="TEST_ONLY",secret="TEST_ONLY")
-    bot=Bot(cfg)
-    bot.pid=99;bot.tick=.05;bot.value=.01
-    bot.delta.account_margin_mode=lambda:"isolated"
-    with pytest.raises(RuntimeError,match="HALTED"):
-        bot.assert_portfolio_account_clean()
-    bot.db.close()
+    b=Bot(cfg)
+    b.pid=99
+    b.value=.01
+    b.tick=.05
+    b.exchange_position=lambda:{"product_id":99,"size":0}
+    b.matching_orders=lambda:[]
+    return b
 
-def test_portfolio_account_global_exposure_refused(tmp_path):
-    cfg=SimpleNamespace(state_dir=tmp_path,mode="demo",market="futures",asset="ETH",
-        trading=True,margin_mode="portfolio",
-        base_url="https://cdn-ind.testnet.deltaex.org",key="TEST_ONLY",secret="TEST_ONLY")
-    bot=Bot(cfg)
-    bot.pid=99
-    bot.delta.account_margin_mode=lambda:"portfolio"
-    bot.delta.account_positions=lambda:[{"product_id":55,"size":1}]
-    bot.delta.account_open_orders=lambda:[]
+def test_portfolio_exchange_mode_refused_without_account_verification(tmp_path):
+    b=_portfolio_bot(tmp_path)
+    b.delta.account_margin_mode=lambda:"isolated"
     with pytest.raises(RuntimeError,match="HALTED"):
-        bot.assert_portfolio_account_clean()
-    bot.db.close()
+        b.assert_portfolio_symbol_exclusive()
+    b.db.close()
+
+def test_manual_btc_position_and_orders_do_not_block_eth_bot(tmp_path):
+    b=_portfolio_bot(tmp_path)
+    b.delta.account_margin_mode=lambda:"portfolio"
+    b.delta.account_positions=lambda:[{"product_id":27,"size":12}]
+    b.delta.account_open_orders=lambda:[{"product_id":27,"id":777}]
+    assert b.assert_portfolio_symbol_exclusive(require_flat=True) is None
+    assert b.portfolio_external_exposure() is True
+    snapshot=b.db.get("portfolio_external_exposure")
+    assert snapshot["status"]=="external_exposure"
+    assert snapshot["other_positions"]==1
+    assert snapshot["other_orders"]==1
+    # Critically: no Delta order-write/cancel methods are invoked.
+    b.delta.place_order=lambda *_:pytest.fail("Touched manual BTC order")
+    b.delta.cancel_order=lambda *_:pytest.fail("Canceled manual BTC order")
+    liq,preliq,buffer=b.exchange_liq_stop(
+        {"product_id":99,"size":25,"entry_price":"4000"},"buy",4000)
+    assert (liq,preliq,buffer)==(None,None,.20)
+    assert b.db.get("liquidation_risk")["source"]=="DISABLED_SHARED_PORTFOLIO_EXPOSURE"
+    b.db.close()
+
+def test_manual_same_instrument_position_or_order_is_not_taken_over(tmp_path):
+    b=_portfolio_bot(tmp_path)
+    b.delta.account_margin_mode=lambda:"portfolio"
+    b.exchange_position=lambda:{"product_id":99,"size":10}
+    with pytest.raises(RuntimeError,match="HALTED"):
+        b.assert_portfolio_symbol_exclusive(require_flat=True)
+    assert "unowned position" in b.db.get("halted")
+    b.db.close()
+
+def test_manual_same_instrument_order_is_not_taken_over(tmp_path):
+    b=_portfolio_bot(tmp_path)
+    b.delta.account_margin_mode=lambda:"portfolio"
+    b.matching_orders=lambda:[{"id":12,"product_id":99}]
+    with pytest.raises(RuntimeError,match="HALTED"):
+        b.assert_portfolio_symbol_exclusive(require_flat=True)
+    assert "open orders" in b.db.get("halted")
+    b.db.close()
+
+def test_external_exposure_unknown_disables_guessed_liquidation(tmp_path):
+    b=_portfolio_bot(tmp_path)
+    b.delta.account_positions=lambda:(_ for _ in ()).throw(DeltaError("temporary"))
+    b.delta.account_open_orders=lambda:[]
+    assert b.portfolio_external_exposure() is True
+    assert b.db.get("portfolio_external_exposure")["status"]=="unknown"
+    b.db.close()
+
+def test_single_instrument_keeps_original_fixed_020_proxy(tmp_path):
+    b=_portfolio_bot(tmp_path)
+    b.delta.account_positions=lambda:[{"product_id":99,"size":25}]
+    b.delta.account_open_orders=lambda:[{"product_id":99,"id":44}]
+    b.db.set("active",{"side":"buy","pm_equity_at_entry":100.0})
+    liq,stop,buffer=b.exchange_liq_stop(
+        {"product_id":99,"size":25,"entry_price":"4000"},"buy",4000)
+    assert liq is not None and stop>liq
+    assert buffer==.20
+    assert b.db.get("liquidation_risk")["source"]=="SYNTHETIC_PORTFOLIO_ACCOUNT_PROXY_NOT_EXCHANGE"
+    b.db.close()
 
 def test_portfolio_uses_synthetic_020_without_isolated_liquidation_price(tmp_path):
     cfg=SimpleNamespace(state_dir=tmp_path,mode="demo",market="futures",asset="ETH",
@@ -127,6 +180,8 @@ def test_portfolio_uses_synthetic_020_without_isolated_liquidation_price(tmp_pat
     b=Bot(cfg);b.pid=99;b.tick=.05;b.value=.01
     # Portfolio exchange position may not report an isolated liq price.
     b.exchange_position=lambda:{"product_id":99,"size":25,"entry_price":"4000"}
+    b.delta.account_positions=lambda:[{"product_id":99,"size":25}]
+    b.delta.account_open_orders=lambda:[]
     b.matching_orders=lambda:[]
     b.protect=lambda active:False
     b.emergency_close=lambda active,reason:pytest.fail("Unexpected emergency close: "+reason)

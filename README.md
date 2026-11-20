@@ -6,7 +6,7 @@ Standalone **DEMO ONLY** BTC/ETH EMA20 + Supertrend trading automation, migrated
 
 - BTCUSD and ETHUSD futures: Delta India DEMO exchange adapter with Portfolio Margin account-mode verification, original ATR / Supertrend / trailing exits, BTC $1 and ETH fixed $0.20 *synthetic account-liquidation proxy* stops. Isolated mode remains optional with actual position liquidation price.
 - No strategy-independent daily loss/trade-count caps, no automatic post-liquidation strategy halt and no unused minimum liquidation-buffer filter. Operational failures, mismatched exchange mode, unexpected exposure and missing protective orders still stop execution.
-- Portfolio Margin is **account-level shared collateral**. Exchange bot allows one supervised portfolio strategy worker per VPS; account-wide positions and open orders are verified before any new trade. Portfolio notional sizing is an assumption, not a guarantee of a $10 exchange margin requirement.
+- Portfolio Margin is **account-level shared collateral**. Futures order ownership is **per product**: manual BTCUSD and ETHUSD bot trades can coexist, and BTC/ETH runners use separate instrument locks. Any manual/bot position or order in the **same** product blocks new strategy entries, never becoming bot-owned. Portfolio notional sizing is an assumption, not a guarantee of $10 exchange margin.
 - Independent BTC/ETH futures forward paper portfolios and long CALL/PUT option quote-based paper portfolios.
 - Read-only localhost comparison dashboard, persistent SQLite journals and offline tests.
 - Lightweight historic BTC/ETH futures monthly summaries. Full raw market archive and detailed backtest programs remain in BTC-Analysis.
@@ -44,3 +44,5 @@ cd vps-btc-ema-st
 ~~~
 
 Never commit API keys, deployment private keys or state files. A stopped futures bot can still leave a live DEMO position and native stop orders; always inspect the exchange before deployment or restart. A stop $1 before isolated liquidation, or $0.20 before a **synthetic portfolio account threshold**, is not a guarantee of execution before liquidation. Demo exchange order path remains unverified end-to-end.
+
+**External exposure rule:** When another instrument has an open position/order (or the external state cannot be verified), the bot does **not** use the synthetic BTC $1 / ETH $0.20 Portfolio pre-liquidation threshold, because an account-wide liquidation price cannot be inferred from a single position. The normal native ATR/trailing stops remain; they do not guarantee liquidation prevention. Any same-product manual/strategy overlap still fails closed. True independently margined strategies require separately margined accounts/subaccounts.

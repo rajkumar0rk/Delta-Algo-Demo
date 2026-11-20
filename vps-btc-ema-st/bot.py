@@ -113,8 +113,17 @@ class Bot:
         """Source: Delta authenticated GET /v2/positions for this product."""
         buffer=self.preliq_parameters(entry)
         if getattr(self.cfg,"margin_mode","isolated")=="portfolio":
-            # Portfolio margin has no authenticated position liquidation price.
-            # Use account-exclusive synthetic proxy only; 0.20 is NOT guaranteed.
+            # Shared collateral: if another contract is active, NO per-ETH
+            # liquidation price can be derived from the one-position model.
+            if self.portfolio_external_exposure():
+                self.db.set("liquidation_risk",{
+                    "source":"DISABLED_SHARED_PORTFOLIO_EXPOSURE",
+                    "modeled_account_threshold":None,
+                    "pre_liquidation_stop":None,
+                    "pre_liquidation_buffer":buffer,
+                    "asset":self.cfg.asset,"observed_at":time.time()})
+                return None,None,buffer
+            # Single-instrument approximation ONLY; never exchange-confirmed.
             active=self.db.get("active") or {}
             equity=active.get("pm_equity_at_entry")
             if equity is None:
@@ -151,26 +160,62 @@ class Bot:
             self.halt("Invalid account equity")
         return actual
 
-    def assert_portfolio_account_clean(self,require_flat=False):
-        """Portfolio collateral is shared; never silently overlap other positions."""
+    def assert_portfolio_symbol_exclusive(self,require_flat=False):
+        """Own ONLY this instrument; foreign contracts remain untouched.
+
+        A given Delta futures product has an aggregate exchange position.
+        Independent strategies on that SAME product cannot safely own separate
+        stop/close quantities in this adapter; fail closed for that contract.
+        """
         actual=self.delta.account_margin_mode()
         if actual!="portfolio":
             self.halt("Exchange account is not in Portfolio Margin",reported=actual)
-        positions=self.delta.account_positions()
-        for p in positions:
-            if not isinstance(p,dict):
-                self.halt("Unrecognized exchange account position")
-            sz=float(p.get("size",0))
-            if sz and (require_flat or int(p.get("product_id",-1))!=self.pid):
-                self.halt("Portfolio account has an unrelated/open position",
-                          product_id=p.get("product_id"))
-        orders=self.delta.account_open_orders()
-        for o in orders:
-            if not isinstance(o,dict):
-                self.halt("Unrecognized exchange order")
-            if require_flat or int(o.get("product_id",-1))!=self.pid:
-                self.halt("Portfolio account has an unrelated/open order",
-                          product_id=o.get("product_id"))
+        size=position_size(self.exchange_position())
+        active=self.db.get("active")
+        pending=self.db.get("pending")
+        if size and (require_flat or not (active or pending)):
+            self.halt("This instrument has an unowned position; never take over manual orders",
+                      product_id=self.pid)
+        if require_flat and self.matching_orders():
+            self.halt("This instrument has open orders; never take over manual orders",
+                      product_id=self.pid)
+
+    def portfolio_external_exposure(self):
+        """Observe OTHER instruments, never edit them or block their execution.
+
+        An account-wide liquidation proxy is invalid if any other instrument
+        has an open position or order. On read error, mark risk UNKNOWN and use
+        the strategy's native ATR stop instead of a made-up liquidation price.
+        Delta's margined position feed can lag fills by several seconds.
+        """
+        try:
+            positions=self.delta.account_positions()
+            orders=self.delta.account_open_orders()
+            pos_count=0
+            ord_count=0
+            for p in positions:
+                if not isinstance(p,dict) or p.get("product_id") is None:
+                    raise ValueError("Unrecognized portfolio position schema")
+                if int(p["product_id"])!=self.pid and float(p.get("size",0)):
+                    pos_count+=1
+            for o in orders:
+                if not isinstance(o,dict) or o.get("product_id") is None:
+                    raise ValueError("Unrecognized portfolio order schema")
+                if int(o["product_id"])!=self.pid:
+                    ord_count+=1
+            state={"other_positions":pos_count,"other_orders":ord_count,
+                   "status":"external_exposure" if pos_count or ord_count else "single_instrument",
+                   "observed_at":time.time()}
+        except (ValueError,TypeError,DeltaError) as exc:
+            state={"other_positions":None,"other_orders":None,
+                   "status":"unknown","error_type":type(exc).__name__,
+                   "observed_at":time.time()}
+        prior=self.db.get("portfolio_external_exposure") or {}
+        self.db.set("portfolio_external_exposure",state)
+        if prior.get("status")!=state["status"]:
+            self.emit("WARN" if state["status"]!="single_instrument" else "INFO",
+                      "portfolio_external_exposure",**state)
+        return state["status"]!="single_instrument"
 
     def configure_product(self):
         p=self.delta.product(self.cfg.symbol)
@@ -191,7 +236,7 @@ class Bot:
             if size and not (self.db.get("active") or self.db.get("pending")):
                 self.halt("Unexpected existing " + self.cfg.symbol + " position: use dedicated account",size=size)
             if getattr(self.cfg,"margin_mode","isolated")=="portfolio":
-                self.assert_portfolio_account_clean()
+                self.assert_portfolio_symbol_exclusive()
                 # LEVERAGE is a notional sizing ceiling; portfolio uses a
                 # risk-matrix margin model. Do NOT set isolated leverage.
             else:
@@ -474,7 +519,7 @@ class Bot:
         if position_size(self.exchange_position())!=0 or self.matching_orders():
             self.halt("Exchange not flat/clean at new entry candle")
         if getattr(self.cfg,"margin_mode","isolated")=="portfolio":
-            self.assert_portfolio_account_clean(require_flat=True)
+            self.assert_portfolio_symbol_exclusive(require_flat=True)
         equity=self.wallet_check()
         if equity<self.cfg.margin+1:
             self.emit("WARN","skip",reason="insufficient_exchange_equity")
@@ -498,9 +543,15 @@ class Bot:
                 # fill is known. Replaced using actual /v2/positions liq price.
                 buffer=self.preliq_parameters(price)
                 if getattr(self.cfg,"margin_mode","isolated")=="portfolio":
-                    liq_est,near=portfolio_synthetic_stop(price,
-                        contracts*self.value,s["side"],equity,self.tick,buffer,
-                        getattr(self.cfg,"portfolio_shock_pct",1.0))
+                    if self.portfolio_external_exposure():
+                        # Other contracts have their own manual/bot owners.
+                        # Do not pretend a single-trade portfolio liquidation
+                        # estimate is valid. ATR bracket remains installed.
+                        near=None
+                    else:
+                        liq_est,near=portfolio_synthetic_stop(price,
+                            contracts*self.value,s["side"],equity,self.tick,buffer,
+                            getattr(self.cfg,"portfolio_shock_pct",1.0))
                 else:
                     liq_est=estimate_liquidation(price,s["side"],self.cfg.leverage,
                         float(self.product["maintenance_margin"]))
@@ -563,15 +614,16 @@ class Bot:
         try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:raise RuntimeError("Another bot runner already holds lock")
         if self.cfg.trading and getattr(self.cfg,"margin_mode","isolated")=="portfolio":
-            # Portfolio risk is account-wide, so BTC and ETH demo lanes MUST
-            # never independently send orders on the same demo account.
-            # With a common shared/state/demo parent only ONE can run.
-            global_lock_path=APP_DIR/"state"/self.cfg.mode/"portfolio_account_runner.lock"
+            # Different futures products may run independently, but multiple
+            # runners on the SAME product must never own the net position.
+            # Shared state symlink makes this lock stable across deployments.
+            global_lock_path=APP_DIR/"state"/self.cfg.mode/(
+                "portfolio_"+self.cfg.symbol.lower()+"_runner.lock")
             global_lock_path.parent.mkdir(parents=True,exist_ok=True)
             global_lock=open(global_lock_path,"w")
             try:fcntl.flock(global_lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
             except BlockingIOError:
-                raise RuntimeError("Portfolio account already has an active strategy runner")
+                raise RuntimeError("This futures product already has an active strategy runner")
         if self.is_halted():raise RuntimeError("Halted state persisted; inspect and reset manually")
         if self.db.unresolved():
             self.halt("Unresolved order intents; manual reconciliation required")
