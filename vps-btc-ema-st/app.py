@@ -15,6 +15,9 @@ def doctor(cfg):
     print("ORDER WRITES",cfg.trading,"OPTIONS PAPER ONLY",cfg.market=="options")
     print("CONFIGURED MARGIN MODE",cfg.margin_mode,"ETH FIXED BUFFER USD",cfg.eth_preliq_buffer_usd)
     print("FUTURES STRATEGY PROFILE",cfg.futures_strategy_profile,"BAR SECONDS",cfg.futures_bar_seconds)
+    if cfg.market=="options":
+        print("OPTIONS PAPER SIGNAL TIMEFRAME",cfg.options_timeframe,
+              "BAR SECONDS",cfg.options_bar_seconds,"ORDER WRITES",False)
     d=Delta(cfg)
     p=d.product(cfg.symbol)
     if p.get("symbol")!=cfg.symbol or p.get("contract_type")!="perpetual_futures":
@@ -68,6 +71,8 @@ def status(cfg):
         result={
           "lane":cfg.lane,"mode":cfg.mode,"order_writes_enabled":cfg.trading,
           "configured_strategy_profile":cfg.futures_strategy_profile,
+          "options_signal_timeframe":cfg.options_timeframe if cfg.market=="options" else None,
+          "options_bar_seconds":cfg.options_bar_seconds if cfg.market=="options" else None,
           "active_journal_strategy_profile":db.get("strategy_profile"),
           "trading_type":("quote_based_options_paper" if cfg.market=="options" else
                     "forward_futures_paper" if not cfg.trading and cfg.futures_paper else "exchange_futures"),
