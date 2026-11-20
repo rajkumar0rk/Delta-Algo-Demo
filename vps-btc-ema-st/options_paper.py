@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 from delta import Delta
 from store import Store
-from signals import BAR_SECONDS,closed_bars,signal,indicators,trailing_points,quantize_stop
+from signals import BAR_SECONDS,PROFILE_LEGACY,PROFILE_HOURLY,strategy_seconds,closed_bars,signal,indicators,trailing_points,quantize_stop
 
 SYM_RE=re.compile(r"^([CP])-(BTC|ETH)-(\d+(?:\.\d+)?)-(\d{6})$")
 IST=ZoneInfo("Asia/Kolkata")
@@ -111,10 +111,32 @@ class OptionsPaperBot:
         self.cfg=config
         self.db=Store(config.state_dir)
         self.db.claim_lane(config.asset,"options",config.mode,"options_paper")
+        # One options timeframe owns one persistent paper account. Never
+        # silently switch timeframe and reuse an open 15m CALL/PUT position.
+        timeframe=getattr(config,"options_timeframe","15m")
+        if timeframe not in ("15m","1h"):
+            raise ValueError("Unsupported options paper timeframe")
+        old=self.db.get("options_timeframe")
+        if old is not None and old!=timeframe:
+            if self.db.get("paper_position") or self.db.get("paper_exit_pending"):
+                raise ValueError("Cannot change options signal timeframe with a live paper position or pending exit")
+            raise ValueError("Options 15m and 1h require separate persistent STATE_DIR values")
+        if old is None:
+            if timeframe=="1h" and self.db.get("paper_position"):
+                raise ValueError("Cannot adopt an existing options paper position into the new 1h strategy")
+            self.db.set("options_timeframe",timeframe)
         self.api=Delta(config)
         if self.db.get("paper_wallet") is None:
             # Atomic baseline persisted. Never reinitialize a previous wallet.
             self.db.paper_transition(config.portfolio,None,{"kind":"paper_account_initialized"})
+
+    @property
+    def signal_profile(self):
+        return PROFILE_HOURLY if getattr(self.cfg,"options_timeframe","15m")=="1h" else PROFILE_LEGACY
+
+    @property
+    def signal_bar_seconds(self):
+        return strategy_seconds(self.signal_profile)
 
     def event(self,level,kind,**data):
         self.db.event(level,kind,asset=self.cfg.asset,market="options",**data)
@@ -132,9 +154,11 @@ class OptionsPaperBot:
 
     def bars(self):
         now=time.time()
-        start=int((now-10)//BAR_SECONDS)*BAR_SECONDS-1000*BAR_SECONDS
-        candles=self.api.candles(start,int(now)+1,symbol=self.cfg.symbol)
-        f=closed_bars(candles,now)
+        duration=self.signal_bar_seconds
+        start=int((now-10)//duration)*duration-1000*duration
+        candles=self.api.candles(start,int(now)+1,symbol=self.cfg.symbol,
+                                 resolution="1h" if duration==3600 else "15m")
+        f=closed_bars(candles,now,bar_seconds=duration)
         self.db.set("last_market_bar",str(f.index[-1]))
         return f
 
@@ -180,10 +204,14 @@ class OptionsPaperBot:
         if not state or state["day"]!=day:
             state={"day":day,"start":balance,"entries":0}
             self.db.set("paper_day",state)
-        if state["entries"]>=self.cfg.max_trades:
+        # No arbitrary trade-count/daily-loss caps unless configured.
+        # Older tests/consumers explicitly supply these optional limits.
+        max_trades=getattr(self.cfg,"max_trades",0)
+        daily_loss=getattr(self.cfg,"daily_loss_limit",0)
+        if max_trades and state["entries"]>=max_trades:
             self.event("INFO","paper_entry_skipped",reason="max_trades_day")
             return
-        if balance<state["start"]-self.cfg.daily_loss_limit:
+        if daily_loss and balance<state["start"]-daily_loss:
             self.event("WARN","paper_entry_skipped",reason="daily_loss_limit")
             return
         if abs(last-s["signal_close"])/s["signal_close"]>0.002:
@@ -207,7 +235,7 @@ class OptionsPaperBot:
         sign=1 if s["side"]=="buy" else -1
         tick=0.5 if self.cfg.asset=="BTC" else 0.05
         stop=quantize_stop(mark-sign*s["stop_distance_points"],tick,s["side"])
-        activation,trailing=trailing_points(self.cfg.asset,mark)
+        activation,trailing=trailing_points(self.cfg.asset,mark,profile=self.signal_profile)
         pos={
             "asset":self.cfg.asset,"symbol":product["symbol"],
             "product_id":product["id"],"option_type":"CALL" if sign==1 else "PUT",
@@ -328,7 +356,7 @@ class OptionsPaperBot:
             if flip:
                 self.close("underlying_supertrend_flip",mark)
             return
-        s=signal(f,asset=self.cfg.asset)
+        s=signal(f,asset=self.cfg.asset,profile=self.signal_profile)
         self.db.set("latest_signal",s or {"bar_ts":bar_ts,"side":"none"})
         if s:
             self.event("INFO","underlying_signal",**s)
@@ -337,7 +365,8 @@ class OptionsPaperBot:
     def tick_once(self):
         last,mark=self.market()
         self.manage(mark)
-        closed=int((time.time()-10)//BAR_SECONDS)*BAR_SECONDS-BAR_SECONDS
+        duration=self.signal_bar_seconds
+        closed=int((time.time()-10)//duration)*duration-duration
         prev=self.db.get("processed_bar")
         if prev is None or prev<closed:
             self.on_bar(self.bars(),last,mark)
@@ -352,7 +381,9 @@ class OptionsPaperBot:
                 estimate=None
         self.db.set("heartbeat",{"now":time.time(),"asset":self.cfg.asset,
             "market":"options","mode":self.cfg.mode,"trading_enabled":False,
-            "paper":True,"mark":mark,"last":last,"active":p})
+            "paper":True,"mark":mark,"last":last,"active":p,
+            "options_timeframe":getattr(self.cfg,"options_timeframe","15m"),
+            "signal_profile":self.signal_profile})
         self.db.set("paper_equity_bid_estimate",estimate)
         self.db.set("paper_wallet_cash",cash)
 
