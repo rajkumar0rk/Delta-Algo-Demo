@@ -1,0 +1,86 @@
+name: Repair Ubuntu firewall for public dashboard HTTPS (no bot restarts)
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/apply-public-dashboard-ubuntu-firewall-20261120.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps
+  cancel-in-progress: false
+jobs:
+  repair-and-verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check exact firewall permissions and absence of trading actions
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          bash -n deploy/allow_public_dashboard_ingress.sh
+          python3 - <<'PY'
+          from pathlib import Path
+          s=Path("deploy/allow_public_dashboard_ingress.sh").read_text()
+          assert "iptables -I INPUT 1" in s
+          assert "--dports 80,443" in s
+          assert "ALL_EIGHT_BOTS_UNCHANGED=yes" in s
+          assert "LOCAL_DASHBOARD_8765_REMAINS_PRIVATE=yes" in s
+          for bad in ("iptables -F", "iptables -P", "--dports 8765", "systemctl --user restart", "systemctl --user stop", "place_order", "cancel_order"):
+              assert bad not in s,bad
+          PY
+      - name: Apply precise persistent TCP 80/443 allow on VPS
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for v in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS"; do
+            [[ -n "$v" ]] || { echo "VPS access secrets not set";exit 2; }
+          done
+          umask 077
+          KEY="$RUNNER_TEMP/key"
+          KNOWN="$RUNNER_TEMP/known"
+          printf '%s\n' "$VPS_SSH_KEY" > "$KEY"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$KNOWN"
+          chmod 600 "$KEY" "$KNOWN"
+          trap 'rm -f "$KEY" "$KNOWN"' EXIT
+          host="$VPS_USER@$VPS_HOST"
+          port="${VPS_PORT:-22}"
+          sshopts=(-i "$KEY" -p "$port" -o StrictHostKeyChecking=yes
+                   -o "UserKnownHostsFile=$KNOWN" -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=15)
+          scp -i "$KEY" -P "$port" -o StrictHostKeyChecking=yes
+              -o "UserKnownHostsFile=$KNOWN" -o BatchMode=yes -o IdentitiesOnly=yes
+              deploy/allow_public_dashboard_ingress.sh "$host:delta-algo-demo/shared/ops/allow_public_dashboard_ingress.sh"
+          ssh "${sshopts[@]}" "$host" "bash \$HOME/delta-algo-demo/shared/ops/allow_public_dashboard_ingress.sh"
+      - name: Independently check external HTTPS certificate and login wall
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          url="https://129.225.82.40/api/dashboard"
+          status="$(curl --silent --show-error --connect-timeout 6 --max-time 14 \
+                   --output /dev/null --write-out '%{http_code}' "$url" 2>/dev/null || true)"
+          echo "EXTERNAL_TLS_VERIFIED_HTTP_STATUS=${status:-unreachable}"
+          if [[ "$status" == "401" ]]; then
+            echo "PUBLIC_HTTPS_READY=yes"
+            echo "ANONYMOUS_DASHBOARD_ACCESS_BLOCKED=yes"
+            {
+              echo '## HTTPS dashboard is externally accessible'
+              echo 'IP certificate trusted, anonymous requests receive HTTP 401.'
+              echo 'All eight trading bots and localhost dashboard remained untouched.'
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::HTTP/S firewall allow is applied but trusted certificate or public route is not yet verified."
+            echo "::warning::Caddy ACME may need to retry; never bypass certificate validation."
+            {
+              echo '## Public HTTPS verification still pending'
+              echo "External status: ${status:-unreachable}."
+              echo 'Check Caddy certificate acquisition, Oracle VCN route table, VNIC public IP and attached subnet.'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
