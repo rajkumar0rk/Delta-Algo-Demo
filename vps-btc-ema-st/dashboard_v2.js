@@ -24,6 +24,7 @@ function setView(name){
  document.querySelectorAll("[data-nav]").forEach(b=>b.classList.toggle("active",b.dataset.nav===name));
  const titles={overview:["Every strategy. One live view.","Nine independent services · Real Demo orders separated from paper estimates"],strategies:["Individual strategy details","Every setting, position, signal, and fee source"],ledger:["Trades, fills & events","Separate journal history per strategy"],performance:["Performance by strategy","Monthly paper P&L and costs, without double counting"],health:["Operational health & safety","Fresh heartbeats, process state and shared-account risks"]};
  $("page-title").textContent=titles[name][0];$("page-subtitle").textContent=titles[name][1];
+ if(name==="ledger")configureHistoryKind();
  if(model)render();if(name==="ledger")loadHistory();
 }
 function makeLaneCard(s){
@@ -70,7 +71,7 @@ function initSelectors(){
   const e=$(id);
   for(const s of model.lanes){const o=node("option",s.label+" · "+(s.paper?"Paper":"Demo orders"));o.value=s.id;e.append(o)}
   e.value=selected;
-  e.addEventListener("change",()=>{selected=e.value;historyOffset=0;syncSelectors();if(view==="ledger")configureHistoryKind();render();if(view==="ledger")loadHistory()});
+  e.addEventListener("change",()=>{selected=e.value;historyOffset=0;syncSelectors();configureHistoryKind();render();if(view==="ledger")loadHistory()});
  }
  configureHistoryKind();
 }
