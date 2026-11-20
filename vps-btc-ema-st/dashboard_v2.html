@@ -1,0 +1,365 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Delta Demo · Trading Command Center</title>
+<style>
+:root{--bg:#080f1d;--shell:#0b1424;--surface:#101d30;--surface2:#14243a;--raised:#192a41;--line:#23364f;--text:#e9f3ff;--muted:#91a8c3;--soft:#69839f;--teal:#5be0ca;--blue:#75a7ff;--good:#5fe0af;--warn:#f5c47c;--bad:#ff8394;--violet:#a99bff;--shadow:0 14px 50px #0206114d}
+*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;font:13.5px/1.55 Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--text);background:radial-gradient(70vw 32vw at 73% -10%,#10294a 0%,transparent 85%),var(--bg)}
+button,select{font:inherit}button{cursor:pointer}button:focus-visible,select:focus-visible{outline:2px solid var(--teal);outline-offset:3px}button:disabled{opacity:.4;cursor:not-allowed}
+a{color:var(--teal);text-decoration:none}a:hover{text-decoration:underline}.layout{display:flex;min-height:100vh}.sidebar{position:sticky;top:0;align-self:flex-start;min-height:100vh;width:242px;flex:0 0 242px;padding:26px 17px 20px;border-right:1px solid var(--line);background:linear-gradient(180deg,#0d192b,#0b1424 75%);display:flex;flex-direction:column}
+.brand{display:flex;gap:11px;align-items:center;padding:3px 9px 22px}.brand-logo{width:37px;height:37px;border-radius:12px;display:grid;place-items:center;background:linear-gradient(145deg,#1dc6b9,#3b6ee9);color:#08172c;font-weight:900;font-size:21px;box-shadow:0 7px 24px #1bd3c12b}.brand-name{font-weight:790;font-size:16px;letter-spacing:-.55px;line-height:1.2}.brand-sub{font-size:10px;color:var(--muted);font-weight:550;letter-spacing:.08em}
+.nav-label{padding:13px 12px 7px;font-size:10px;letter-spacing:.11em;text-transform:uppercase;color:var(--soft);font-weight:750}.nav{display:flex;flex-direction:column;gap:5px}.nav button{text-align:left;background:transparent;border:1px solid transparent;color:var(--muted);border-radius:10px;padding:10px 12px;display:flex;align-items:center;gap:12px;font-weight:570;white-space:nowrap}.nav button:hover{background:#16273c;color:var(--text)}.nav button.active{background:#17334a;border-color:#2c5363;color:var(--teal);font-weight:740}.nav-icon{font-size:15px;width:19px;text-align:center}.sidebar-bottom{margin-top:auto;border-top:1px solid var(--line);padding:17px 9px 0;color:var(--muted);font-size:11px}.sidebar-bottom b{color:var(--text)}.tiny-dot{width:7px;height:7px;background:var(--good);border-radius:50%;display:inline-block;margin-right:6px}
+.main{flex:1;min-width:0;max-width:1850px;margin:0 auto;padding:29px clamp(18px,3vw,52px) 48px}.mast{display:flex;justify-content:space-between;align-items:center;gap:18px;margin-bottom:29px}.eyebrow{font-size:10px;letter-spacing:.13em;text-transform:uppercase;color:var(--teal);font-weight:780;margin-bottom:7px}.mast h1{font-size:clamp(22px,2.5vw,31px);margin:0;line-height:1.25;letter-spacing:-.9px;font-weight:800}.mast p{margin:7px 0 0;color:var(--muted);font-size:12px}.mast-controls{display:flex;align-items:center;flex-wrap:wrap;justify-content:end;gap:10px}.live-tag{display:flex;gap:7px;align-items:center;color:var(--teal);border:1px solid #2d5761;background:#112b37;padding:7px 11px;border-radius:25px;white-space:nowrap;font-size:11px;font-weight:750}.readonly{border:1px solid var(--line);border-radius:25px;color:var(--muted);padding:7px 11px;white-space:nowrap;font-size:11px;font-weight:680}.control{color:var(--text);background:var(--surface2);border:1px solid var(--line);padding:9px 12px;border-radius:9px}.control:hover{border-color:#426280}.time{font-size:10px;color:var(--soft);text-align:right;margin-top:6px}
+.banner{border:1px solid #765c32;background:#292216;color:#f2cc8b;border-radius:12px;padding:12px 15px;margin:0 0 20px;font-size:12px;line-height:1.6}.banner b{color:#ffdc9e}
+.section-head{display:flex;justify-content:space-between;align-items:flex-end;gap:16px;margin:22px 0 14px;flex-wrap:wrap}.section-head h2{font-size:16px;letter-spacing:-.35px;margin:0 0 3px}.section-head p{font-size:11.5px;color:var(--muted);margin:0}.small-link{font-size:11px;color:var(--teal)}.kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:13px}.kpi,.panel,.strategy-card{background:linear-gradient(158deg,#132238 0%,#101c2d 95%);border:1px solid var(--line);border-radius:13px;box-shadow:0 7px 24px #02070b20}.kpi{padding:17px 19px;min-height:112px}.kpi .label{font-size:11px;color:var(--muted)}.kpi .big{font-size:31px;line-height:1.35;margin:6px 0 2px;letter-spacing:-.9px;font-weight:800;font-variant-numeric:tabular-nums}.kpi .hint{color:var(--soft);font-size:10.5px}.green{color:var(--good)}.red{color:var(--bad)}.yellow{color:var(--warn)}.teal{color:var(--teal)}.muted{color:var(--muted)}.mono{font-family:ui-monospace,Menlo,Consolas,monospace}.num{font-variant-numeric:tabular-nums}
+.lane-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.strategy-card{text-align:left;padding:17px 17px 13px;min-width:0;color:var(--text);transition:border-color .14s,transform .14s}.strategy-card:hover{border-color:#4b8a93;transform:translateY(-2px)}.strategy-card.selected{border-color:var(--teal)}.card-top{display:flex;justify-content:space-between;gap:9px;align-items:center;margin-bottom:9px}.token{display:inline-grid;place-items:center;border-radius:9px;width:30px;height:30px;font-size:16px;background:#24334d;color:#f8d899;font-weight:850;flex-shrink:0}.token.eth{background:#2d2851;color:#cbbaff}.lane-name{font-size:13px;font-weight:780;letter-spacing:-.1px}.lane-desc{font-size:10px;color:var(--muted);margin-top:2px}.badge{border:1px solid var(--line);background:#1a2d41;border-radius:6px;padding:4px 7px;font-size:10px;font-weight:760;white-space:nowrap}.badge.healthy{color:var(--good);border-color:#2d6551;background:#16342e}.badge.stale,.badge.starting,.badge.health_unverified{color:var(--warn);border-color:#625337;background:#2f291e}.badge.halted,.badge.offline,.badge.config_error,.badge.journal_error{color:var(--bad);border-color:#633f4b;background:#30202b}.badge.not_started{color:var(--muted)}.lane-stats{display:grid;grid-template-columns:1fr 1fr;gap:7px;margin:13px 0}.lane-stats .value{font-weight:780;font-size:18px;letter-spacing:-.35px}.lane-stats small{display:block;color:var(--muted);font-size:10px}.lane-bottom{border-top:1px solid var(--line);display:flex;justify-content:space-between;align-items:center;gap:8px;padding-top:10px;color:var(--soft);font-size:10.5px}.lane-bottom strong{color:var(--muted);font-weight:600}.panel{padding:19px}.panel h3{font-size:14px;margin:0 0 13px;letter-spacing:-.3px}.split{display:grid;grid-template-columns:1fr 1fr;gap:13px}.triple{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:13px}.detail-kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:13px;margin-bottom:14px}.mini{font-size:10px;color:var(--muted);margin-bottom:5px}.mini-val{font-size:21px;font-weight:800;letter-spacing:-.4px}.row{display:flex;justify-content:space-between;align-items:flex-start;gap:14px;border-bottom:1px solid #23364f;padding:9px 0;font-size:12px}.row:last-child{border-bottom:0}.row span{color:var(--muted)}.row b{text-align:right;overflow-wrap:anywhere;max-width:64%;font-weight:670}.section-controls{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:0 0 15px;flex-wrap:wrap}.section-controls select,.filter{border:1px solid var(--line);background:var(--surface2);color:var(--text);border-radius:8px;padding:10px 12px;min-width:185px}.tablewrap{overflow:auto;width:100%;border-radius:10px;border:1px solid var(--line)}table{width:100%;min-width:660px;border-collapse:collapse;font-variant-numeric:tabular-nums}th{background:#16273b;color:var(--muted);font-size:10px;letter-spacing:.065em;text-transform:uppercase;font-weight:700;text-align:left}td{font-size:11.5px;color:#ccdaea}th,td{padding:12px 13px;border-bottom:1px solid #22354a;white-space:nowrap}tbody tr:hover{background:#18283c}tbody tr:last-child td{border-bottom:0}.center-note{text-align:center;padding:30px 12px;color:var(--muted);font-size:12px}.pill{padding:3px 7px;border-radius:5px;background:#233b4b;color:var(--teal);font-size:10px;font-weight:770}.pill.paper{background:#312b46;color:#c7b3ff}.pill.order{background:#213a42;color:var(--teal)}
+.note{font-size:11px;color:var(--muted);line-height:1.7;padding:12px 14px;border-radius:9px;background:#152538;border:1px solid var(--line);margin-top:12px}.note strong{color:var(--text)}.view[hidden]{display:none!important}.view{animation:fade .15s ease-out}@keyframes fade{from{opacity:.7;transform:translateY(3px)}to{opacity:1;transform:translateY(0)}}
+.position-head{display:flex;gap:11px;align-items:center}.position-indicator{width:9px;height:9px;border-radius:50%;background:var(--muted)}.position-indicator.open{background:var(--teal);box-shadow:0 0 14px #53d9cf64}.danger{border-color:#744d53;background:#281b29;color:#ffb3ba}.chart-rows{display:grid;gap:10px;margin-top:8px}.chart-row{display:grid;grid-template-columns:75px 1fr 95px;align-items:center;gap:12px;font-size:11px}.chart-track{height:10px;border-radius:6px;background:#0a1423;border:1px solid #22334a;overflow:hidden}.chart-fill{height:100%;border-radius:5px;background:var(--good)}.chart-fill.loss{background:var(--bad)}.errorbox{padding:14px 16px;border:1px solid #87525a;background:#2d2029;color:#ffc0c7;border-radius:10px;margin-bottom:15px;display:none}.errorbox.visible{display:block}
+.pagination{display:flex;align-items:center;justify-content:end;gap:9px;margin-top:12px;font-size:11px;color:var(--muted)}.pagination button{border:1px solid var(--line);background:var(--surface2);color:var(--text);padding:7px 12px;border-radius:8px}
+#toast{font-size:11px;color:var(--soft)}.wide{grid-column:1/-1}footer{border-top:1px solid var(--line);margin-top:30px;padding-top:16px;display:flex;justify-content:space-between;gap:15px;flex-wrap:wrap;color:var(--soft);font-size:10.5px}
+@media(min-width:1500px){.lane-grid{grid-template-columns:repeat(4,minmax(0,1fr))}}
+@media(max-width:1170px){.sidebar{width:204px;flex-basis:204px}.main{padding:26px 20px}.detail-kpis{grid-template-columns:repeat(2,1fr)}.kpis{grid-template-columns:repeat(2,1fr)}}
+@media(max-width:760px){.layout{display:block}.sidebar{position:relative;width:100%;min-height:0;border-right:0;border-bottom:1px solid var(--line);padding:12px 14px 8px}.brand{padding:4px 5px 9px}.nav{flex-direction:row;overflow:auto;scrollbar-width:thin;padding-bottom:2px}.nav-label,.sidebar-bottom{display:none}.nav button{padding:8px 11px;font-size:11px;gap:5px}.nav-icon{font-size:13px}.main{padding:22px 14px 40px}.mast{align-items:flex-start}.mast-controls{justify-content:start}.split,.triple{grid-template-columns:1fr}.lane-grid{grid-template-columns:1fr 1fr}.kpis{gap:9px}.kpi{padding:14px}.kpi .big{font-size:25px}}
+@media(max-width:510px){.lane-grid{grid-template-columns:1fr}.mast h1{font-size:24px}.mast{display:block}.mast-controls{margin-top:14px}.detail-kpis{grid-template-columns:1fr 1fr;gap:8px}.panel{padding:14px}.section-controls select,.filter{min-width:100%;width:100%}.chart-row{grid-template-columns:60px 1fr 75px;gap:7px}}
+</style>
+</head>
+<body>
+<div class="layout">
+<aside class="sidebar">
+ <div class="brand"><div class="brand-logo">◈</div><div><div class="brand-name">Delta Command</div><div class="brand-sub">STRATEGY OPERATIONS</div></div></div>
+ <div class="nav-label">WORKSPACE</div>
+ <nav class="nav" aria-label="Dashboard sections">
+  <button data-nav="overview" class="active"><span class="nav-icon">▦</span> Overview</button>
+  <button data-nav="strategies"><span class="nav-icon">◫</span> Strategies</button>
+  <button data-nav="ledger"><span class="nav-icon">≡</span> Trade ledger</button>
+  <button data-nav="performance"><span class="nav-icon">▥</span> Performance</button>
+  <button data-nav="health"><span class="nav-icon">◉</span> Health &amp; safety</button>
+ </nav>
+ <div class="sidebar-bottom"><div><i class="tiny-dot"></i>Delta Exchange India</div><div style="margin-top:8px"><b>DEMO</b> · No real money order access</div><div style="margin-top:8px">Dashboard is read-only.<br>Trading services run independently.</div></div>
+</aside>
+<div class="main">
+ <header class="mast">
+  <div><div class="eyebrow">TRADING OPERATIONS / DEMO</div><h1 id="page-title">Every strategy. One live view.</h1><p id="page-subtitle">BTCUSD + ETHUSD · Futures and options · All nine services</p></div>
+  <div><div class="mast-controls"><span class="live-tag"><span class="tiny-dot"></span> DEMO / TESTNET</span><span class="readonly">READ ONLY</span><button class="control" id="refresh-button" title="Refresh now">⟳ Refresh</button><button class="control" id="pause-button" title="Pause automatic refresh">Ⅱ Pause</button></div><div class="time" id="last-updated">Connecting to VPS…</div></div>
+ </header>
+ <div class="errorbox" role="status" id="error"></div>
+ <div class="banner"><b>Execution clarity:</b> BTC and ETH 1H futures can write orders on the shared Delta Demo Portfolio Margin account. The other six trading strategies are independent <b>paper simulations</b>. Shared exchange equity is displayed per symbol but must <b>never be added together</b>.</div>
+ <section class="view" id="view-overview">
+  <div class="kpis" id="overview-kpis"><div class="kpi">Loading current service health…</div></div>
+  <div class="section-head"><div><h2>Exchange-order strategies</h2><p>1-hour futures · Real orders on Demo only</p></div><span class="pill order">2 ORDER-WRITING</span></div>
+  <div class="lane-grid" id="overview-exchange"></div>
+  <div class="section-head"><div><h2>Forward paper strategies</h2><p>15-minute futures, 15-minute options and 1-hour options</p></div><span class="pill paper">6 PAPER LANES</span></div>
+  <div class="lane-grid" id="overview-paper"></div>
+  <div class="split" style="margin-top:18px">
+   <div class="panel"><h3>Account and portfolio notes</h3><div id="overview-notes"></div></div>
+   <div class="panel"><h3>Latest activity</h3><div id="overview-activity"></div></div>
+  </div>
+ </section>
+ <section class="view" id="view-strategies" hidden>
+  <div class="section-controls"><div><h2 id="details-title" style="margin:0">Strategy details</h2><p class="muted" style="font-size:11px;margin:3px 0">Select any lane to inspect its actual persistent journal</p></div><select id="detail-select" aria-label="Select strategy lane"></select></div>
+  <div class="detail-kpis" id="detail-kpis"></div>
+  <div class="split">
+   <div class="panel"><h3><span class="position-indicator" id="position-dot"></span> Position &amp; protective exits</h3><div id="detail-position"></div></div>
+   <div class="panel"><h3>Strategy configuration</h3><div id="detail-config"></div></div>
+   <div class="panel"><h3>Signal and market state</h3><div id="detail-market"></div></div>
+   <div class="panel"><h3>Execution costs and accounting</h3><div id="detail-costs"></div></div>
+  </div>
+  <div class="note" id="detail-note"></div>
+ </section>
+ <section class="view" id="view-ledger" hidden>
+  <div class="section-controls"><div><h2 style="margin:0">Strategy trade ledger</h2><p class="muted" style="font-size:11px;margin:3px 0">Closed paper trades, exchange fills, and event history are separate sources</p></div><select id="ledger-select" aria-label="Select ledger strategy lane"></select></div>
+  <div class="section-controls"><div class="filters" style="display:flex;align-items:center;gap:9px"><select id="ledger-kind" aria-label="Ledger category"></select></div><div class="muted" style="font-size:11px" id="ledger-count">—</div></div>
+  <div class="panel"><div class="tablewrap"><table><thead id="ledger-head"></thead><tbody id="ledger-body"><tr><td>Loading…</td></tr></tbody></table></div><div class="pagination"><button id="ledger-prev">Previous</button><span id="ledger-page">—</span><button id="ledger-next">Next</button></div><div class="note" id="ledger-note"></div></div>
+ </section>
+ <section class="view" id="view-performance" hidden>
+  <div class="section-controls"><div><h2 style="margin:0">P&amp;L analysis</h2><p class="muted" style="font-size:11px;margin:3px 0">Each strategy is tracked individually; simulations are never mixed with exchange equity</p></div><select id="performance-select" aria-label="Select performance strategy lane"></select></div>
+  <div class="detail-kpis" id="performance-kpis"></div>
+  <div class="split">
+   <div class="panel"><h3>Monthly realized P&amp;L</h3><div id="monthly-chart" class="chart-rows"></div><p class="muted" style="font-size:10px" id="monthly-foot"></p></div>
+   <div class="panel"><h3>Cost and drawdown review</h3><div id="performance-details"></div></div>
+  </div>
+  <div class="panel" style="margin-top:13px"><h3>Monthly trade ledger</h3><div class="tablewrap"><table><thead><tr><th>Month (UTC)</th><th>Closed trades</th><th>Net P&amp;L</th><th>Commissions</th><th>GST</th></tr></thead><tbody id="monthly-table"></tbody></table></div></div>
+ </section>
+ <section class="view" id="view-health" hidden>
+  <div class="section-head"><div><h2>Service health and execution safety</h2><p>Compare systemd process state with the last journal heartbeat</p></div><button class="control" id="health-refresh">⟳ Check again</button></div>
+  <div class="panel"><div class="tablewrap"><table><thead><tr><th>Unit / strategy</th><th>Timeframe</th><th>Execution</th><th>systemd</th><th>Heartbeat</th><th>Health</th><th>Last event</th></tr></thead><tbody id="health-body"></tbody></table></div></div>
+  <div class="section-head"><div><h2>Risk, provenance and data boundaries</h2><p>Do not confuse modeled option or futures returns with exchange settlements</p></div></div>
+  <div class="split">
+   <div class="panel"><h3>Shared Portfolio Margin</h3><div class="row"><span>BTC / ETH exchange equity</span><b id="shared-equity">—</b></div><div class="row"><span>Account separation</span><b class="yellow">Shared Demo account</b></div><div class="row"><span>Per-bot position ownership</span><b>Only one bot per netted contract</b></div><div class="row"><span>Manual trades same contract</span><b class="yellow">Not independently isolated</b></div><div class="note">The 1H bots can hold different BTC and ETH contracts, but share collateral. Delta combines same-contract positions within the account. A reduce-only order is not a bot-specific ownership guarantee.</div></div>
+   <div class="panel"><h3>Read-only safeguards</h3><div class="row"><span>Exchange API calls from dashboard</span><b class="green">None</b></div><div class="row"><span>Order placement/cancellation</span><b class="green">Not available</b></div><div class="row"><span>SQLite access</span><b>Read-only (no writes)</b></div><div class="row"><span>Network exposure</span><b>127.0.0.1 via SSH tunnel</b></div><div class="row"><span>State isolation</span><b>Separate journals by lane</b></div><div class="note">A healthy green service does not guarantee successful entries, stops, fills or profitable trades. Review venue orders separately for any open position.</div></div>
+  </div>
+  <div class="panel" style="margin-top:13px"><h3>Data quality disclosures</h3><div id="warning-list"></div></div>
+ </section>
+ <footer><div>Delta Demo · Nine-strategy command center · Localhost SSH tunnel only</div><div>Times in IST (UTC+05:30) · Auto-refresh every 5 seconds · No trade controls</div></footer>
+</div></div>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+let model=null,selected="BTC_futures",view="overview",paused=false,historyOffset=0,historyKind="fills",historyCount=0,historyMore=false;
+const PAGE_SIZE=35;
+const tz={timeZone:"Asia/Kolkata",year:"numeric",month:"short",day:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false};
+const money=(n,dec=2)=>n===null||n===undefined||n===""||!Number.isFinite(Number(n))?"—":(Number(n)<0?"−$":"$")+Math.abs(Number(n)).toLocaleString("en-US",{minimumFractionDigits:dec,maximumFractionDigits:dec});
+const number=(n,dec=0)=>n===null||n===undefined||!Number.isFinite(Number(n))?"—":Number(n).toLocaleString("en-US",{minimumFractionDigits:dec,maximumFractionDigits:dec});
+const percent=n===null||n===undefined||!Number.isFinite(Number(n))?"—":Number(n).toFixed(2)+"%";
+const timefmt=s=>{if(!s)return "—";let d=new Date(s);return Number.isNaN(d.getTime())?"—":d.toLocaleString("en-IN",tz)+" IST"};
+const ago=n=>n===null||n===undefined||!Number.isFinite(Number(n))?"No heartbeat":Number(n).toFixed(1)+"s ago";
+const lower=(s)=>String(s||"").replaceAll("_"," ").toLowerCase();
+const lane=id=>model?.lanes.find(x=>x.id===id)||null;
+function node(tag,text,cls){const e=document.createElement(tag);if(text!==undefined&&text!==null)e.textContent=String(text);if(cls)e.className=cls;return e}
+function clear(id){const e=$(id);e.replaceChildren();return e}
+function appendTextRow(dest,label,value,clazz){const e=node("div",null,"row"),l=node("span",label),v=node("b",value===null||value===undefined||value===""?"—":value,clazz);e.append(l,v);dest.append(e);return e}
+function chip(status){const x=node("span",lower(status),"badge "+String(status||"not_started"));return x}
+function tone(n){return n===null||n===undefined?"":Number(n)<0?"red":Number(n)>0?"green":""}
+function metric(label,value,hint,clazz){const el=node("div",null,"kpi");el.append(node("div",label,"label"),node("div",value,"big "+(clazz||"")),node("div",hint||"","hint"));return el}
+function setView(name){
+ if(!["overview","strategies","ledger","performance","health"].includes(name))return;
+ view=name;
+ document.querySelectorAll(".view").forEach(s=>s.hidden=s.id!=="view-"+name);
+ document.querySelectorAll("[data-nav]").forEach(b=>b.classList.toggle("active",b.dataset.nav===name));
+ const titles={overview:["Every strategy. One live view.","Nine independent services · Real Demo orders separated from paper estimates"],strategies:["Individual strategy details","Every setting, position, signal, and fee source"],ledger:["Trades, fills & events","Separate journal history per strategy"],performance:["Performance by strategy","Monthly paper P&L and costs, without double counting"],health:["Operational health & safety","Fresh heartbeats, process state and shared-account risks"]};
+ $("page-title").textContent=titles[name][0];$("page-subtitle").textContent=titles[name][1];
+ if(model)render();if(name==="ledger")loadHistory();
+}
+function makeLaneCard(s){
+ const box=node("button",null,"strategy-card");box.type="button";box.setAttribute("aria-label","Inspect "+s.label);
+ const top=node("div",null,"card-top"),group=node("div",null,"position-head");
+ group.append(node("div",s.asset==="BTC"?"₿":"Ξ","token "+(s.asset==="ETH"?"eth":"")));
+ const text=node("div",null);text.append(node("div",s.label,"lane-name"),node("div",s.paper?"PAPER SIMULATION":"DEMO EXCHANGE ORDERS","lane-desc"));group.append(text);
+ top.append(group,chip(s.state));box.append(top);
+ const stats=node("div",null,"lane-stats");
+ const left=node("div");left.append(node("small",s.paper?"CLOSED PAPER NET":"EST. FILL NET"),node("div",money(s.closed_net_usd),"value "+tone(s.closed_net_usd)));
+ const right=node("div");right.append(node("small",s.paper?"CLOSED TRADES":"EXCHANGE FILLS"),node("div",number(s.trades_count),"value"));
+ stats.append(left,right);box.append(stats);
+ const bottom=node("div",null,"lane-bottom");
+ bottom.append(node("span",(s.timeframe)+" · "+(s.paper?"PAPER":"DEMO ORDERS")),node("strong",ago(s.heartbeat_age_seconds)));
+ box.append(bottom);
+ box.addEventListener("click",()=>{selected=s.id;syncSelectors();setView("strategies")});
+ return box;
+}
+function renderOverview(){
+ const k=clear("overview-kpis");let act=model.active_bot_units;const dashboard=model.dashboard_service.state==="active";
+ k.append(metric("Running services",number(act+(dashboard?1:0))+" / 9","systemd-active processes",act===8&&dashboard?"green":"yellow"),
+          metric("Healthy strategy bots",number(model.healthy_bots)+" / 8","Recent heartbeat + no halt",model.healthy_bots===8?"green":"yellow"),
+          metric("Operational alerts",number(model.alerts),"Stale, offline or halted lanes",model.alerts?"red":"green"),
+          metric("Execution modes","6 + 2","6 paper · 2 Demo order-writing","teal"));
+ const ord=clear("overview-exchange"),paper=clear("overview-paper");
+ model.lanes.forEach(x=>(x.paper?paper:ord).append(makeLaneCard(x)));
+ const notes=clear("overview-notes");
+ const first=model.lanes.find(x=>x.id==="BTC_futures");
+ appendTextRow(notes,"Shared Delta account equity",money(first?.exchange_equity_usd));
+ appendTextRow(notes,"Real exchange contracts","BTCUSD / ETHUSD");
+ appendTextRow(notes,"Options exchange order access","Disabled (paper only)","green");
+ appendTextRow(notes,"Last API refresh",timefmt(model.fetched_at_utc));
+ const activity=clear("overview-activity");
+ const entries=model.lanes.filter(x=>x.last_event).map(x=>({label:x.label,event:x.last_event}))
+  .sort((a,b)=>String(b.event.time_utc).localeCompare(String(a.event.time_utc))).slice(0,5);
+ if(!entries.length)activity.append(node("div","No journal events yet.","center-note"));
+ entries.forEach(x=>appendTextRow(activity,x.label+" · "+x.event.kind,timefmt(x.event.time_utc)));
+}
+function syncSelectors(){
+ for(const id of ["detail-select","ledger-select","performance-select"]){const el=$(id);if(el.value!==selected)el.value=selected;}
+}
+function initSelectors(){
+ for(const id of ["detail-select","ledger-select","performance-select"]){
+  const e=$(id);
+  for(const s of model.lanes){const o=node("option",s.label+" · "+(s.paper?"Paper":"Demo orders"));o.value=s.id;e.append(o)}
+  e.value=selected;
+  e.addEventListener("change",()=>{selected=e.value;historyOffset=0;syncSelectors();if(view==="ledger")configureHistoryKind();render();if(view==="ledger")loadHistory()});
+ }
+ configureHistoryKind();
+}
+function formatPosition(p){
+ if(!p)return null;
+ return [
+  ["Contract / symbol",p.symbol],["Direction",p.side?.toUpperCase()],["Lots / size",p.contracts??p.size],
+  ["Entry price",money(p.entry??p.entry_underlying,2)],["Option kind",p.option_type],
+  ["Strike",p.strike],["Premium paid",money(p.entry_premium_usd)],
+  ["Entry option ask",money(p.entry_ask)],["Initial / ATR stop",money(p.strategy_atr_stop??p.initial_stop)],
+  ["Current stop",money(p.stop)],["Stop order ID",p.stop_id??p.stop_order_id],
+  ["Pre-liquidation stop",money(p.preliq_stop)],["Modeled liquidation",money(p.liq_proxy??p.exchange_liquidation_price)],
+  ["Margin/notional",p.margin_usd!=null?money(p.margin_usd)+" / "+money(p.notional_usd):null],
+  ["Trailing active",p.trail_active===undefined?null:p.trail_active?"Yes":"Not yet"],
+  ["Trail activation / distance",p.activation_points!=null?number(p.activation_points,2)+" / "+number(p.distance_points??p.trailing_distance_points,2):null],
+  ["Entry time",p.entry_time?timefmt(new Date(Number(p.entry_time)*1000).toISOString()):null]
+ ].filter(x=>x[1]!==undefined&&x[1]!==null);
+}
+function renderDetails(){
+ const s=lane(selected);if(!s)return;
+ $("details-title").textContent=s.label+" · Strategy details";syncSelectors();
+ const k=clear("detail-kpis");
+ k.append(metric(s.paper?"Closed paper net":"Estimated fills net",money(s.closed_net_usd),s.net_pnl_type,tone(s.closed_net_usd)),
+          metric(s.paper?"Completed trades":"Exchange fills",number(s.trades_count),s.paper?"Closed paper positions":"Fills are NOT completed trades"),
+          metric("Live heartbeat",ago(s.heartbeat_age_seconds),s.service_state+" · "+lower(s.state),s.state==="healthy"?"green":"yellow"),
+          metric(s.paper?"Paper cash":"Exchange equity",money(s.paper?s.paper_cash_usd:s.exchange_equity_usd),s.paper?"Independent simulated wallet":"Shared Delta Portfolio Margin"));
+ const position=clear("detail-position"),p=s.position;
+ $("position-dot").className="position-indicator"+(p?" open":"");
+ if(!p)position.append(node("div","No active "+(s.paper?"paper":"bot-owned")+" position in this journal.","center-note"));
+ else formatPosition(p).forEach(([a,b])=>appendTextRow(position,a,b));
+ if(s.pending||s.exit_pending)appendTextRow(position,"Pending execution / exit",s.pending?"Exchange order pending":"Paper exit waiting for valid bid","yellow");
+ const config=clear("detail-config");
+ appendTextRow(config,"Instrument",s.asset+"USD");
+ appendTextRow(config,"Strategy timeframe",s.timeframe+" · closed candles only");
+ appendTextRow(config,"Execution",s.paper?"Quote-based PAPER":"Delta DEMO exchange orders");
+ appendTextRow(config,"Signal logic","EMA20 pullback · Supertrend (10,3)");
+ appendTextRow(config,"Initial protective stop","2 × ATR(14)");
+ appendTextRow(config,"Trailing (BTC)",s.timeframe==="1H"?"Activate 100 · distance 50":"Activate 150 · distance 50");
+ appendTextRow(config,"Trailing (ETH)",s.timeframe==="1H"?"0.125% / 0.0625%":"0.1875% / 0.0625%");
+ if(s.market==="options"){
+  appendTextRow(config,"Option selection","Nearest liquid CALL / PUT");
+  appendTextRow(config,"Premium incl. entry costs",money(s.config.OPTION_PREMIUM_BUDGET_USD??10));
+  appendTextRow(config,"Expiry constraints","Min "+number(s.config.OPTION_MIN_DTE_HOURS??36)+" hours");
+ }else{
+  appendTextRow(config,"Margin setting",s.config.MARGIN_MODE||"Portfolio (check VPS)");
+  appendTextRow(config,"Target notional multiplier",number(s.config.LEVERAGE??100)+"× (not isolated guarantee)");
+  appendTextRow(config,"Margin per trade input",money(s.config.MARGIN_PER_TRADE_USD??10));
+  appendTextRow(config,"Preliq feature",s.config.PRELIQ_STOP_ENABLED===false?"Off":"On (exchange dependent)");
+ }
+ if(s.configuration_error)appendTextRow(config,"Config warning",s.configuration_error,"red");
+ const m=clear("detail-market");
+ appendTextRow(m,"Mark price",money(s.ticker?.mark,2));
+ appendTextRow(m,"Last trade price",money(s.ticker?.last,2));
+ appendTextRow(m,"Last completed candle",timefmt(s.last_candle));
+ appendTextRow(m,"Latest signal",s.latest_signal?.side?.toUpperCase()||"No signal");
+ appendTextRow(m,"Signal close",money(s.latest_signal?.signal_close));
+ appendTextRow(m,"Signal time",s.latest_signal?.bar_ts?timefmt(new Date(s.latest_signal.bar_ts*1000).toISOString()):"—");
+ appendTextRow(m,"Heartbeat age",ago(s.heartbeat_age_seconds));
+ appendTextRow(m,"Systemd state",s.service_state+" · "+(s.service_substate||"—"));
+ appendTextRow(m,"Halt status",s.halted?"HALTED":"No halt recorded",s.halted?"red":"green");
+ const costs=clear("detail-costs");
+ appendTextRow(costs,"Accounting source",s.paper?"Forward paper ledger":"Authenticated exchange fill journal");
+ appendTextRow(costs,"Fee model",s.fee_model);
+ appendTextRow(costs,"Commissions",money(s.fees_usd,4));
+ appendTextRow(costs,"GST",money(s.gst_usd,4));
+ appendTextRow(costs,"Profit factor",s.paper?number(s.profit_factor,2):"Not derivable from fill count");
+ appendTextRow(costs,"Drawdown",s.paper?percent(s.drawdown_pct):"Not available");
+ appendTextRow(costs,"Open equity marked to bid",s.paper?money(s.paper_equity_bid_usd):"—");
+ appendTextRow(costs,"Last fill sync",timefmt(s.last_fill_synced_at));
+ $("detail-note").textContent=s.stats_note||"This dashboard never sends trading commands.";
+}
+function configureHistoryKind(){
+ const s=lane(selected),el=$("ledger-kind"),wanted=s?.paper?"trades":"fills";
+ el.replaceChildren();
+ const opts=s?.paper?[["trades","Closed paper trades"],["events","Strategy events"]]:[["fills","Exchange fills"],["events","Strategy events"]];
+ for(const [key,text] of opts){const o=node("option",text);o.value=key;el.append(o)}
+ historyKind=wanted;el.value=wanted;historyOffset=0;
+}
+function renderTable(headers,rows){
+ const h=clear("ledger-head"),tr=node("tr");
+ headers.forEach(x=>tr.append(node("th",x)));h.append(tr);
+ const b=clear("ledger-body");
+ if(!rows.length){const r=node("tr"),td=node("td","No records found yet.","center-note");td.colSpan=headers.length;r.append(td);b.append(r);return}
+ for(const row of rows){const r=node("tr");row.forEach((v,i)=>{const e=node("td",v??"—");if((headers[i]||"").includes("Net")){e.className=tone(Number(String(v).replace(/[^0-9.\-]/g,"")))}r.append(e)});b.append(r)}
+}
+async function loadHistory(){
+ if(view!=="ledger")return;
+ const s=lane(selected);if(!s)return;
+ const q=new URLSearchParams({lane:selected,kind:historyKind,limit:String(PAGE_SIZE),offset:String(historyOffset)});
+ try{
+  const r=await fetch("/api/dashboard/history?"+q.toString(),{cache:"no-store"});
+  if(!r.ok)throw Error("History API HTTP "+r.status);
+  const j=await r.json();
+  historyMore=j.more;historyCount=j.total;
+  if(historyKind==="events"){
+   renderTable(["Time (IST)","Severity","Event","Safe details"],j.rows.map(x=>[
+    timefmt(x.time_utc),x.level,x.kind,JSON.stringify(x.details||{}).slice(0,160)]));
+  }else if(historyKind==="fills"){
+   renderTable(["Timestamp (IST)","Side","Lots","Fill price","Commission","Liquidation charge","Type"],j.rows.map(x=>[
+    timefmt(x.created_at),x.side,number(x.size,0),money(x.price),money(x.commission,4),money(x.liquidation_charge,4),x.fill_type]));
+  }else{
+   renderTable(["Closed (IST)","Contract","Side","Lots","Entry / ask","Exit / bid","Net P&L","Fees","GST","Exit reason"],j.rows.map(x=>[
+    timefmt(x.closed_at_utc),x.symbol,x.side?.toUpperCase(),number(x.contracts),
+    money(x.entry_price??x.option_buy_ask),money(x.exit_price??x.option_exit_bid),
+    money(x.net_pnl_usd),money(x.commissions_usd,4),money(x.gst_usd,4),x.reason]));
+  }
+  $("ledger-count").textContent=number(j.total)+" "+(historyKind==="trades"?"closed trades":historyKind==="fills"?"exchange fills":"journal events");
+  $("ledger-prev").disabled=historyOffset===0;$("ledger-next").disabled=!historyMore;
+  $("ledger-page").textContent=number(historyOffset+1)+"–"+number(Math.min(historyOffset+PAGE_SIZE,j.total))+" / "+number(j.total);
+  $("ledger-note").textContent=historyKind==="fills"
+    ?"Exchange fills are individual executions, not completed trade round trips. Fees are exchange-reported; GST and funding may require separate reconciliation."
+    :historyKind==="trades"
+    ?"These are completed PAPER trades only. Ask-entry/bid-exit options and spread-sensitive futures quotes include modeled costs; no exchange order was placed for this ledger."
+    :"Events are a redacted, read-only operational log; secrets and arbitrary event payloads are never displayed.";
+ }catch(e){renderTable(["Error"],[[e.message]]);$("ledger-note").textContent="Could not read this journal."}
+}
+function renderPerformance(){
+ const s=lane(selected);if(!s)return;syncSelectors();
+ const k=clear("performance-kpis");
+ k.append(metric(s.paper?"Closed paper net":"Estimated fills net",money(s.closed_net_usd),"Net before funding on exchange lanes",tone(s.closed_net_usd)),
+          metric(s.paper?"Closed trades":"Fill count",number(s.trades_count),"Do not count fills as round-trip trades"),
+          metric("Commissions + GST",s.fees_usd==null?"—":money((s.fees_usd||0)+(s.gst_usd||0),4),"Reported or modeled as labeled"),
+          metric(s.paper?"Win rate":"Account equity",s.paper?percent(s.win_rate_pct):money(s.exchange_equity_usd),"Shared equity appears twice on exchange lanes"));
+ const notes=clear("performance-details");
+ appendTextRow(notes,"Execution",s.paper?"Forward PAPER":"Delta DEMO exchange");
+ appendTextRow(notes,"Price source",s.paper?"Paper bid/ask marks":"Authenticated exchange fills");
+ appendTextRow(notes,"Profit factor",s.paper?number(s.profit_factor,3):"Not available");
+ appendTextRow(notes,"Closed drawdown",s.paper?percent(s.drawdown_pct):"Not available");
+ appendTextRow(notes,"GST",money(s.gst_usd,4));
+ appendTextRow(notes,"Commissions",money(s.fees_usd,4));
+ appendTextRow(notes,"Margin type",s.paper?"Independent hypothetical wallet":"Shared Portfolio Margin");
+ appendTextRow(notes,"Funding accounting",s.paper?"Not modeled":"Excluded from net estimate");
+ const chart=clear("monthly-chart"),table=clear("monthly-table");
+ if(!s.paper){chart.append(node("div","Monthly bot-specific completed-trade P&L cannot be inferred reliably from account-level fills. Exchange estimates are presented separately.","center-note"));const r=node("tr"),cell=node("td","Not available for exchange fills.","center-note");cell.colSpan=5;r.append(cell);table.append(r);$("monthly-foot").textContent="No invented monthly exchange trade performance.";return}
+ const months=s.monthly||[];if(!months.length){chart.append(node("div","No closed paper trades yet. Monthly performance will appear after the first completed trade.","center-note"));const r=node("tr"),cell=node("td","No paper trades yet.","center-note");cell.colSpan=5;r.append(cell);table.append(r);$("monthly-foot").textContent="Statistics update after a paper position exits.";return}
+ const max=Math.max(1,...months.map(m=>Math.abs(Number(m.net)||0)));
+ months.slice(0,12).forEach(m=>{
+  const r=node("div",null,"chart-row");r.append(node("div",m.month,"muted"));
+  const track=node("div",null,"chart-track"),fill=node("div",null,"chart-fill"+(Number(m.net)<0?" loss":""));
+  fill.style.width=Math.max(2,Math.abs(Number(m.net)||0)/max*100)+"%";track.append(fill);
+  r.append(track,node("b",money(m.net),tone(m.net)));chart.append(r);
+ });
+ months.forEach(m=>{const r=node("tr");[m.month,number(m.trades),money(m.net),money(m.fees),money(m.gst)].forEach((x,i)=>r.append(node("td",x,i===2?tone(m.net):"")));table.append(r)});
+ $("monthly-foot").textContent="Monthly realized PAPER profit by UTC close month, net of modeled commission and GST. Opening paper positions are excluded until closed.";
+}
+function renderHealth(){
+ const body=clear("health-body");
+ for(const s of model.lanes){
+  const r=node("tr");
+  const cells=[s.label,s.timeframe,s.paper?"Paper":"Demo orders",s.service_state,ago(s.heartbeat_age_seconds),s.state,s.last_event?.kind||"—"];
+  cells.forEach((x,i)=>r.append(node("td",x,i===5?(s.state==="healthy"?"green":"yellow"):"")));
+  body.append(r);
+ }
+ const row=node("tr");["Web dashboard","—","Read-only",model.dashboard_service.state,"—",model.dashboard_service.state,"—"].forEach((v,i)=>row.append(node("td",v,i===5?"green":"")));body.append(row);
+ const btc=lane("BTC_futures"),eth=lane("ETH_futures");
+ $("shared-equity").textContent=money(btc?.exchange_equity_usd??eth?.exchange_equity_usd);
+ const w=clear("warning-list");
+ model.warnings.forEach(x=>{const p=node("p",x,"muted");p.style.fontSize="11.5px";w.append(p)});
+}
+function render(){
+ if(!model)return;
+ if(view==="overview")renderOverview();
+ if(view==="strategies")renderDetails();
+ if(view==="performance")renderPerformance();
+ if(view==="health")renderHealth();
+}
+async function refresh(){
+ if(paused)return;
+ try{
+  const response=await fetch("/api/dashboard",{cache:"no-store"});
+  if(!response.ok)throw Error("Server returned "+response.status);
+  const data=await response.json();
+  if(!Array.isArray(data.lanes)||data.lanes.length!==8)throw Error("Expected eight trading bots");
+  const init=model===null;model=data;
+  if(init)initSelectors();
+  $("error").classList.remove("visible");
+  $("last-updated").textContent="Checked "+timefmt(data.fetched_at_utc);
+  render();
+ }catch(e){
+  $("error").classList.add("visible");
+  $("error").textContent="Dashboard data unavailable: "+e.message+". Existing bots continue independently; do not infer they are offline.";
+  $("last-updated").textContent="Refresh failed";
+ }
+}
+document.querySelectorAll("[data-nav]").forEach(e=>e.addEventListener("click",()=>setView(e.dataset.nav)));
+$("refresh-button").addEventListener("click",()=>{paused=false;$("pause-button").textContent="Ⅱ Pause";refresh();if(view==="ledger")loadHistory()});
+$("health-refresh").addEventListener("click",refresh);
+$("pause-button").addEventListener("click",()=>{paused=!paused;$("pause-button").textContent=paused?"▶ Resume":"Ⅱ Pause";if(!paused)refresh()});
+$("ledger-kind").addEventListener("change",()=>{historyKind=$("ledger-kind").value;historyOffset=0;loadHistory()});
+$("ledger-prev").addEventListener("click",()=>{historyOffset=Math.max(0,historyOffset-PAGE_SIZE);loadHistory()});
+$("ledger-next").addEventListener("click",()=>{if(historyMore){historyOffset+=PAGE_SIZE;loadHistory()}});
+refresh();setInterval(refresh,5000);
+</script>
+</body>
+</html>
