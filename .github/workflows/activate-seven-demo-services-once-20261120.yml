@@ -27,6 +27,7 @@ jobs:
           python -m compileall -q vps-btc-ema-st
           bash -n deploy/activate_all_seven_demo_services.sh
           bash -n deploy/configure_demo_strategy_split.sh
+          grep -Fq 'Options are always quote-based PAPER' deploy/configure_demo_strategy_split.sh
           bash -n deploy/preflight.sh deploy/activate.sh
           cd vps-btc-ema-st
           MODE=demo TRADING_ENABLED=false DELTA_DEMO_API_KEY='' DELTA_DEMO_API_SECRET='' python -m pytest -q tests/
