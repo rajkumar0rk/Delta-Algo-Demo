@@ -1,0 +1,101 @@
+name: Configure 15m paper + 1h Demo orders on Oracle VPS
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type CONFIGURE_DEMO_SPLIT after BOTH BTC and ETH futures positions/orders are flat'
+        type: string
+        required: true
+      start_services:
+        description: 'Start both paper lanes and both 1h Delta Demo order-writing lanes after all preflights'
+        type: boolean
+        required: true
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps
+  cancel-in-progress: false
+jobs:
+  configure:
+    if: github.ref == 'refs/heads/main' && inputs.confirm == 'CONFIGURE_DEMO_SPLIT'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+      START_SERVICES: ${{ inputs.start_services }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate split configuration script syntax
+        run: |
+          bash -n deploy/configure_demo_strategy_split.sh
+          grep -Fq 'SHARED_ACCOUNT_1H_DEMO_ACK' vps-btc-ema-st/config.py
+      - name: Verify flat Demo account and configure split without changing open trades
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for v in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS"; do
+            [[ -n "$v" ]] || { echo "::error::Missing required Oracle VPS secret"; exit 2; }
+          done
+          VPS_PORT="${VPS_PORT:-22}"
+          [[ "$VPS_PORT" =~ ^[0-9]+$ ]] || exit 2
+          KEY="$RUNNER_TEMP/configure_demo_split.key"
+          KNOWN="$RUNNER_TEMP/configure_demo_split.known"
+          umask 077
+          printf '%s\n' "$VPS_SSH_KEY" > "$KEY"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$KNOWN"
+          chmod 600 "$KEY" "$KNOWN"
+          trap 'rm -f "$KEY" "$KNOWN"' EXIT
+          OPTS=(-i "$KEY" -p "$VPS_PORT" -o StrictHostKeyChecking=yes
+                -o "UserKnownHostsFile=$KNOWN" -o IdentitiesOnly=yes
+                -o BatchMode=yes -o ConnectTimeout=15)
+          # Only trusted literal values passed to the remote shell.
+          if [[ "$START_SERVICES" == "true" ]]; then START_MODE="start"; else START_MODE="configure"; fi
+          ssh "${OPTS[@]}" "$VPS_USER@$VPS_HOST" "bash -s -- $START_MODE" <<'REMOTE'
+          set -Eeuo pipefail
+          umask 077
+          mode="$1"
+          root="$HOME/delta-algo-demo"
+          app="$root/current/vps-btc-ema-st"
+          export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          [[ -f "$root/current/deploy/configure_demo_strategy_split.sh" ]] || {
+              echo "BLOCKED: Deploy updated main release first"; exit 2;
+          }
+          bash "$root/current/deploy/configure_demo_strategy_split.sh" --check
+          # --apply refuses active bot services and all non-flat BTC/ETH
+          # exchange positions/orders; no service or order manipulation.
+          bash "$root/current/deploy/configure_demo_strategy_split.sh" --apply
+          for lane in BTC_futures_paper15m ETH_futures_paper15m BTC_futures ETH_futures; do
+              (
+                  set -a
+                  source "$root/shared/lane-env/$lane.env"
+                  set +a
+                  cd "$app"
+                  "$app/.venv/bin/python" app.py doctor > /dev/null
+              )
+              echo "DOCTOR PASSED: $lane"
+          done
+          if [[ "$mode" == "start" ]]; then
+              for lane in BTC_futures_paper15m ETH_futures_paper15m BTC_futures ETH_futures; do
+                  systemctl --user start "delta-algo-demo@$lane.service"
+                  systemctl --user is-active --quiet "delta-algo-demo@$lane.service" || {
+                      echo "SERVICE FAILED TO START: $lane"; exit 3;
+                  }
+                  echo "SERVICE ACTIVE: $lane"
+              done
+          else
+              echo "CONFIGURED: no service was started; start after reviewing exchange positions/orders"
+          fi
+          echo "Only MODE=demo supported. Real-money live mode remains locked."
+          REMOTE
+          {
+            echo "## Demo futures 15m paper / 1h order configuration"
+            echo "Action applied only after stopped-unit and flat-exchange checks."
+            echo "start_services input: `$START_SERVICES`."
+            echo "No manual orders/positions are adopted or canceled."
+          } >> "$GITHUB_STEP_SUMMARY"
