@@ -1,0 +1,106 @@
+name: Read-only audit of seven Delta Demo VPS services
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/audit-demo-seven-services-20261120.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: demo-seven-service-audit
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - name: Inspect VPS statuses, journals and read-only Delta positions
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for key in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS"; do
+            [[ -n "$key" ]] || { echo "Missing VPS credential or host"; exit 2; }
+          done
+          port="${VPS_PORT:-22}"
+          umask 077
+          printf '%s\n' "$VPS_SSH_KEY" > "$RUNNER_TEMP/demo.key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$RUNNER_TEMP/demo.known"
+          chmod 600 "$RUNNER_TEMP/demo.key" "$RUNNER_TEMP/demo.known"
+          trap 'rm -f "$RUNNER_TEMP/demo.key" "$RUNNER_TEMP/demo.known"' EXIT
+          ssh -i "$RUNNER_TEMP/demo.key" -p "$port" \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/demo.known" \
+            -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 \
+            "$VPS_USER@$VPS_HOST" bash -s <<'REMOTE'
+          set -Eeuo pipefail
+          root="$HOME/delta-algo-demo"
+          export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          echo "===== LIVE VPS SERVICE STATUS ====="
+          printf 'CURRENT_RELEASE='
+          readlink -f "$root/current" || true
+          for name in BTC_futures_paper15m ETH_futures_paper15m BTC_futures ETH_futures BTC_options ETH_options; do
+            printf '%s=' "$name"
+            systemctl --user is-active "delta-algo-demo@$name.service" 2>/dev/null || true
+          done
+          printf 'dashboard='
+          systemctl --user is-active delta-algo-demo-dashboard.service 2>/dev/null || true
+          echo "===== JOURNAL OWNERSHIP (READ ONLY) ====="
+          python3 - "$root/shared/state" <<'PY'
+          import sqlite3,json,sys
+          from pathlib import Path
+          root=Path(sys.argv[1])
+          for f in sorted(root.rglob('bot.sqlite3')):
+              try:
+                  with sqlite3.connect(f'file:{f}?mode=ro',uri=True,timeout=4) as db:
+                      out={}
+                      for k in ('active','pending','exit_pending','paper_position','strategy_profile','lane_identity'):
+                          v=db.execute("SELECT value FROM kv WHERE key=?",(k,)).fetchone()
+                          x=json.loads(v[0]) if v else None
+                          if k in ('active','pending','exit_pending','paper_position'):out[k]=bool(x)
+                          elif k=='strategy_profile':out[k]=x
+                          elif k=='lane_identity':out[k]=x
+                      out['unknown_intents']=db.execute("SELECT COUNT(*) FROM intents WHERE status='submitted_or_unknown'").fetchone()[0]
+                      print(f.relative_to(root),json.dumps(out,separators=(',',':')),flush=True)
+              except Exception as e:
+                  print('JOURNAL_READ_ERROR',f.relative_to(root),type(e).__name__,flush=True)
+          PY
+          echo "===== DELTA DEMO AUTHENTICATED API READS ====="
+          app="$root/current/vps-btc-ema-st"
+          if [[ -x "$app/.venv/bin/python" && -f "$root/shared/.env" ]]; then
+            cd "$app"
+            "$app/.venv/bin/python" - "$root/shared/.env" <<'PY'
+          import sys
+          from types import SimpleNamespace
+          from dotenv import dotenv_values
+          from delta import Delta
+          from bot import position_size
+          cfg=dotenv_values(sys.argv[1])
+          key=cfg.get('DELTA_DEMO_API_KEY','')
+          secret=cfg.get('DELTA_DEMO_API_SECRET','')
+          if not key or not secret:
+              print('API_STATUS=no_demo_credentials_in_shared_dotenv')
+              sys.exit(0)
+          api=Delta(SimpleNamespace(base_url='https://cdn-ind.testnet.deltaex.org',key=key,secret=secret))
+          try:
+              print('MARGIN_MODE=',api.account_margin_mode())
+              for asset in ('BTC','ETH'):
+                  info=api.product(asset+'USD')
+                  pid=int(info['id'])
+                  pos=api.position(pid)
+                  orders=api.open_orders(pid)
+                  print(f'{asset}_NET_POSITION_LOTS={position_size(pos)} OPEN_ORDERS={len(orders) if isinstance(orders,list) else "unknown"}')
+          except Exception as e:
+              print('API_READ_FAILED',type(e).__name__,str(e)[:120])
+          PY
+          else
+            echo "API_STATUS=app_or_private_env_not_ready"
+          fi
+          echo "===== READ-ONLY AUDIT COMPLETED; ZERO ORDER/SERVICE CHANGES ====="
+          REMOTE
