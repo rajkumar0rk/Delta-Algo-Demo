@@ -166,6 +166,7 @@ def test_persistent_journal_account_identity_cannot_change(tmp_path):
         state_dir=tmp_path,symbol="BTCUSD",
         base_url="https://cdn-ind.testnet.deltaex.org",key="test",secret="test",
         futures_strategy_profile=PROFILE,dedicated_subaccount_confirmed=True,
+        margin_mode="isolated",
         expected_exchange_account_id="777",manual_main_account_id="101")
     b=Bot(c)
     b.db.set("strategy_exchange_account_id","999")
