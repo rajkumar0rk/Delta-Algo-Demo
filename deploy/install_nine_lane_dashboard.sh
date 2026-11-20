@@ -76,6 +76,16 @@ for n in $(seq 1 20); do
     sleep 1
 done
 [[ "$healthy" == true ]] || { echo "New dashboard preview health failed; original dashboard untouched"; exit 4; }
+# A JSON-only smoke passed last time, yet browser controls were frozen.
+# Require the JS asset to be served successfully with a same-origin CSP.
+curl -fsS --max-time 3 http://127.0.0.1:8766/dashboard.js \
+    | grep -q 'dashboardJs="ready"' || {
+      echo "Client dashboard.js did not load from preview; old dashboard untouched"; exit 4;
+    }
+curl -fsSI --max-time 3 http://127.0.0.1:8766/ \
+    | grep -iq "content-security-policy:.*script-src 'self';" || {
+      echo "Preview CSP does not allow same-origin external scripts"; exit 4;
+    }
 stop_preview
 trap - EXIT
 echo "PREVIEW_OK: nine services found on loopback without touching orders/bots"
@@ -158,6 +168,9 @@ done
 # Verify the browser HTML and current runtime data through localhost.
 curl -fsS --max-time 3 http://127.0.0.1:8765/ \
     | grep -q 'Delta Demo · Trading Command Center' || { echo "Wrong HTML"; exit 6; }
+curl -fsS --max-time 3 http://127.0.0.1:8765/dashboard.js \
+    | grep -q 'dashboardJs="ready"' || { echo "Browser script unavailable after deploy"; exit 6; }
+echo "DASHBOARD_JS_SERVING_OK localhost=127.0.0.1:8765"
 echo "NINE_LANE_DASHBOARD_SUCCESS 127.0.0.1:8765 pinned_commit=$SHA"
 echo "ALL_EIGHT_BOTS_UNCHANGED_CURRENT_RELEASE=$old_current"
 ok=true
