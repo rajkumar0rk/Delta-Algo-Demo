@@ -1,0 +1,106 @@
+name: Retry Caddy IP HTTPS certificate and verify public login (bots untouched)
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/retry-public-https-certificate-20261120.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps
+  cancel-in-progress: false
+jobs:
+  issue-and-verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - name: Retry certificate via Caddy proxy only; preserve all nine app PIDs
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          printf '%s\n' "$VPS_SSH_KEY" > "$RUNNER_TEMP/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$RUNNER_TEMP/known"
+          chmod 600 "$RUNNER_TEMP/key" "$RUNNER_TEMP/known"
+          trap 'rm -f "$RUNNER_TEMP/key" "$RUNNER_TEMP/known"' EXIT
+          ssh -i "$RUNNER_TEMP/key" -p "${VPS_PORT:-22}" \
+            -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$RUNNER_TEMP/known" \
+            -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=15 \
+            "$VPS_USER@$VPS_HOST" bash -s <<'REMOTE'
+          set -Eeuo pipefail
+          export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          lanes=(BTC_futures ETH_futures BTC_futures_paper15m ETH_futures_paper15m
+                 BTC_options ETH_options BTC_options_1h ETH_options_1h)
+          declare -A old
+          for lane in "${lanes[@]}"; do
+            unit="delta-algo-demo@$lane.service"
+            systemctl --user is-active --quiet "$unit"
+            old["$lane"]="$(systemctl --user show "$unit" -p MainPID --value)"
+          done
+          app="$(readlink -f "$HOME/delta-algo-demo/current")"
+          dash="$(systemctl --user show delta-algo-demo-dashboard.service -p MainPID --value)"
+          sudo -n iptables -C INPUT -p tcp -m conntrack --ctstate NEW -m multiport --dports 80,443 -j ACCEPT
+          sudo -n caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1
+          # Only caddy.service is restarted. No bot or localhost dashboard
+          # units are touched. Forces an ACME retry after ingress became open.
+          sudo -n systemctl restart caddy.service
+          sudo -n systemctl is-active --quiet caddy.service
+          for lane in "${lanes[@]}"; do
+            unit="delta-algo-demo@$lane.service"
+            systemctl --user is-active --quiet "$unit"
+            [[ "$(systemctl --user show "$unit" -p MainPID --value)" == "${old[$lane]}" ]] || {
+              echo "Trading bot process changed unexpectedly: $lane";exit 3;
+            }
+          done
+          [[ "$(systemctl --user show delta-algo-demo-dashboard.service -p MainPID --value)" == "$dash" ]]
+          [[ "$(readlink -f "$HOME/delta-algo-demo/current")" == "$app" ]]
+          echo "CADDY_CERTIFICATE_RETRY_INITIATED"
+          echo "BOTS_8_OF_8_ORIGINAL_PIDS=yes"
+          echo "DASHBOARD_ORIGINAL_PID=yes"
+          echo "TRADING_RELEASE_UNCHANGED=yes"
+          REMOTE
+      - name: Verify trusted public certificate and authentication from outside VPS
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          url="https://129.225.82.40/api/dashboard"
+          ok=no
+          for i in $(seq 1 18); do
+             status="$(curl --silent --show-error --connect-timeout 4 --max-time 9 \
+               --output /dev/null --write-out '%{http_code}' "$url" 2>/dev/null || true)"
+             echo "TRUSTED_TLS_PROBE_${i}_STATUS=${status:-none}"
+             if [[ "$status" == 401 ]]; then
+                 ok=yes;break
+             fi
+             sleep 10
+          done
+          if [[ "$ok" == yes ]]; then
+             code="$(curl --silent --show-error --connect-timeout 4 --max-time 9 \
+                     --output /dev/null --write-out '%{http_code}' \
+                     'https://129.225.82.40/dashboard.js')"
+             [[ "$code" == 401 ]] || { echo "ERROR: script path was unauthenticated";exit 3; }
+             echo "PUBLIC_HTTPS_READY=yes"
+             echo "CERTIFICATE_TRUSTED=yes"
+             echo "ANONYMOUS_DATA_AND_SCRIPT_ACCESS_DENIED=yes"
+             {
+               echo "## Delta Command public HTTPS is READY"
+               echo "URL: https://129.225.82.40"
+               echo "Independent runner validated trusted HTTPS and 401 login challenge for API and JS."
+               echo "All eight bots and the read-only dashboard kept their original PIDs."
+             } >> "$GITHUB_STEP_SUMMARY"
+          else
+             echo "::warning::Certificate not yet available; Caddy will continue automatic ACME retry."
+             {
+               echo "## HTTPS certificate not yet externally verified"
+               echo "TCP 80/443 now reachable, but a trusted HTTPS 401 response was not observed."
+               echo "Caddy retries ACME in the background. Check only Caddy service logs; do not bypass TLS errors."
+             } >> "$GITHUB_STEP_SUMMARY"
+          fi
