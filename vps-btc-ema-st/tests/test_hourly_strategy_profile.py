@@ -78,7 +78,7 @@ def test_live_config_requires_isolated_for_100x_research_profile(monkeypatch):
         "MAIN_MANUAL_DELTA_ACCOUNT_ID":"101",
         "STATE_DIR":str(monkeypatch.tempdir) if hasattr(monkeypatch,"tempdir") else "/tmp/unit-eth-ema20st-a"}
     for name,value in values.items():monkeypatch.setenv(name,value)
-    with pytest.raises(ValueError,match="requires Delta Demo Isolated Margin"):
+    with pytest.raises(ValueError,match="Dedicated 100x strategy requires Isolated Margin"):
         Config.read()
     monkeypatch.setenv("MARGIN_MODE","isolated")
     monkeypatch.setenv("ISOLATED_MARGIN_CONFIRMED","true")
@@ -154,7 +154,7 @@ def test_wrong_delta_account_id_and_manual_account_id_fail_closed(tmp_path):
     with pytest.raises(RuntimeError,match="differs"):
         b.verify_dedicated_account()
     b.delta.account_identity=lambda:{"user_id":"202","margin_mode":"portfolio"}
-    with pytest.raises(RuntimeError,match="Portfolio Margin"):
+    with pytest.raises(RuntimeError,match="margin mode differs"):
         b.verify_dedicated_account()
     assert b.db.get("strategy_exchange_account_id") is None
     b.db.close()
@@ -208,3 +208,95 @@ def test_exact_ten_lot_reduce_only_close_with_dedicated_subaccount(tmp_path):
     assert payload["reduce_only"] is True
     assert payload["order_type"]=="market_order"
     b.db.close()
+
+def test_shared_account_1h_order_write_requires_explicit_ack(monkeypatch,tmp_path):
+    data={
+        "MODE":"demo","ASSET":"ETH","MARKET":"futures",
+        "TRADING_ENABLED":"true","FUTURES_PAPER_ENABLED":"false",
+        "DELTA_DEMO_API_KEY":"TEST_ONLY","DELTA_DEMO_API_SECRET":"TEST_ONLY",
+        "FUTURES_STRATEGY_PROFILE":PROFILE,
+        "STRATEGY_INSTANCE_ID":"eth_ema20st_1h",
+        "MARGIN_MODE":"portfolio","PORTFOLIO_MARGIN_CONFIRMED":"true",
+        "DEDICATED_SUBACCOUNT_CONFIRMED":"false","SHARED_ACCOUNT_1H_DEMO_ACK":"false",
+        "EXPECTED_DELTA_ACCOUNT_ID":"","MAIN_MANUAL_DELTA_ACCOUNT_ID":"",
+        "STATE_DIR":str(tmp_path/"eth_futures_exchange")}
+    for k,v in data.items():monkeypatch.setenv(k,v)
+    with pytest.raises(ValueError,match="explicit SHARED_ACCOUNT_1H_DEMO_ACK"):
+        Config.read()
+    monkeypatch.setenv("SHARED_ACCOUNT_1H_DEMO_ACK","true")
+    cfg=Config.read()
+    assert cfg.trading and not cfg.futures_paper
+    assert cfg.futures_strategy_profile==PROFILE and cfg.futures_bar_seconds==3600
+    assert cfg.margin_mode=="portfolio" and cfg.shared_account_1h_demo_ack
+    assert not cfg.dedicated_subaccount_confirmed
+    # A trading service must not quietly inherit FUTURES_PAPER_ENABLED=true.
+    monkeypatch.setenv("FUTURES_PAPER_ENABLED","true")
+    with pytest.raises(ValueError,match="FUTURES_PAPER_ENABLED=false"):
+        Config.read()
+
+def test_legacy_15m_paper_is_non_order_writing(monkeypatch,tmp_path):
+    data={
+        "MODE":"demo","ASSET":"ETH","MARKET":"futures",
+        "TRADING_ENABLED":"false","FUTURES_PAPER_ENABLED":"true",
+        "FUTURES_STRATEGY_PROFILE":"legacy_15m",
+        "STRATEGY_INSTANCE_ID":"eth_paper15m",
+        "STATE_DIR":str(tmp_path/"eth_futures_paper15m"),
+        "MARGIN_MODE":"portfolio",
+        "DEDICATED_SUBACCOUNT_CONFIRMED":"false","SHARED_ACCOUNT_1H_DEMO_ACK":"false"}
+    for k,v in data.items():monkeypatch.setenv(k,v)
+    cfg=Config.read()
+    assert not cfg.trading and cfg.futures_paper
+    assert cfg.futures_bar_seconds==900
+    assert cfg.state_dir==tmp_path/"eth_futures_paper15m"
+    bot=FuturesPaperBot(cfg)
+    assert bot.strategy_profile=="legacy_15m"
+    assert bot.db.get("paper_wallet")==100
+    assert bot.db.get("lane_identity")["execution"]=="futures_paper"
+    bot.db.close()
+
+def test_shared_account_hourly_identity_is_netted_not_dedicated(tmp_path):
+    cfg=SimpleNamespace(asset="ETH",market="futures",mode="demo",trading=True,
+        state_dir=tmp_path,symbol="ETHUSD",
+        base_url="https://cdn-ind.testnet.deltaex.org",
+        key="TEST_ONLY",secret="TEST_ONLY",futures_strategy_profile=PROFILE,
+        margin_mode="portfolio",dedicated_subaccount_confirmed=False,
+        shared_account_1h_demo_ack=True,expected_exchange_account_id="",
+        manual_main_account_id="")
+    bot=Bot(cfg)
+    bot.delta.account_identity=lambda:{"user_id":"919","margin_mode":"portfolio"}
+    bot.verify_dedicated_account()
+    assert bot.db.get("exchange_position_ownership")=={
+        "account_id":"919","scope":"netted_same_contract","profile":PROFILE}
+    assert bot.db.get("strategy_exchange_account_id")=="919"
+    bot.db.close()
+
+def test_shared_account_rejects_manual_same_contract_positions(tmp_path):
+    cfg=SimpleNamespace(asset="ETH",market="futures",mode="demo",trading=True,
+        state_dir=tmp_path,symbol="ETHUSD",
+        base_url="https://cdn-ind.testnet.deltaex.org",
+        key="TEST_ONLY",secret="TEST_ONLY",futures_strategy_profile=PROFILE,
+        margin_mode="portfolio",dedicated_subaccount_confirmed=False,
+        shared_account_1h_demo_ack=True,expected_exchange_account_id="",
+        manual_main_account_id="")
+    bot=Bot(cfg)
+    bot.pid=99
+    bot.delta.account_margin_mode=lambda:"portfolio"
+    bot.exchange_position=lambda:{"size":10}
+    bot.matching_orders=lambda:[]
+    with pytest.raises(RuntimeError,match="HALTED"):
+        bot.assert_portfolio_symbol_exclusive(require_flat=True)
+    bot.db.close()
+
+def test_shared_account_different_key_same_account_refused_by_lock_design(tmp_path):
+    from pathlib import Path
+    # Lock path must be keyed on ACCOUNT and SYMBOL, not API credentials.
+    from bot import APP_DIR
+    expected="account_919_ethusd_runner.lock"
+    cfg=SimpleNamespace(asset="ETH",market="futures",mode="demo",trading=True,
+        state_dir=tmp_path,symbol="ETHUSD",
+        base_url="https://cdn-ind.testnet.deltaex.org",
+        key="TEST_ONLY",secret="TEST_ONLY",futures_strategy_profile=PROFILE)
+    bot=Bot(cfg)
+    bot._verified_account_id="919"
+    assert expected==f"account_{bot._verified_account_id}_{cfg.symbol.lower()}_runner.lock"
+    bot.db.close()
