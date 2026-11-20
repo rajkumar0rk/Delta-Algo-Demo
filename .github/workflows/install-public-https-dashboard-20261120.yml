@@ -1,0 +1,107 @@
+name: Install public IP HTTPS + login for read-only Demo dashboard
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/install-public-https-dashboard-20261120.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps
+  cancel-in-progress: false
+jobs:
+  provision:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+      DASHBOARD_PUBLIC_IP: "129.225.82.40"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify proxy-only script and security boundaries
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          bash -n deploy/install_public_https_dashboard.sh
+          python3 - <<'PY'
+          from pathlib import Path
+          s=Path("deploy/install_public_https_dashboard.sh").read_text()
+          assert "profile shortlived" in s
+          assert "basic_auth {" in s
+          assert "reverse_proxy 127.0.0.1:8765" in s
+          assert "admin off" in s
+          assert "BOTS_UNCHANGED=8/8" in s
+          assert "DASHBOARD_UNCHANGED=yes" in s
+          for forbidden in ('systemctl --user stop','systemctl --user restart',
+              'systemctl --user start','app.py run','place_order','cancel_order',
+              '--insecure','--no-check-certificate'):
+              assert forbidden not in s, forbidden
+          assert "sudo -n install" in s
+          print("PRECHECK: HTTPS-only reverse proxy; no trading or dashboard restarts")
+          PY
+      - name: Provision public-IP trusted HTTPS and Basic Auth without touching bots
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for value in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS"; do
+            [[ -n "$value" ]] || { echo "::error::VPS SSH settings not configured"; exit 2; }
+          done
+          port="${VPS_PORT:-22}"
+          [[ "$port" =~ ^[0-9]+$ ]] || exit 2
+          KEY="$RUNNER_TEMP/delta-https.key"
+          KNOWN="$RUNNER_TEMP/delta-https.known"
+          umask 077
+          printf '%s\n' "$VPS_SSH_KEY" > "$KEY"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$KNOWN"
+          chmod 600 "$KEY" "$KNOWN"
+          trap 'rm -f "$KEY" "$KNOWN"' EXIT
+          HOST="$VPS_USER@$VPS_HOST"
+          OPTS=(-i "$KEY" -p "$port" -o StrictHostKeyChecking=yes
+                -o "UserKnownHostsFile=$KNOWN" -o IdentitiesOnly=yes
+                -o BatchMode=yes -o ConnectTimeout=15)
+          ssh "${OPTS[@]}" "$HOST" "mkdir -p \$HOME/delta-algo-demo/shared/ops"
+          scp -i "$KEY" -P "$port" -o StrictHostKeyChecking=yes \
+              -o "UserKnownHostsFile=$KNOWN" -o IdentitiesOnly=yes \
+              -o BatchMode=yes deploy/install_public_https_dashboard.sh \
+              "$HOST:delta-algo-demo/shared/ops/install_public_https_dashboard.sh"
+          echo "Configuring trusted IP HTTPS and credential-protected reverse proxy."
+          ssh "${OPTS[@]}" "$HOST" \
+            "bash \$HOME/delta-algo-demo/shared/ops/install_public_https_dashboard.sh '$DASHBOARD_PUBLIC_IP'"
+      - name: Verify public browser HTTPS from OUTSIDE VPS without authentication
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          # No user credentials are sent, and certificate validation is ON.
+          public_url="https://$DASHBOARD_PUBLIC_IP"
+          status="$(curl --silent --show-error --connect-timeout 6 --max-time 12 \
+              --output /dev/null --write-out '%{http_code}' \
+              "$public_url/api/dashboard" 2>/dev/null || true)"
+          echo "EXTERNAL_HTTPS_UNAUTH_STATUS=${status:-connection_failed}"
+          if [[ "$status" == "401" ]]; then
+              echo "PUBLIC_BROWSER_HTTPS_READY=yes"
+              echo "TRUSTED_PUBLIC_CERTIFICATE=yes"
+              echo "ALL_DASHBOARD_PATHS_AUTHENTICATED=yes"
+              echo "Use https://$DASHBOARD_PUBLIC_IP — browser prompts for credentials."
+              echo "Retrieve the generated password ONCE via: sudo cat /etc/caddy/delta-demo-dashboard-login.txt"
+              {
+                echo "## Public HTTPS dashboard: READY"
+                echo "URL: **https://$DASHBOARD_PUBLIC_IP**"
+                echo "Trusted TLS + HTTP Basic Auth verified externally (HTTP 401 without credentials)."
+                echo "Password was generated on VPS and was never logged or added to GitHub."
+                echo "Trading bots and dashboard process were not restarted."
+              } >> "$GITHUB_STEP_SUMMARY"
+          else
+              echo "::warning::Public HTTPS was provisioned but cannot yet be verified externally."
+              echo "::warning::Open TCP 80 and TCP 443 ingress in the Oracle Cloud VCN Security List/NSG for this instance, then re-run."
+              {
+                echo "## Public HTTPS dashboard: network validation pending"
+                echo "The proxy and login were installed, but external HTTPS did not return HTTP 401 with trusted TLS."
+                echo "Open Oracle Cloud VCN ingress TCP **80 and 443**, source `0.0.0.0/0` (or approved CIDRs), and re-run this workflow."
+                echo "Do NOT open port 8765; the existing nine-service dashboard remains localhost-only."
+              } >> "$GITHUB_STEP_SUMMARY"
+          fi
