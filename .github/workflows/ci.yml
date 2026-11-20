@@ -24,7 +24,7 @@ jobs:
       - name: Python compile / bash syntax
         run: |
           python -m compileall -q vps-btc-ema-st
-          bash -n deploy/preflight.sh deploy/activate.sh
+          bash -n deploy/preflight.sh deploy/activate.sh deploy/configure_demo_futures_lanes.sh
       - name: All demo/offline unit tests (no API credentials)
         working-directory: vps-btc-ema-st
         env:
