@@ -41,7 +41,11 @@ def doctor(cfg):
         balances=d.wallet()
         print("POSITION CONTRACTS",position_size(ps))
         print("WALLET META",balances.get("meta") if isinstance(balances,dict) else "unknown")
-        print("LEVERAGE",d.get_leverage(int(p["id"])))
+        if cfg.margin_mode=="isolated":
+            print("ISOLATED LEVERAGE",d.get_leverage(int(p["id"])))
+        else:
+            print("PORTFOLIO NOTIONAL SIZING CAP",cfg.leverage,
+                  "(NOT exchange leverage; PM is account-level)")
         orders=d.open_orders(int(p["id"]))
         print("OPEN ORDERS",len(orders) if isinstance(orders,list) else "unrecognized")
     else:
