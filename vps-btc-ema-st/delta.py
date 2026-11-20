@@ -55,6 +55,39 @@ class Delta:
         if not (symbol.startswith("C-") or symbol.startswith("P-")):
             raise ValueError("Invalid option symbol")
         return self.product(symbol)
+    def account_margin_mode(self):
+        """Verify the authenticated trading account's exchange-reported mode.
+
+        GET /v2/users/trading_preferences returns current account's user_id.
+        GET /v2/sub_accounts lists main/subaccount modes; do not guess when
+        the active ID is absent. No PUT to change a user's mode is issued.
+        """
+        pref=self.request("GET","/v2/users/trading_preferences",auth=True)
+        if not isinstance(pref,dict) or pref.get("user_id") is None:
+            raise DeltaError("Cannot identify authenticated trading account")
+        accounts=self.request("GET","/v2/sub_accounts",auth=True)
+        if not isinstance(accounts,list):
+            raise DeltaError("Cannot verify exchange account margin mode")
+        matched=[a for a in accounts
+                 if isinstance(a,dict) and str(a.get("id"))==str(pref["user_id"])]
+        if len(matched)!=1 or matched[0].get("margin_mode") not in ("isolated","portfolio"):
+            raise DeltaError("Exchange did not report authenticated account margin mode")
+        return matched[0]["margin_mode"]
+
+    def account_positions(self):
+        """All margined account positions, including other symbols."""
+        result=self.request("GET","/v2/positions/margined",auth=True)
+        if not isinstance(result,list):
+            raise DeltaError("Expected account-wide position list")
+        return result
+
+    def account_open_orders(self):
+        result=self.request("GET","/v2/orders",
+                            {"states":"open,pending"},auth=True)
+        if not isinstance(result,list):
+            raise DeltaError("Expected account-wide open orders list")
+        return result
+
     def position(self,product_id):
         return self.request("GET","/v2/positions",{"product_id":int(product_id)},auth=True)
     def wallet(self):
