@@ -4,6 +4,11 @@ on:
     branches: [main]
     paths:
       - .github/workflows/deploy-nine-lane-dashboard.yml
+      - deploy/install_nine_lane_dashboard.sh
+      - vps-btc-ema-st/dashboard_v2.py
+      - vps-btc-ema-st/dashboard_v2.js
+      - vps-btc-ema-st/dashboard_v2.html
+      - vps-btc-ema-st/tests/browser_smoke_dashboard.py
   workflow_dispatch:
 permissions:
   contents: read
