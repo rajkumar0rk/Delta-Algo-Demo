@@ -17,7 +17,7 @@ import time
 
 from dotenv import dotenv_values
 from fastapi import FastAPI,HTTPException,Query
-from fastapi.responses import HTMLResponse,FileResponse
+from fastapi.responses import HTMLResponse,FileResponse,Response
 
 APP_DIR=Path(__file__).resolve().parent
 STATE_ROOT=(APP_DIR/"state").resolve()/"demo"
@@ -381,6 +381,11 @@ def history(lane:str,kind:str="trades",limit:int=Query(50,ge=1,le=REPORT_LIMIT),
 @app.get("/api/health")
 def health():
     return {"status":"ok","read_only":True,"service_count":9,"app":"nine-lane-demo-dashboard"}
+
+@app.get("/favicon.ico")
+def favicon():
+    # Avoid a spurious browser console 404 on this intentionally icon-free monitor.
+    return Response(status_code=204,headers={"Cache-Control":"public, max-age=3600"})
 
 @app.get("/dashboard.js")
 def client_script():
