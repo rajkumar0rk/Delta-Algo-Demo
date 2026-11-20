@@ -227,3 +227,64 @@ def test_dashboard_script_is_same_origin_with_no_cached_inline_code():
     assert 'const percent=n===null' not in source
     assert 'refresh();setInterval(refresh,5000)' in source
     assert 'fetch("/api/dashboard"' in source
+
+
+def test_btc_15m_paper_zero_closed_trades_shows_zero_with_open_position(tmp_path,monkeypatch):
+    """Regression for the user's BTC Futures 15M card showing '—' with 0 trades.
+
+    A paper entry can reduce available cash by entry fees even before exit.
+    Those fees must not turn the CLOSED net into negative cash return, nor
+    may an open trade cause the closed net to become unavailable (null).
+    """
+    root,env,_=fixture_nine(tmp_path,monkeypatch)
+    db=Store(root/"BTC_futures_paper15m")
+    db.set("paper_stats",None)  # no closed trade has generated paper stats yet
+    db.set("paper_wallet",99.94)  # opening fee charged, not a closed trade
+    db.set("paper_position",{
+        "symbol":"BTCUSD","side":"buy","size":1,"entry":90000.,
+        "entry_fee_gst_usd":.06,"initial_stop":89800.})
+    db.close()
+    result=dash.dashboard()
+    btc=next(x for x in result["lanes"] if x["id"]=="BTC_futures_paper15m")
+    eth=next(x for x in result["lanes"] if x["id"]=="ETH_futures_paper15m")
+    assert btc["state"]=="healthy"
+    assert btc["trades_count"]==0
+    assert btc["closed_net_usd"]==0.0  # UI must render $0.00, never '—'
+    assert btc["position"] is not None
+    assert btc["paper_cash_usd"]==99.94
+    assert eth["closed_net_usd"]==0.0
+
+
+def test_missing_paper_stats_falls_back_to_closed_ledger_not_cash(tmp_path,monkeypatch):
+    root,env,_=fixture_nine(tmp_path,monkeypatch)
+    db=Store(root/"BTC_futures_paper15m")
+    db.set("paper_stats",None)
+    trade={
+        "closed_at_utc":"2026-11-20T12:35:00Z",
+        "entry_time_utc":"2026-11-20T12:20:00Z",
+        "symbol":"BTCUSD","asset":"BTC","market":"futures_paper",
+        "side":"buy","qty":1,"entry_price":90000.,"exit_price":90005.,
+        "net_pnl_usd":3.20,"commissions_usd":1.5,"gst_usd":0.3}
+    db.paper_transition(103.20,None,{"kind":"paper_futures_exit"},trade=trade)
+    # Simulate a new still-open trade with its entry fees deducted from cash.
+    db.set("paper_position",{"side":"sell","size":1,"entry":90000.})
+    db.set("paper_wallet",103.12)
+    db.close()
+    result=dash.dashboard()
+    btc=next(x for x in result["lanes"] if x["id"]=="BTC_futures_paper15m")
+    assert btc["closed_net_usd"]==3.20
+    assert btc["trades_count"]==1
+    assert btc["paper_cash_usd"]==103.12
+    assert btc["position"] is not None
+
+
+def test_no_wallet_and_no_realized_stats_not_falsely_zero(tmp_path,monkeypatch):
+    root,env,_=fixture_nine(tmp_path,monkeypatch)
+    db=Store(root/"BTC_futures_paper15m")
+    db.set("paper_stats",None)
+    db.set("paper_wallet",None)
+    db.close()
+    result=dash.dashboard()
+    btc=next(x for x in result["lanes"] if x["id"]=="BTC_futures_paper15m")
+    assert btc["closed_net_usd"] is None
+    assert btc["trades_count"]==0
