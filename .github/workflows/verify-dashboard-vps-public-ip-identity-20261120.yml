@@ -1,0 +1,55 @@
+name: Verify configured HTTPS IP matches actual managed VPS host (read-only)
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/verify-dashboard-vps-public-ip-identity-20261120.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - name: Compare user-supplied target IP to current GitHub deployment target (never print secret)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          if [[ "$VPS_HOST" == "129.225.82.40" ]]; then
+            echo "GITHUB_DEPLOYMENT_TARGET_MATCHES_129_225_82_40=yes"
+          else
+            echo "GITHUB_DEPLOYMENT_TARGET_MATCHES_129_225_82_40=no"
+            echo "The current deployment target is DIFFERENT from the user supplied IP. Do not expose the wrong VPS."
+          fi
+      - name: Compare actual current SSH instance reported public IP
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          printf '%s\n' "$VPS_SSH_KEY" > "$RUNNER_TEMP/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$RUNNER_TEMP/known"
+          chmod 600 "$RUNNER_TEMP/key" "$RUNNER_TEMP/known"
+          trap 'rm -f "$RUNNER_TEMP/key" "$RUNNER_TEMP/known"' EXIT
+          ssh -i "$RUNNER_TEMP/key" -p "${VPS_PORT:-22}" \
+            -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$RUNNER_TEMP/known" \
+            -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 \
+            "$VPS_USER@$VPS_HOST" bash -s <<'REMOTE'
+          set -Eeuo pipefail
+          curl -fsS --max-time 5 -H 'Authorization: Bearer Oracle' \
+            http://169.254.169.254/opc/v2/vnics/ | python3 -c '
+          import json,sys
+          try:
+              data=json.load(sys.stdin)
+              actual=[v.get("publicIp") for v in data if v.get("publicIp")]
+              print("ORACLE_METADATA_PUBLIC_IP_PRESENT",bool(actual))
+              print("ORACLE_METADATA_PUBLIC_IP_MATCH",("129.225.82.40" in actual) if actual else "unknown")
+          except (ValueError,KeyError,TypeError):
+              print("ORACLE_METADATA_UNAVAILABLE")'
+          REMOTE
