@@ -1,0 +1,106 @@
+name: Read-only audit BTC 15m paper short at 61386
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/audit-btc-15m-paper-entry-20261120.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: btc-15m-paper-entry-read-only-audit
+  cancel-in-progress: false
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - name: Read exact BTC paper trade journal and original signal candle (zero writes)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for v in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS"; do
+            [[ -n "$v" ]] || { echo "Missing VPS access secret"; exit 2; }
+          done
+          PORT="${VPS_PORT:-22}"
+          [[ "$PORT" =~ ^[0-9]+$ ]] || exit 2
+          umask 077
+          printf '%s\n' "$VPS_SSH_KEY" > "$RUNNER_TEMP/entry.key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$RUNNER_TEMP/entry.known"
+          chmod 600 "$RUNNER_TEMP/entry.key" "$RUNNER_TEMP/entry.known"
+          trap 'rm -f "$RUNNER_TEMP/entry.key" "$RUNNER_TEMP/entry.known"' EXIT
+          ssh -i "$RUNNER_TEMP/entry.key" -p "$PORT" \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/entry.known" \
+            -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 \
+            "$VPS_USER@$VPS_HOST" bash -s <<'REMOTE'
+          set -Eeuo pipefail
+          ROOT="$HOME/delta-algo-demo"
+          APP="$ROOT/current/vps-btc-ema-st"
+          JOURNAL="$ROOT/shared/state/demo/BTC_futures_paper15m/bot.sqlite3"
+          [[ -f "$JOURNAL" && -x "$APP/.venv/bin/python" ]] || exit 2
+          # The only IO is SQLite mode=ro and public history-candle GET.
+          cd "$APP"
+          "$APP/.venv/bin/python" - "$JOURNAL" <<'PY'
+          from pathlib import Path
+          from datetime import datetime,timezone,timedelta
+          import json,sqlite3,sys
+          dbpath=Path(sys.argv[1])
+          with sqlite3.connect(dbpath.as_uri()+"?mode=ro",uri=True,timeout=5) as db:
+              db.execute("PRAGMA query_only=ON")
+              t=db.execute("SELECT trade_json FROM paper_trades WHERE asset='BTC' ORDER BY id DESC LIMIT 1").fetchone()
+              if t is None:raise SystemExit("NO_CLOSED_BTC_PAPER_TRADE")
+              trade=json.loads(t[0])
+              allow={"symbol","asset","market","side","contracts","qty","entry_price","exit_price","entry_time_utc","closed_at_utc","signal_bar_ts","gross_pnl_usd","net_pnl_usd","commissions_usd","gst_usd","reason","margin_usd","underlying_exit_mark"}
+              print("LAST_PAPER_TRADE",json.dumps({k:trade.get(k) for k in sorted(allow) if k in trade},sort_keys=True),flush=True)
+              events=db.execute(
+                 "SELECT time_utc,kind,data_json FROM events "
+                 "WHERE kind IN ('futures_paper_entry','futures_paper_exit','futures_paper_signal','paper_futures_warmup') "
+                 "ORDER BY id DESC LIMIT 15").fetchall()
+              signal=None
+              for when,kind,serialized in reversed(events):
+                  d=json.loads(serialized)
+                  safe={"side","bar_ts","signal_close","atr14","atr_ratio","volume_ratio","stop_distance_points",
+                        "contracts","fill_at_ask_or_bid","entry_fee_gst_usd","margin_usd","stop","net_pnl_usd","reason"}
+                  cleaned={k:d[k] for k in sorted(safe) if k in d}
+                  print("PAPER_EVENT",when,kind,json.dumps(cleaned,sort_keys=True),flush=True)
+                  if kind=="futures_paper_signal" and d.get("side")=="sell":signal=d
+              bar_ts=trade.get("signal_bar_ts")
+              if bar_ts is None:
+                  print("SIGNAL_CANDLE_NOT_STORED");sys.exit(0)
+              from types import SimpleNamespace
+              from delta import Delta
+              from signals import closed_bars,signal as compute_signal
+              from indicators import indicators
+              ts=int(bar_ts)
+              ist=timezone(timedelta(hours=5,minutes=30))
+              print("SIGNAL_BAR_START_IST",datetime.fromtimestamp(ts,ist).isoformat(),flush=True)
+              api=Delta(SimpleNamespace(base_url="https://cdn-ind.testnet.deltaex.org",key="",secret=""))
+              try:
+                  candles=api.candles(ts-260*900,ts+900,symbol="BTCUSD",resolution="15m")
+                  # Provide precisely the signal candle as the last COMPLETED one.
+                  frame=closed_bars(candles,now=ts+900+10,bar_seconds=900)
+                  current=indicators(frame).iloc[-1]
+                  previous=indicators(frame).iloc[-2]
+                  keys=("open","high","low","close","volume","ema","st","dir",
+                        "atr14","atr_ratio","volume_ratio")
+                  print("ACTUAL_SIGNAL_CANDLE",json.dumps({k:float(current[k]) for k in keys},sort_keys=True),flush=True)
+                  print("PREVIOUS_CANDLE_DIR",int(previous["dir"]),flush=True)
+                  print("RECOMPUTED_SIGNAL",json.dumps(compute_signal(frame,asset="BTC",profile="legacy_15m"),sort_keys=True),flush=True)
+                  print("SHORT_RULE_CHECKS",json.dumps({
+                      "previous_and_current_bearish":int(previous["dir"])==int(current["dir"])==1,
+                      "high_touches_EMA20":float(current["high"])>=float(current["ema"]),
+                      "close_below_EMA20":float(current["close"])<float(current["ema"]),
+                      "ATR_ratio_at_least_1":float(current["atr_ratio"])>=1.,
+                      "volume_ratio_at_least_1_5":float(current["volume_ratio"])>=1.5
+                  },sort_keys=True),flush=True)
+              except Exception as exc:
+                  print("CANDLE_REPLAY_UNAVAILABLE",type(exc).__name__,str(exc)[:160],flush=True)
+          print("READ_ONLY_AUDIT_COMPLETE: no service, order or journal changes",flush=True)
+          PY
+          REMOTE
