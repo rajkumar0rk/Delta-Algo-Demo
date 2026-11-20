@@ -26,14 +26,20 @@ jobs:
           python -m pip install -r vps-btc-ema-st/requirements.txt
           python -m compileall -q vps-btc-ema-st
           bash -n deploy/install_nine_lane_dashboard.sh
+          node --check vps-btc-ema-st/dashboard_v2.js
           python - <<'PY'
           from pathlib import Path
           html=Path('vps-btc-ema-st/dashboard_v2.html').read_text()
-          Path('/tmp/delta_dashboard.js').write_text(html.split('<script>',1)[1].split('</script>',1)[0])
+          assert '<script src="/dashboard.js" defer></script>' in html
           PY
-          node --check /tmp/delta_dashboard.js
           cd vps-btc-ema-st
           MODE=demo TRADING_ENABLED=false DELTA_DEMO_API_KEY='' DELTA_DEMO_API_SECRET='' python -m pytest -q tests/
+      - name: Verify real browser render and working sidebar before any VPS change
+        shell: bash
+        run: |
+          python -m pip install 'playwright>=1.50,<2'
+          python -m playwright install chromium
+          python vps-btc-ema-st/tests/browser_smoke_dashboard.py
       - name: Read-only and no-trading-bot-disruption contract
         shell: bash
         run: |

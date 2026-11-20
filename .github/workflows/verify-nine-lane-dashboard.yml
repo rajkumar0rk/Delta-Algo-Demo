@@ -1,10 +1,11 @@
 name: Verify Delta Demo nine-lane dashboard
 on:
   push:
-    branches: [feature/nine-lane-dashboard-observability-20261120]
+    branches: [fix/dashboard-js-boot-and-browser-smoke-20261120]
     paths:
       - vps-btc-ema-st/dashboard_v2.py
       - vps-btc-ema-st/dashboard_v2.html
+      - vps-btc-ema-st/dashboard_v2.js
       - vps-btc-ema-st/tests/**
       - .github/workflows/verify-nine-lane-dashboard.yml
       - deploy/install_nine_lane_dashboard.sh
@@ -28,14 +29,13 @@ jobs:
         shell: bash
         run: |
           python -m compileall -q vps-btc-ema-st
+          node --check vps-btc-ema-st/dashboard_v2.js
           python - <<'PY'
           from pathlib import Path
           html=Path('vps-btc-ema-st/dashboard_v2.html').read_text()
-          assert '<script>' in html and '</script>' in html
-          js=html.split('<script>',1)[1].split('</script>',1)[0]
-          Path('/tmp/dashboard_v2.js').write_text(js)
+          assert '<script src="/dashboard.js" defer></script>' in html
+          assert '<script>' not in html
           PY
-          node --check /tmp/dashboard_v2.js
       - name: All offline project and nine-lane dashboard tests
         working-directory: vps-btc-ema-st
         env:
@@ -44,6 +44,12 @@ jobs:
           DELTA_DEMO_API_KEY: ''
           DELTA_DEMO_API_SECRET: ''
         run: python -m pytest -q tests/
+      - name: "Real Chrome interactions: eight cards and all five sidebar views"
+        shell: bash
+        run: |
+          python -m pip install 'playwright>=1.50,<2'
+          python -m playwright install chromium
+          python vps-btc-ema-st/tests/browser_smoke_dashboard.py
       - name: Verify deployment guard and no order actions
         shell: bash
         run: |

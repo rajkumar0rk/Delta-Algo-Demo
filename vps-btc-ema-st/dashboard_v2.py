@@ -17,12 +17,13 @@ import time
 
 from dotenv import dotenv_values
 from fastapi import FastAPI,HTTPException,Query
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse,FileResponse,Response
 
 APP_DIR=Path(__file__).resolve().parent
 STATE_ROOT=(APP_DIR/"state").resolve()/"demo"
 ENV_ROOT=(APP_DIR/"lane-env").resolve()
 UI_FILE=APP_DIR/"dashboard_v2.html"
+UI_SCRIPT=APP_DIR/"dashboard_v2.js"
 
 app=FastAPI(title="Delta Demo · Nine-Strategy Operations",docs_url=None,
             redoc_url=None,openapi_url=None)
@@ -381,9 +382,23 @@ def history(lane:str,kind:str="trades",limit:int=Query(50,ge=1,le=REPORT_LIMIT),
 def health():
     return {"status":"ok","read_only":True,"service_count":9,"app":"nine-lane-demo-dashboard"}
 
+@app.get("/favicon.ico")
+def favicon():
+    # Avoid a spurious browser console 404 on this intentionally icon-free monitor.
+    return Response(status_code=204,headers={"Cache-Control":"public, max-age=3600"})
+
+@app.get("/dashboard.js")
+def client_script():
+    """External same-origin JavaScript; avoid relying on CSP unsafe-inline."""
+    return FileResponse(UI_SCRIPT,media_type="text/javascript",headers={
+        "Cache-Control":"no-store",
+        "X-Content-Type-Options":"nosniff",
+        "Cross-Origin-Resource-Policy":"same-origin",
+    })
+
 @app.get("/",response_class=HTMLResponse)
 def home():
     return HTMLResponse(UI_FILE.read_text(encoding="utf-8"),
         headers={"Cache-Control":"no-store","X-Content-Type-Options":"nosniff",
                  "Referrer-Policy":"no-referrer",
-                 "Content-Security-Policy":"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'"})
+                 "Content-Security-Policy":"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'"})
