@@ -178,8 +178,10 @@ Paper wallets and SQLite records stay in shared/state across code updates. Testn
 
 ## 8. Enable Portfolio Margin FUTURES DEMO orders (after read-only verification)
 
-This application supports **DEMO ONLY** and **one exchange-writing portfolio
-futures strategy at a time** on the same account. Portfolio is an account-level
+This application supports **DEMO ONLY**, with separate BTCUSD and ETHUSD
+exchange-order workers operating concurrently if desired. Each worker
+exclusively owns only its own contract (same-product strategies/manual trades
+cannot safely share a netted exchange position). Portfolio is an account-level
 margin mode; BTC and ETH share all account collateral. It is NOT Isolated $10
 position risk, and `LEVERAGE=100` is used as the position-notional **sizing ceiling**,
 not an exchange Portfolio Margin leverage selection. Actual risk margin depends
@@ -242,7 +244,7 @@ verified. Doctor does not prove true available risk margin, slippage, or
 a guaranteed liquidation buffer.
 
 After verification only, set `PORTFOLIO_MARGIN_CONFIRMED=true` in
-`shared/.env` and choose **ONE** demo futures lane. Example ETH:
+`shared/.env` and choose the intended Demo futures lane(s). Example ETH:
 
 ~~~bash
 systemctl --user stop delta-algo-demo@BTC_futures delta-algo-demo@ETH_futures
@@ -258,10 +260,14 @@ FUTURES_PAPER_ENABLED=false
 STATE_DIR=/home/ubuntu/delta-algo-demo/shared/state/demo/ETH_futures_exchange
 ~~~
 
-On the same account, **do not run both BTC and ETH demo-exchange workers**.
-A shared systemd process lock rejects a second portfolio order-writing worker
-and exchange-wide exposure checks reject any unrelated position/order.
-Options paper lanes may continue separately.
+Manual BTCUSD + ETHUSD bot is allowed; BTC and ETH bot workers may
+run concurrently. Each has its own per-product execution lock, native stop,
+persistent state and product-filtered order operations. Manual trades/orders
+in **other** products remain untouched. Never run two bots (or a manual trade
+and bot) on the **same** futures contract within one account; the adapter
+cannot independently own portions of a netted position. For truly isolated
+capital or multiple strategies on the same contract, use separate
+exchange-supported accounts/subaccounts. Options paper lanes may continue.
 
 When the exchange is confirmed flat and native protective order behavior is
 understood, manually start only the chosen lane and supervise the first trade:
@@ -279,7 +285,10 @@ Portfolio Margin *account maintenance threshold*, not a Delta-reported
 individual position liquidation price. The ATR/Supertrend/trailing strategy
 remains primary; the $0.20 may make no difference when the ATR stop is tighter.
 The proxy assumes a single futures position and a configurable ETH/BTC risk
-shock. It cannot guarantee liquidation prevention. Stop fills, funding,
+shock. If other positions/orders exist or account-wide exposure is unknown,
+the proxy is disabled and only the strategy's ATR/trailing exchange-native
+stops remain. The bot neither touches manual orders from other products nor
+guarantees liquidation prevention. The Portfolio collateral is still shared. Stop fills, funding,
 slippage, mark prices and actual exchange margin require DEMO observation.
 The implementation is not yet end-to-end exchange-verified.
 
@@ -291,7 +300,10 @@ Options remain quote-based PAPER only.
 
 ## 9. Safe updates and rollback
 
-Before every deployment, inspect the Delta DEMO account and verify no unmanaged position, native stop or pending order remains. After the trade is closed/managed safely, manually stop all new bots and any old BTC-Analysis bot:
+Before every deployment, inspect both futures products and verify the
+bot-owned instruments have no unclosed positions, native stops or pending
+orders. Unrelated manual positions on other products may remain open, but
+their collateral risk and exchange liquidation risk remain shared. After the trade is closed/managed safely, manually stop all new bots and any old BTC-Analysis bot:
 
 ~~~bash
 systemctl --user stop delta-algo-demo@BTC_futures delta-algo-demo@ETH_futures
