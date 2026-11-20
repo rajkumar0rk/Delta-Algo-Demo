@@ -44,7 +44,7 @@ jobs:
           DELTA_DEMO_API_KEY: ''
           DELTA_DEMO_API_SECRET: ''
         run: python -m pytest -q tests/
-      - name: Real Chrome interactions: eight cards and all five sidebar views
+      - name: "Real Chrome interactions: eight cards and all five sidebar views"
         shell: bash
         run: |
           python -m pip install 'playwright>=1.50,<2'
