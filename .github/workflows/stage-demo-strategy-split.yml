@@ -1,0 +1,77 @@
+name: Stage BTC/ETH 15m paper and 1h Demo orders (no activation)
+on:
+  push:
+    branches:
+      - feature/demo-15m-paper-1h-order-profile-20261120
+    paths:
+      - vps-btc-ema-st/**
+      - deploy/**
+      - .github/workflows/stage-demo-strategy-split.yml
+      - docs/DEMO_15M_PAPER_1H_ORDERS.md
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: stage-demo-strategy-split
+  cancel-in-progress: false
+jobs:
+  offline-validation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Validate before staging
+        run: |
+          python -m pip install -r vps-btc-ema-st/requirements.txt
+          python -m compileall -q vps-btc-ema-st/
+          cd vps-btc-ema-st
+          MODE=demo TRADING_ENABLED=false DELTA_DEMO_API_KEY='' DELTA_DEMO_API_SECRET='' python -m pytest -q tests/
+  stage:
+    needs: offline-validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Copy immutable code to VPS staging without touching running bots
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for v in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS"; do
+            [[ -n "$v" ]] || { echo "::error::Missing VPS connection secret"; exit 2; }
+          done
+          VPS_PORT="${VPS_PORT:-22}"
+          [[ "$VPS_PORT" =~ ^[0-9]+$ ]] || exit 2
+          KEY="$RUNNER_TEMP/staging_ssh_key"
+          KNOWN="$RUNNER_TEMP/staging_known_hosts"
+          umask 077
+          printf '%s\n' "$VPS_SSH_KEY" > "$KEY"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$KNOWN"
+          chmod 600 "$KEY" "$KNOWN"
+          trap 'rm -f "$KEY" "$KNOWN"' EXIT
+          HOST="$VPS_USER@$VPS_HOST"
+          OPTS=(-i "$KEY" -p "$VPS_PORT" -o StrictHostKeyChecking=yes
+                -o "UserKnownHostsFile=$KNOWN" -o IdentitiesOnly=yes
+                -o BatchMode=yes -o ConnectTimeout=15)
+          echo "STAGE ONLY. No order, state, configuration or service mutations."
+          ssh "${OPTS[@]}" "$HOST" "mkdir -p \$HOME/delta-algo-demo/staging/$GITHUB_SHA"
+          RSYNC_SSH="ssh -i $KEY -p $VPS_PORT -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$KNOWN -o IdentitiesOnly=yes -o BatchMode=yes"
+          rsync -az --delete -e "$RSYNC_SSH" \
+            --exclude='.git/' --exclude='.github/' --exclude='.venv/' \
+            --exclude='.env' --exclude='lane-env/' \
+            --exclude='state/' --exclude='__pycache__/' --exclude='.pytest_cache/' \
+            ./ "$HOST:delta-algo-demo/staging/$GITHUB_SHA/"
+          ssh "${OPTS[@]}" "$HOST" "test -f \$HOME/delta-algo-demo/staging/$GITHUB_SHA/vps-btc-ema-st/signals.py"
+          echo "STAGED: ~/delta-algo-demo/staging/$GITHUB_SHA"
+          echo "NOT DEPLOYED: current symlink, shared config, state, services and open orders untouched."
+          echo "### Staged but not activated" >> "$GITHUB_STEP_SUMMARY"
+          echo "Immutable source at `~/delta-algo-demo/staging/$GITHUB_SHA`" >> "$GITHUB_STEP_SUMMARY"
+          echo "No account, service, state or exchange-order changes." >> "$GITHUB_STEP_SUMMARY"
