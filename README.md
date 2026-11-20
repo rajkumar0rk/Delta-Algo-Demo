@@ -1,3 +1,44 @@
 # Delta-Algo-Demo
 
-BTC/ETH futures (Delta India demo) and options paper-trading automation. Deployment via GitHub Actions will be added on a dedicated feature branch. No live-order automation is enabled by default.
+Standalone **DEMO ONLY** BTC/ETH EMA20 + Supertrend trading automation, migrated from [BTC-Analysis](https://github.com/rajkumar0rk/BTC-Analysis) branch feature/vps-preliquidation-stops-20261120.
+
+## Included
+
+- BTCUSD and ETHUSD futures: Delta India DEMO exchange adapter, isolated margin (manually confirmed), ATR / Supertrend / trailing exits and one-point BTC / scaled ETH pre-liquidation protection.
+- Independent BTC/ETH futures forward paper portfolios and long CALL/PUT option quote-based paper portfolios.
+- Read-only localhost comparison dashboard, persistent SQLite journals and offline tests.
+- Lightweight historic BTC/ETH futures monthly summaries. Full raw market archive and detailed backtest programs remain in BTC-Analysis.
+- GitHub Actions CI and manual SSH deployment to an Oracle VPS with immutable releases.
+
+**The source code rejects MODE=live.** It cannot place real-money orders. Option trading is paper only. Futures demo exchange execution still needs end-to-end verification.
+
+## Deployment
+
+**Read [Step-by-step Oracle VPS deployment](docs/VPS_DEPLOYMENT.md).**
+
+Create GitHub Environment **demo-vps** with secrets:
+VPS_HOST, VPS_USER, VPS_SSH_KEY, VPS_KNOWN_HOSTS, and optionally VPS_PORT.
+
+Run **Actions → Deploy Delta Algo Demo to Oracle VPS → Run workflow** on main, typing **DEPLOY_DEMO**. The workflow uploads and tests one release, keeps server-only config and trade data intact, and restarts only the read-only dashboard. **It never restarts trading bots automatically.**
+
+VPS layout:
+
+~~~text
+~/delta-algo-demo/
+  current -> releases/<sha>
+  releases/<sha>/vps-btc-ema-st/
+  shared/.env           # private demo API keys
+  shared/lane-env/      # private per-lane settings
+  shared/state/         # persistent SQLite
+~~~
+
+## Local offline validation
+
+~~~bash
+python3 -m venv vps-btc-ema-st/.venv
+vps-btc-ema-st/.venv/bin/python -m pip install -r vps-btc-ema-st/requirements.txt
+cd vps-btc-ema-st
+.venv/bin/python -m pytest tests/ -q
+~~~
+
+Never commit API keys, deployment private keys or state files. A stopped futures bot can still leave a live DEMO position and native stop orders; always inspect the exchange before deployment or restart. A stop $1 before liquidation is not a guarantee of execution before liquidation.
