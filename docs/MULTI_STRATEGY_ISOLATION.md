@@ -1,3 +1,5 @@
+> **Update (2026-11-20):** Subaccount-per-strategy mode described below is postponed. The CURRENT Demo migration is [15m paper / 1h order-writing on shared Portfolio Margin](DEMO_15M_PAPER_1H_ORDERS.md), with explicit acknowledgement and strict same-contract exclusivity. The shared mode is **not isolated** and cannot protect manual ETH and ETH bot on the same account from exchange netting. Instructions below apply to the FUTURE dedicated-subaccount mode only.
+
 # Delta Demo — BTC/ETH EMA20 + Supertrend 1-hour, isolated multi-instance
 ## Critical exchange rule
 
