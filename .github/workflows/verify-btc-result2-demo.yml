@@ -131,11 +131,11 @@ jobs:
           report="$RUNNER_TEMP/btc_result2_vps.txt"
           test -s "$report" || { echo "::error::VPS verification report missing"; exit 2; }
           parity=0
-          if ! grep -q '^BTC_futures_SERVICE=active "$report"; then
+          if ! grep -Fxq "BTC_futures_SERVICE=active" "$report"; then
             echo "::error::BTC futures service is not active."
             parity=1
           fi
-          if ! grep -q '^[[:space:]]*MARGIN_MODE=isolated "$report"; then
+          if ! grep -Eq "^[[:space:]]*MARGIN_MODE=isolated" "$report"; then
             echo "::error::BTC futures margin mode is not Result 2 isolated margin."
             parity=1
           fi
