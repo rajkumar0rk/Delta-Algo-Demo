@@ -4,6 +4,7 @@ on:
     branches: [main]
     paths:
       - .github/workflows/install-public-https-dashboard-20261120.yml
+      - deploy/install_public_https_dashboard.sh
   workflow_dispatch:
 permissions:
   contents: read
