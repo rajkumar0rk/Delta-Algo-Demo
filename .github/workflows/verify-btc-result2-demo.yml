@@ -79,7 +79,7 @@ jobs:
           trap 'rm -f "$KEY" "$KNOWN"' EXIT
           ssh -i "$KEY" -p "$VPS_PORT" -o StrictHostKeyChecking=yes \
             -o "UserKnownHostsFile=$KNOWN" -o IdentitiesOnly=yes \
-            -o BatchMode=yes -o ConnectTimeout=15 "$VPS_USER@$VPS_HOST" 'bash -s' <<'REMOTE'
+            -o BatchMode=yes -o ConnectTimeout=15 "$VPS_USER@$VPS_HOST" 'bash -s' <<'REMOTE' | tee "$RUNNER_TEMP/btc_result2_vps.txt"
           set -Eeuo pipefail
           ROOT="$HOME/delta-algo-demo"
           [[ -f "$ROOT/current/vps-btc-ema-st/config.py" ]] || { echo "Missing deployed engine"; exit 3; }
@@ -127,7 +127,25 @@ jobs:
       - name: Parity verdict
         shell: bash
         run: |
-          echo 'Result 2 parity is NOT VERIFIED by a passing deployment or unit test.'
-          echo 'The isolated-account liquidation model and exchange-granted 30m fee relief'
-          echo 'cannot be established from source checks alone; use DEMO fill reconciliation.'
-          echo 'This job is a read-only audit. No bot was stopped, started, or modified.'
+          set -Eeuo pipefail
+          report="$RUNNER_TEMP/btc_result2_vps.txt"
+          test -s "$report" || { echo "::error::VPS verification report missing"; exit 2; }
+          parity=0
+          if ! grep -q '^BTC_futures_SERVICE=active "$report"; then
+            echo "::error::BTC futures service is not active."
+            parity=1
+          fi
+          if ! grep -q '^[[:space:]]*MARGIN_MODE=isolated "$report"; then
+            echo "::error::BTC futures margin mode is not Result 2 isolated margin."
+            parity=1
+          fi
+          echo '30-minute exchange Scalper Offer eligibility remains unverified from source code;'
+          echo 'exchange fill charges and offer entitlement require separate reconciliation.'
+          echo 'No VPS bot, state, or trading settings were changed.'
+          if [[ "$parity" -ne 0 ]]; then
+            echo 'VERDICT: NOT PARITY. See reported mismatches.'
+            echo '### Result 2 parity: NOT VERIFIED — BTC inactive and/or not isolated' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo 'VERDICT: Source and operating configuration consistent, fee entitlement still unverified.'
+          echo '### Result 2 parity: PARTIAL — verify exchange fee entitlement and fill reconciliation' >> "$GITHUB_STEP_SUMMARY"
