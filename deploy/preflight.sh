@@ -5,10 +5,13 @@ ROOT="$HOME/delta-algo-demo"
 if [[ -z "$(printenv XDG_RUNTIME_DIR || true)" ]]; then export XDG_RUNTIME_DIR="/run/user/$(id -u)"; fi
 export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
 fail(){ echo "DEPLOY BLOCKED: $*" >&2; exit 1; }
+# Enumerate EVERY instance, including future account-isolated multi-bot lanes.
+# The previous hard-coded 4-unit check could silently miss second ETH bots.
+for unit in $(systemctl --user list-units --type=service --state=active \
+    'delta-algo-demo@*.service' --no-legend --no-pager 2>/dev/null | awk '{print $1}'); do
+  fail "$unit is active. Preserve positions and stops; do not switch release under a running bot."
+done
 for lane in BTC_futures ETH_futures BTC_options ETH_options; do
-  if systemctl --user is-active --quiet "delta-algo-demo@$lane.service" 2>/dev/null; then
-    fail "delta-algo-demo@$lane is active. Check Delta positions/stops, then manually stop it."
-  fi
   if systemctl is-active --quiet "ema-st@$lane.service" 2>/dev/null; then
     fail "old ema-st@$lane bot is active in BTC-Analysis; never run two copies."
   fi
@@ -17,7 +20,7 @@ python3 - "$ROOT" <<'PY'
 import json,sqlite3,sys
 from pathlib import Path
 root=Path(sys.argv[1])
-for db in sorted((root/"shared"/"state").glob("*/*_futures_exchange/bot.sqlite3")):
+for db in sorted((root/"shared"/"state").glob("*/*/bot.sqlite3")):
     try:
         cx=sqlite3.connect(f"file:{db}?mode=ro",uri=True,timeout=5)
         try:

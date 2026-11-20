@@ -55,14 +55,11 @@ class Delta:
         if not (symbol.startswith("C-") or symbol.startswith("P-")):
             raise ValueError("Invalid option symbol")
         return self.product(symbol)
-    def account_margin_mode(self):
-        """Verify active authenticated Delta account mode; never trust env alone.
+    def account_identity(self):
+        """Read authenticated account identity, matching profile and preferences.
 
-        Read-only calls to /v2/users/trading_preferences and /v2/profile.
-        Authenticate the account by matching preferences.user_id to profile.id,
-        then use profile.margin_mode (as verified on India DEMO). Subaccounts
-        listing can be empty for non-parent API keys, so never rely on it.
-        Fail closed on missing/mismatched identities or unknown margin modes.
+        Different API keys can belong to the SAME netted account. This ID is
+        the required isolation boundary for different bots on one contract.
         """
         pref=self.request("GET","/v2/users/trading_preferences",auth=True)
         if not isinstance(pref,dict) or pref.get("user_id") is None:
@@ -75,7 +72,11 @@ class Delta:
         mode=profile.get("margin_mode")
         if mode not in ("isolated","portfolio"):
             raise DeltaError("Exchange did not report authenticated account margin mode")
-        return mode
+        return {"user_id":str(profile["id"]),"margin_mode":mode}
+
+    def account_margin_mode(self):
+        """Read-only, profile-verified mode; remains compatible with legacy callers."""
+        return self.account_identity()["margin_mode"]
 
     def account_positions(self):
         """All margined account positions, including other symbols."""

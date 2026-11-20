@@ -9,7 +9,7 @@ from pathlib import Path
 from delta import Delta,DeltaError
 from store import Store
 from audit import sync_fills,summarize_fills
-from signals import BAR_SECONDS,closed_bars,signal,indicators,quantize_stop,size_contracts,trailing_points
+from signals import BAR_SECONDS,closed_bars,signal,indicators,quantize_stop,size_contracts,trailing_points,strategy_seconds,PROFILE_LEGACY
 from preliq import (pre_liq_buffer,pre_liq_stop,effective_stop,
                     reported_liquidation,estimate_liquidation,stop_crossed)
 from portfolio_margin import portfolio_synthetic_stop,portfolio_size_contracts
@@ -58,6 +58,42 @@ class Bot:
         self.pid=None
         self.tick=0
         self.value=0
+        self._verified_account_id=None
+
+    def verify_dedicated_account(self):
+        """No new-profile exchange orders before checking exact account identity.
+
+        The 'manual account' must be DIFFERENT, because Delta nets all same-
+        contract positions inside one account, even if client IDs differ.
+        """
+        if not (self.cfg.trading and self.strategy_profile=="ema20_st_1h_100_50"):
+            return
+        expected=str(getattr(self.cfg,"expected_exchange_account_id",""))
+        manual=str(getattr(self.cfg,"manual_main_account_id",""))
+        if not expected or expected==manual or not getattr(self.cfg,"dedicated_subaccount_confirmed",False):
+            raise RuntimeError("Dedicated Delta subaccount ownership not configured")
+        account=self.delta.account_identity()
+        actual=str(account["user_id"])
+        if actual!=expected or actual==manual:
+            raise RuntimeError("Authenticated Delta account ID differs from expected bot-only subaccount")
+        if account["margin_mode"]!="isolated":
+            raise RuntimeError("100x isolated backtest profile cannot order-write in Portfolio Margin")
+        previous=self.db.get("strategy_exchange_account_id")
+        if previous is not None and str(previous)!=actual:
+            raise RuntimeError("Strategy journal belongs to a different exchange account; refusing takeover")
+        if previous is None:
+            if self.db.get("active") or self.db.get("pending") or self.db.unresolved():
+                raise RuntimeError("Cannot establish identity on journal with existing position or pending orders")
+            self.db.set("strategy_exchange_account_id",actual)
+        self._verified_account_id=actual
+
+    @property
+    def strategy_profile(self):
+        return getattr(self.cfg,"futures_strategy_profile",PROFILE_LEGACY)
+
+    @property
+    def strategy_bar_seconds(self):
+        return strategy_seconds(self.strategy_profile)
 
     def emit(self,level,kind,**items):
         self.db.event(level,kind,**items)
@@ -89,10 +125,12 @@ class Bot:
 
     def bar_snapshot(self):
         now=time.time()
-        start=int((now-10)//BAR_SECONDS)*BAR_SECONDS-1000*BAR_SECONDS
+        duration=self.strategy_bar_seconds
+        start=int((now-10)//duration)*duration-1000*duration
         # Candle history usually timestamped by bar open; no live/partial bars.
-        raw=self.delta.candles(start,int(now)+1,symbol=self.cfg.symbol)
-        frame=closed_bars(raw,now)
+        raw=self.delta.candles(start,int(now)+1,symbol=self.cfg.symbol,
+                               resolution="1h" if duration==3600 else "15m")
+        frame=closed_bars(raw,now,bar_seconds=duration)
         if len(frame)<100:raise ValueError("Insufficient history")
         self.db.set("last_market_bar",str(frame.index[-1]))
         return frame
@@ -228,6 +266,8 @@ class Bot:
         self.pid=int(p["id"])
         if not (0<self.value<1 and self.tick>0):raise ValueError("Invalid product specification")
         self.product=p
+        if self.cfg.trading:
+            self.verify_dedicated_account()
         self.db.set("product",{"id":self.pid,"symbol":self.cfg.symbol,"contract_value":self.value,
                                "tick_size":self.tick,"mode":self.cfg.mode})
         if self.cfg.trading:
@@ -253,7 +293,7 @@ class Bot:
                         self.halt("Leverage change not confirmed")
         self.emit("INFO","startup",mode=self.cfg.mode,trading=self.cfg.trading,
                   product_id=self.pid,leverage=self.cfg.leverage,
-                  margin_budget=self.cfg.margin)
+                  margin_budget=self.cfg.margin,strategy_profile=self.strategy_profile)
 
     def place(self,action,payload):
         client_id=payload["client_order_id"]
@@ -359,7 +399,8 @@ class Bot:
                     "strategy_atr_stop":strategy_atr_stop,
                     "best":entry,"trail_active":False,"stop_id":None,
                     "pm_equity_at_entry":pending.get("equity_before"),
-                    "entry_oid":pending["client_id"],"entry_time":time.time()}
+                    "entry_oid":pending["client_id"],"entry_time":time.time(),
+                    "strategy_profile":pending.get("strategy_profile",PROFILE_LEGACY)}
             self.db.set("active",active)
             self.db.set("pending",None)
             if getattr(self.cfg,"preliq_enabled",True):
@@ -453,7 +494,7 @@ class Bot:
                 desired=max(desired,guarded) if side==1 else min(desired,guarded)
 
         best=float(active["best"])
-        activation,distance=trailing_points(self.cfg.asset,entry)
+        activation,distance=trailing_points(self.cfg.asset,entry,profile=self.strategy_profile)
         if (mark-entry)*side>=activation:
             active["trail_active"]=True
         if active["trail_active"]:
@@ -509,7 +550,7 @@ class Bot:
                 if self.cfg.trading:
                     self.emergency_close(active,"opposite_supertrend_flip")
                 return
-        s=signal(frame,asset=self.cfg.asset)
+        s=signal(frame,asset=self.cfg.asset,profile=self.strategy_profile)
         self.db.set("latest_signal",s or {"bar_ts":bar_ts,"side":"none"})
         if s:self.emit("INFO","signal",**s)
         if not s or not self.cfg.trading or self.is_halted():return
@@ -573,6 +614,7 @@ class Bot:
                  "reduce_only":False,"bracket_stop_loss_price":str(stop),
                  "bracket_stop_trigger_method":"mark_price"}
         self.db.set("pending",{"client_id":client_id,"side":s["side"],
+                "strategy_profile":self.strategy_profile,
                 "contracts":contracts,"stop_distance":s["stop_distance_points"],
                 "bracket_stop":stop,"submitted_at":time.time(),"bar_ts":bar_ts,
                 "equity_before":equity})
@@ -598,7 +640,8 @@ class Bot:
                     raise RuntimeError("Trading halted after exchange liquidation or fill audit")
         # Pull candles once per completed 15m bar, not 1m.
         last=self.db.get("processed_bar")
-        closed_ts=int((time.time()-10)//BAR_SECONDS)*BAR_SECONDS-BAR_SECONDS
+        duration=self.strategy_bar_seconds
+        closed_ts=int((time.time()-10)//duration)*duration-duration
         if last is None or closed_ts>last:
             frame=self.bar_snapshot()
             self.on_bar(frame,price,mark)
@@ -613,6 +656,20 @@ class Bot:
         lock=open(self.cfg.state_dir/"runner.lock","w")
         try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:raise RuntimeError("Another bot runner already holds lock")
+        if self.cfg.trading and self.strategy_profile=="ema20_st_1h_100_50":
+            # Account-id verification is read-only, and runs BEFORE any orders.
+            # Never allow a bot with another account's credentials to reuse
+            # an old journal or to claim this product/account in parallel.
+            self.verify_dedicated_account()
+            import re
+            assert re.fullmatch(r"[0-9]+",self._verified_account_id)
+            account_lock=APP_DIR/"state"/self.cfg.mode/(
+                f"account_{self._verified_account_id}_{self.cfg.symbol.lower()}_runner.lock")
+            account_lock.parent.mkdir(parents=True,exist_ok=True)
+            account_handle=open(account_lock,"w")
+            try:fcntl.flock(account_handle,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise RuntimeError("Same-account/same-contract strategy already running; use separate Delta subaccount")
         if self.cfg.trading and getattr(self.cfg,"margin_mode","isolated")=="portfolio":
             # Different futures products may run independently, but multiple
             # runners on the SAME product must never own the net position.
@@ -629,6 +686,23 @@ class Bot:
             self.halt("Unresolved order intents; manual reconciliation required")
         if self.db.get("first_started_us") is None:
             self.db.set("first_started_us",int(time.time()*1_000_000))
+        # A release or profile switch must never take over an existing trade.
+        # Persistent journals survive deployments; refuse to change strategy
+        # while a position/order belongs to a prior profile.
+        saved_profile=self.db.get("strategy_profile")
+        if saved_profile is None and self.strategy_profile==PROFILE_LEGACY:
+            # Backward-compatible upgrade for pre-profile legacy journals,
+            # including those with open positions. NEVER strand an older
+            # active strategy solely due to a metadata migration.
+            self.db.set("strategy_profile",PROFILE_LEGACY)
+            saved_profile=PROFILE_LEGACY
+        if saved_profile!=self.strategy_profile:
+            if (self.db.get("active") or self.db.get("pending") or
+                self.db.get("exit_pending") or self.db.unresolved() or
+                self.db.get("paper_position")):
+                raise RuntimeError("Cannot switch futures strategy profile with an open or unresolved position/order")
+            self.db.set("strategy_profile",self.strategy_profile)
+            self.db.set("processed_bar",None)
         self.configure_product()
         while True:
             try:self.tick_once()

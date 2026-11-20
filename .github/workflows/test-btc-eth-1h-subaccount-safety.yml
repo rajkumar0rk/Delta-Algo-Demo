@@ -1,0 +1,54 @@
+name: Verify BTC ETH 1h subaccount ownership and strategy parity
+on:
+  push:
+    branches:
+      - feature/btc-eth-ema-st-1h-100-50-demo-20261120
+    paths:
+      - vps-btc-ema-st/**
+      - deploy/**
+      - .github/workflows/test-btc-eth-1h-subaccount-safety.yml
+      - docs/MULTI_STRATEGY_ISOLATION.md
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  offline-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pinned project dependencies
+        run: python -m pip install -r vps-btc-ema-st/requirements.txt
+      - name: Python and bash syntax
+        run: |
+          python -m compileall -q vps-btc-ema-st/
+          bash -n deploy/preflight.sh deploy/activate.sh deploy/configure_demo_futures_lanes.sh
+      - name: All regression tests with zero credentials and no network trading
+        working-directory: vps-btc-ema-st
+        env:
+          MODE: demo
+          TRADING_ENABLED: 'false'
+          DELTA_DEMO_API_KEY: ''
+          DELTA_DEMO_API_SECRET: ''
+        run: python -m pytest -q tests/
+      - name: "Safety assertions — 1h per-subaccount mode is opt-in"
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          s=Path('vps-btc-ema-st/config.py').read_text()
+          d=Path('vps-btc-ema-st/bot.py').read_text()
+          e=Path('vps-btc-ema-st/.env.example').read_text()
+          assert 'Live trading is locked in Delta-Algo-Demo' in s
+          assert 'expected_exchange_account_id' in s
+          assert 'verify_dedicated_account' in d
+          assert 'account_lock' in d
+          assert 'FUTURES_STRATEGY_PROFILE=legacy_15m' in e
+          assert not Path('vps-btc-ema-st/.env').exists()
+          assert not Path('vps-btc-ema-st/state').exists()
+          print('No live access, no secrets, explicit account boundary, existing strategy default preserved.')
+          PY

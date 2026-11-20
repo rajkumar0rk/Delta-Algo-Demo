@@ -81,9 +81,10 @@ class FuturesPaperBot(Bot):
                 except ValueError:
                     # Never add an entry-blocking filter; keep ATR protection.
                     pass
-        activation,distance=trailing_points(self.cfg.asset,fill)
+        activation,distance=trailing_points(self.cfg.asset,fill,profile=self.strategy_profile)
         position={
             "asset":self.cfg.asset,"symbol":self.cfg.symbol,
+            "strategy_profile":self.strategy_profile,
             "side":side,"size":sign*contracts,"contracts":contracts,"qty":qty,
             "entry":fill,"notional_usd":notional,"margin_usd":margin,
             "entry_fee_gst_usd":fee,"entry_time":time.time(),
@@ -108,7 +109,7 @@ class FuturesPaperBot(Bot):
         fill=self.quote["bid"] if sign==1 else self.quote["ask"]
         gross=(fill-p["entry"])*p["qty"]*sign
         hold=(time.time()-p["entry_time"])/60
-        eligible=reason!="liquidation_proxy" and hold<=30
+        eligible=reason!="liquidation_proxy" and hold<=getattr(self.cfg,"scalper_offer_minutes",30)
         fee=0 if eligible or reason=="liquidation_proxy" else p["qty"]*fill*.0005*1.18
         liq_penalty=0
         if reason=="liquidation_proxy":
@@ -186,7 +187,7 @@ class FuturesPaperBot(Bot):
                   sign==-1 and direction.iloc[-2]==1 and direction.iloc[-1]==-1)
             if flip:self.close_paper("underlying_supertrend_flip",mark)
             return
-        s=signal(frame,asset=self.cfg.asset)
+        s=signal(frame,asset=self.cfg.asset,profile=self.strategy_profile)
         self.db.set("latest_signal",s or {"bar_ts":bar_ts,"side":"none"})
         if s:
             self.emit("INFO","futures_paper_signal",**s)
@@ -195,7 +196,8 @@ class FuturesPaperBot(Bot):
     def tick_once(self):
         last,mark=self.public_snapshot()
         self.manage_paper(mark)
-        closed=int((time.time()-10)//BAR_SECONDS)*BAR_SECONDS-BAR_SECONDS
+        duration=self.strategy_bar_seconds
+        closed=int((time.time()-10)//duration)*duration-duration
         previous=self.db.get("processed_bar")
         if previous is None or previous<closed:
             self.on_bar(self.bar_snapshot(),last,mark)
