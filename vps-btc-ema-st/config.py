@@ -51,6 +51,11 @@ class Config:
     expected_exchange_account_id:str=""
     manual_main_account_id:str=""
     shared_account_1h_demo_ack:bool=False
+    options_timeframe:str="15m"
+
+    @property
+    def options_bar_seconds(self):
+        return 3600 if self.options_timeframe=="1h" else 900
 
     @property
     def futures_bar_seconds(self):
@@ -130,6 +135,9 @@ class Config:
         expected_id=os.getenv("EXPECTED_DELTA_ACCOUNT_ID","").strip()
         manual_id=os.getenv("MAIN_MANUAL_DELTA_ACCOUNT_ID","").strip()
         shared_ack=flag("SHARED_ACCOUNT_1H_DEMO_ACK",False)
+        options_timeframe=os.getenv("OPTIONS_TIMEFRAME","15m").strip().lower()
+        if options_timeframe not in ("15m","1h"):
+            raise ValueError("OPTIONS_TIMEFRAME must be 15m or 1h")
         if expected_id and (not expected_id.isdigit() or int(expected_id)<=0):
             raise ValueError("EXPECTED_DELTA_ACCOUNT_ID must be a positive exchange user id")
         if manual_id and (not manual_id.isdigit() or int(manual_id)<=0):
@@ -175,9 +183,14 @@ class Config:
         if not state.is_absolute():state=APP_DIR/state
         if state.resolve()==APP_DIR.resolve():
             raise ValueError("STATE_DIR may not be application root")
+        if market=="options" and options_timeframe=="1h":
+            # Do not let the new hourly option bot silently use the existing
+            # 15m options journal and adopt its positions, wallet or trades.
+            if not os.getenv("STATE_DIR","").strip() or state.resolve()==lane_state(asset,"options",mode).resolve():
+                raise ValueError("1h options requires a dedicated STATE_DIR distinct from 15m options")
         return cls(mode,trading,key,secret,portfolio,margin,leverage,staleness,poll,host,port,
                    state,asset,market,optpremium,min_dte,max_dte,spread,fee,cap,
                    flag("FUTURES_PAPER_ENABLED",True),
                    flag("PRELIQ_STOP_ENABLED",True),preliq_btc_points,preliq_reference_btc_price,
                    eth_preliq_buffer_usd,margin_mode,portfolio_shock_pct,strategy_profile,
-                   instance,dedicated,expected_id,manual_id,shared_ack)
+                   instance,dedicated,expected_id,manual_id,shared_ack,options_timeframe)
