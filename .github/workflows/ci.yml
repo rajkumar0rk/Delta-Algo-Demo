@@ -1,0 +1,46 @@
+name: Delta Algo Demo - Tests
+on:
+  push:
+    branches:
+      - main
+      - feature/migrate-trading-app-github-actions-vps
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  offline-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: python -m pip install -r vps-btc-ema-st/requirements.txt
+      - name: Python compile / bash syntax
+        run: |
+          python -m compileall -q vps-btc-ema-st
+          bash -n deploy/preflight.sh deploy/activate.sh
+      - name: All demo/offline unit tests (no API credentials)
+        working-directory: vps-btc-ema-st
+        env:
+          MODE: demo
+          TRADING_ENABLED: 'false'
+          DELTA_DEMO_API_KEY: ''
+          DELTA_DEMO_API_SECRET: ''
+        run: python -m pytest -q tests/
+      - name: Verify no live order mode / no key files tracked
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          code=Path('vps-btc-ema-st/config.py').read_text()
+          assert 'Live trading is locked in Delta-Algo-Demo' in code
+          assert not Path('vps-btc-ema-st/.env').exists()
+          assert not Path('vps-btc-ema-st/state').exists()
+          for key in ('DELTA_DEMO_API_SECRET=PASTE','DELTA_LIVE_API_SECRET=PASTE'):
+              assert key not in Path('vps-btc-ema-st/.env.example').read_text()
+          print('Demo only lock and no committed secret/state verified')
+          PY
