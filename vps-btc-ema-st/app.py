@@ -13,6 +13,7 @@ from futures_paper import FuturesPaperBot
 def doctor(cfg):
     print("ENVIRONMENT",cfg.mode,"HOST",cfg.base_url,"ASSET",cfg.asset,"MARKET",cfg.market)
     print("ORDER WRITES",cfg.trading,"OPTIONS PAPER ONLY",cfg.market=="options")
+    print("CONFIGURED MARGIN MODE",cfg.margin_mode,"ETH FIXED BUFFER USD",cfg.eth_preliq_buffer_usd)
     d=Delta(cfg)
     p=d.product(cfg.symbol)
     if p.get("symbol")!=cfg.symbol or p.get("contract_type")!="perpetual_futures":
@@ -32,6 +33,10 @@ def doctor(cfg):
         print("OPTION CHAIN TICKERS",len(chain),"FRESH/TIGHT QUOTES",fresh)
         print("OPTIONS EXECUTION: QUOTE-BASED PAPER ONLY. NO ORDERS.")
     elif cfg.key and cfg.secret:
+        actual=d.account_margin_mode()
+        print("EXCHANGE CONFIRMED MARGIN MODE",actual)
+        if actual!=cfg.margin_mode:
+            raise RuntimeError("Delta Demo account margin mode mismatch; trading must remain disabled")
         ps=d.position(int(p["id"]))
         balances=d.wallet()
         print("POSITION CONTRACTS",position_size(ps))
@@ -129,12 +134,14 @@ def main():
         api=Delta(cfg);product=api.product(cfg.symbol)
         db=Store(cfg.state_dir)
         try:
-            new=sync_fills(api,db,int(product["id"]),cfg.halt_on_liquidation)
+            new=sync_fills(api,db,int(product["id"]),False)
             stats=summarize_fills(db.fills(),float(product["contract_value"]))
             db.set("fill_attribution",stats)
             print(json.dumps({"new_fills":new,"estimated_pnl":stats},indent=2))
         finally:db.close()
     else:
+        if args.command=="once" and cfg.trading and cfg.margin_mode=="portfolio":
+            raise SystemExit("Portfolio exchange orders require a single locked supervised runner; once is read-only disabled")
         worker=(OptionsPaperBot(cfg) if cfg.market=="options" else
                 FuturesPaperBot(cfg) if cfg.futures_paper and not cfg.trading else Bot(cfg))
         try:
