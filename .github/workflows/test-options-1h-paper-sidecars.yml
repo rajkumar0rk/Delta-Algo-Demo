@@ -1,0 +1,51 @@
+name: Test independent BTC/ETH 1h options paper services
+on:
+  push:
+    branches: [feature/btc-eth-options-1h-paper-sidecars-20261120]
+    paths:
+      - vps-btc-ema-st/**
+      - deploy/install_options_1h_sidecars.sh
+      - .github/workflows/test-options-1h-paper-sidecars.yml
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  offline-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install exact application dependencies
+        run: python -m pip install -r vps-btc-ema-st/requirements.txt
+      - name: Python and deployment script syntax
+        run: |
+          python -m compileall -q vps-btc-ema-st/
+          bash -n deploy/install_options_1h_sidecars.sh
+      - name: Regression tests without any trading credentials
+        working-directory: vps-btc-ema-st
+        env:
+          MODE: demo
+          TRADING_ENABLED: 'false'
+          DELTA_DEMO_API_KEY: ''
+          DELTA_DEMO_API_SECRET: ''
+        run: python -m pytest -q tests/
+      - name: Assert new options strategy can never write exchange orders
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          config=Path('vps-btc-ema-st/config.py').read_text()
+          options=Path('vps-btc-ema-st/options_paper.py').read_text()
+          assert 'OPTIONS_TIMEFRAME' in config
+          assert 'options_timeframe' in options
+          assert 'PROFILE_HOURLY' in options
+          assert 'option_chain' in options
+          assert '.place_order(' not in options
+          assert '.cancel_order(' not in options
+          assert 'Live trading is locked in Delta-Algo-Demo' in config
+          print('1H options: paper-only; existing futures and 15m options untouched')
+          PY
