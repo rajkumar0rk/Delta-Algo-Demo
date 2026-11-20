@@ -263,8 +263,9 @@ def test_missing_paper_stats_falls_back_to_closed_ledger_not_cash(tmp_path,monke
         "closed_at_utc":"2026-11-20T12:35:00Z",
         "entry_time_utc":"2026-11-20T12:20:00Z",
         "symbol":"BTCUSD","asset":"BTC","market":"futures_paper",
-        "side":"buy","qty":1,"entry_price":90000.,"exit_price":90005.,
-        "net_pnl_usd":3.20,"commissions_usd":1.5,"gst_usd":0.3}
+        "side":"buy","qty":1,"contracts":1,"entry_price":90000.,"exit_price":90005.,
+        "gross_pnl_usd":5.0,"net_pnl_usd":3.20,
+        "commissions_usd":1.5,"gst_usd":0.3,"reason":"test_take_profit"}
     db.paper_transition(103.20,None,{"kind":"paper_futures_exit"},trade=trade)
     # Simulate a new still-open trade with its entry fees deducted from cash.
     db.set("paper_position",{"side":"sell","size":1,"entry":90000.})
