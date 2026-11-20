@@ -183,6 +183,11 @@ class Config:
         if not state.is_absolute():state=APP_DIR/state
         if state.resolve()==APP_DIR.resolve():
             raise ValueError("STATE_DIR may not be application root")
+        if market=="options" and options_timeframe=="1h":
+            # Do not let the new hourly option bot silently use the existing
+            # 15m options journal and adopt its positions, wallet or trades.
+            if not os.getenv("STATE_DIR","").strip() or state.resolve()==lane_state(asset,"options",mode).resolve():
+                raise ValueError("1h options requires a dedicated STATE_DIR distinct from 15m options")
         return cls(mode,trading,key,secret,portfolio,margin,leverage,staleness,poll,host,port,
                    state,asset,market,optpremium,min_dte,max_dte,spread,fee,cap,
                    flag("FUTURES_PAPER_ENABLED",True),
