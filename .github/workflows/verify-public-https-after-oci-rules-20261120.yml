@@ -69,6 +69,24 @@ jobs:
              --resolve 129.225.82.40:443:127.0.0.1 \
              --output /dev/null --write-out 'HTTP=%{http_code} TLS_VERIFY=%{ssl_verify_result}\n' \
              https://129.225.82.40/api/dashboard || true
+          echo "RECENT_CERTIFICATE_ISSUANCE_DIAGNOSIS"
+          sudo -n journalctl -u caddy --since '-15 minutes' --no-pager -o cat 2>/dev/null \
+            | python3 -c '
+          import sys,json
+          items=[]
+          for line in sys.stdin:
+              try: d=json.loads(line)
+              except (ValueError,TypeError): continue
+              logger=str(d.get("logger",""))
+              if not any(x in logger for x in ("tls.obtain","http.acme_client","tls.cache")): continue
+              msg=str(d.get("msg",""))[:120]
+              error=str(d.get("error",""))[:320]
+              prob=d.get("problem") or {}
+              detail=str(prob.get("detail",""))[:180] if isinstance(prob,dict) else ""
+              items.append((logger,msg,error,detail))
+          for logger,msg,error,detail in items[-26:]:
+              print("ACME_DIAGNOSTIC",logger,"msg=",msg,"err=",error,"detail=",detail)
+          '
           echo "BOT_HEARTBEATS"
           curl -fsS --max-time 6 http://127.0.0.1:8765/api/dashboard | python3 -c '
           import sys,json
