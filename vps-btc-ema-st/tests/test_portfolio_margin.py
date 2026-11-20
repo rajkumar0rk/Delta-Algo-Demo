@@ -98,3 +98,42 @@ def test_portfolio_account_global_exposure_refused(tmp_path):
     with pytest.raises(RuntimeError,match="HALTED"):
         bot.assert_portfolio_account_clean()
     bot.db.close()
+
+def test_portfolio_uses_synthetic_020_without_isolated_liquidation_price(tmp_path):
+    cfg=SimpleNamespace(state_dir=tmp_path,mode="demo",market="futures",asset="ETH",
+        trading=True,margin_mode="portfolio",portfolio_shock_pct=1.0,
+        eth_preliq_buffer_usd=.20,preliq_enabled=True,
+        base_url="https://cdn-ind.testnet.deltaex.org",key="TEST_ONLY",secret="TEST_ONLY")
+    b=Bot(cfg);b.pid=99;b.tick=.05;b.value=.01
+    # Portfolio exchange position may not report an isolated liq price.
+    b.exchange_position=lambda:{"product_id":99,"size":25,"entry_price":"4000"}
+    b.matching_orders=lambda:[]
+    b.protect=lambda active:False
+    b.emergency_close=lambda active,reason:pytest.fail("Unexpected emergency close: "+reason)
+    b.db.set("pending",{"client_id":"pending","side":"buy","contracts":25,
+        "bracket_stop":3900,"stop_distance":100,"equity_before":100,
+        "submitted_at":0,"bar_ts":123})
+    b.reconcile(3990)
+    pos=b.db.get("active")
+    assert pos["exchange_liquidation_price"] is None
+    assert pos["modeled_account_threshold"]<3900
+    assert pos["preliq_buffer"]==pytest.approx(.20)
+    assert pos["preliq_stop"]>pos["modeled_account_threshold"]
+    assert b.db.get("liquidation_risk")["source"]=="SYNTHETIC_PORTFOLIO_ACCOUNT_PROXY_NOT_EXCHANGE"
+    b.db.close()
+
+def test_audit_records_liquidation_without_strategy_halt(tmp_path):
+    from store import Store
+    from audit import sync_fills
+    db=Store(tmp_path)
+    db.set("first_started_us",1000000)
+    row={"id":"liq-nohalt","created_at":"2026-11-19T12:00:00Z",
+         "product_id":77,"side":"sell","size":"1","price":"4000",
+         "commission":"0","fill_type":"liquidation","meta_data":{}}
+    class Api:
+        def fills_page(self,product_id,start_us,cursor=None):
+            return {"result":[row],"meta":{"after":None}}
+    assert sync_fills(Api(),db,77,False)==1
+    assert db.get("halted") is None
+    assert any(e["kind"]=="exchange_liquidation_fill" for e in db.latest_events(8))
+    db.close()
