@@ -222,5 +222,8 @@ def test_dashboard_script_is_same_origin_with_no_cached_inline_code():
     assert 'document.documentElement.dataset.dashboardJs="ready"' in source
     assert '$("boot-warning").classList.remove("visible")' in source
     assert 'document.querySelectorAll("[data-nav]")' in source
+    # Regression: prior missing => in this helper broke ALL controls at import.
+    assert 'const percent=n=>n===' in source
+    assert 'const percent=n===null' not in source
     assert 'refresh();setInterval(refresh,5000)' in source
     assert 'fetch("/api/dashboard"' in source
