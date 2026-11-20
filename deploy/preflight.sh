@@ -17,7 +17,7 @@ python3 - "$ROOT" <<'PY'
 import json,sqlite3,sys
 from pathlib import Path
 root=Path(sys.argv[1])
-for db in sorted((root/"shared"/"state").glob("*/??_futures_exchange/bot.sqlite3")):
+for db in sorted((root/"shared"/"state").glob("*/*_futures_exchange/bot.sqlite3")):
     try:
         cx=sqlite3.connect(f"file:{db}?mode=ro",uri=True,timeout=5)
         try:
