@@ -1,4 +1,4 @@
-name: Read-only audit of seven Delta Demo VPS services
+name: Read-only audit of all nine Delta Demo VPS services
 on:
   push:
     branches: [main]
@@ -8,7 +8,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: demo-seven-service-audit
+  group: demo-nine-service-audit
   cancel-in-progress: false
 jobs:
   audit:
@@ -45,17 +45,38 @@ jobs:
           echo "===== LIVE VPS SERVICE STATUS ====="
           printf 'CURRENT_RELEASE='
           readlink -f "$root/current" || true
-          for name in BTC_futures_paper15m ETH_futures_paper15m BTC_futures ETH_futures BTC_options ETH_options; do
+          for name in BTC_futures_paper15m ETH_futures_paper15m BTC_futures ETH_futures BTC_options ETH_options BTC_options_1h ETH_options_1h; do
             printf '%s=' "$name"
             systemctl --user is-active "delta-algo-demo@$name.service" 2>/dev/null || true
           done
           printf 'dashboard='
           systemctl --user is-active delta-algo-demo-dashboard.service 2>/dev/null || true
           echo "===== SYSTEMD SERVICE EXECUTION STATUS (READ ONLY) ====="
-          for name in BTC_futures_paper15m ETH_futures_paper15m BTC_futures ETH_futures BTC_options ETH_options; do
+          for name in BTC_futures_paper15m ETH_futures_paper15m BTC_futures ETH_futures BTC_options ETH_options BTC_options_1h ETH_options_1h; do
             echo "$name"
             systemctl --user show "delta-algo-demo@$name.service" -p ActiveState -p SubState -p Result -p ExecMainStatus --no-pager 2>/dev/null || true
           done
+          echo "===== NEW NINE-LANE DASHBOARD REAL DATA AUDIT ====="
+          curl -fsS --max-time 8 http://127.0.0.1:8765/api/dashboard | python3 -c '
+          import json,sys
+          d=json.load(sys.stdin)
+          assert d.get("total_services")==9 and d.get("bot_services")==8
+          assert len(d["lanes"])==8
+          print("DASHBOARD_NINE_SERVICE_API_VALID", "active_bot_units",d["active_bot_units"],
+                "healthy_bots",d["healthy_bots"],"alerts",d["alerts"],flush=True)
+          expected={
+             "BTC_futures","ETH_futures","BTC_futures_paper15m","ETH_futures_paper15m",
+             "BTC_options","ETH_options","BTC_options_1h","ETH_options_1h"}
+          assert {x["id"] for x in d["lanes"]}==expected
+          for lane in d["lanes"]:
+              print("DASHBOARD_LANE",lane["id"],"execution",lane["execution"],
+                    "timeframe",lane["timeframe"],"health",lane["state"],
+                    "systemd",lane["service_state"],
+                    "heartbeat_age_s",lane["heartbeat_age_seconds"],
+                    "closed_count",lane["trades_count"],flush=True)
+          assert sum(x["order_writes"] for x in d["lanes"])==2
+          assert sum(x["paper"] for x in d["lanes"])==6
+          '
           echo "===== JOURNAL OWNERSHIP AND HEALTH (READ ONLY) ====="
           python3 - "$root/shared/state" <<'PY'
           import sqlite3,json,sys
