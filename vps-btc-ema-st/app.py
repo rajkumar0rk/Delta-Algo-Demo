@@ -141,7 +141,7 @@ def main():
     elif args.command=="reset-halt":reset(cfg,args.confirm)
     elif args.command=="serve":
         import uvicorn
-        uvicorn.run("compare_web:app",host=cfg.host,port=cfg.port,
+        uvicorn.run("dashboard_v2:app",host=cfg.host,port=cfg.port,
                     workers=1,access_log=False,proxy_headers=False)
     elif args.command=="audit":
         if cfg.market!="futures":raise SystemExit("Options paper has no exchange fills; see status")

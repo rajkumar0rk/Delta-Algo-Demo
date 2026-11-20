@@ -1,0 +1,389 @@
+"""Read-only operational dashboard for all nine independently journaled Delta Demo lanes.
+
+NO EXCHANGE API CALLS. NO STATE WRITES. NO ORDER/START/STOP ENDPOINTS.
+Connect only via existing SSH tunnel to 127.0.0.1:8765. Running order-writing
+futures instances continue on the original release and own their SQLite files.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass,asdict
+from datetime import datetime,timezone
+from pathlib import Path
+import json
+import math
+import sqlite3
+import subprocess
+import time
+
+from dotenv import dotenv_values
+from fastapi import FastAPI,HTTPException,Query
+from fastapi.responses import HTMLResponse
+
+APP_DIR=Path(__file__).resolve().parent
+STATE_ROOT=(APP_DIR/"state").resolve()/"demo"
+ENV_ROOT=(APP_DIR/"lane-env").resolve()
+UI_FILE=APP_DIR/"dashboard_v2.html"
+
+app=FastAPI(title="Delta Demo · Nine-Strategy Operations",docs_url=None,
+            redoc_url=None,openapi_url=None)
+
+@dataclass(frozen=True)
+class Lane:
+    id:str
+    asset:str
+    market:str
+    timeframe:str
+    mode:str  # futures_order, futures_paper, options_paper
+    state_name:str
+    label:str
+
+LANES=(
+    Lane("BTC_futures","BTC","futures","1H","futures_order","BTC_futures_exchange","BTC · Futures 1H"),
+    Lane("ETH_futures","ETH","futures","1H","futures_order","ETH_futures_exchange","ETH · Futures 1H"),
+    Lane("BTC_futures_paper15m","BTC","futures","15M","futures_paper","BTC_futures_paper15m","BTC · Futures 15M"),
+    Lane("ETH_futures_paper15m","ETH","futures","15M","futures_paper","ETH_futures_paper15m","ETH · Futures 15M"),
+    Lane("BTC_options","BTC","options","15M","options_paper","BTC_options","BTC · Options 15M"),
+    Lane("ETH_options","ETH","options","15M","options_paper","ETH_options","ETH · Options 15M"),
+    Lane("BTC_options_1h","BTC","options","1H","options_paper","BTC_options_1h","BTC · Options 1H"),
+    Lane("ETH_options_1h","ETH","options","1H","options_paper","ETH_options_1h","ETH · Options 1H"),
+)
+BY_ID={l.id:l for l in LANES}
+SAFE_SETTINGS={
+    "MODE","ASSET","MARKET","TRADING_ENABLED","FUTURES_PAPER_ENABLED",
+    "FUTURES_STRATEGY_PROFILE","OPTIONS_TIMEFRAME","MARGIN_MODE",
+    "PORTFOLIO_BUDGET_USD","MARGIN_PER_TRADE_USD","LEVERAGE",
+    "OPTION_PREMIUM_BUDGET_USD","OPTION_MIN_DTE_HOURS","OPTION_MAX_DTE_DAYS",
+    "OPTION_SPREAD_MAX_PCT","PRELIQ_STOP_ENABLED","PRELIQ_BTC_BUFFER_POINTS",
+    "ETH_PRELIQ_BUFFER_USD","POLL_SECONDS","STRATEGY_INSTANCE_ID",
+    "SHARED_ACCOUNT_1H_DEMO_ACK","OPTION_TAKER_FEE_RATE","OPTION_PREMIUM_FEE_CAP_PCT"
+}
+VISIBLE_POSITION_FIELDS={
+    "asset","symbol","side","size","contracts","qty","entry","entry_time",
+    "entry_underlying","entry_premium_usd","entry_fee_usd","entry_gst_usd",
+    "option_type","strike","expiry_ts","entry_ask","entry_bid","entry_quote_time",
+    "entry_price","signal_bar_ts","initial_stop","strategy_atr_stop","stop",
+    "stop_id","stop_order_id","best","trail_active","activation_points",
+    "trailing_distance_points","distance_points","margin_usd","notional_usd",
+    "preliq_stop","preliq_buffer","exchange_liquidation_price","liq_proxy",
+    "strategy_profile","paper_exit_pending","last_bid","last_bid_ts"
+}
+VISIBLE_SIGNAL_FIELDS={
+    "side","bar_ts","signal_close","atr14","stop_distance_points",
+    "atr_ratio","volume_ratio","reason"
+}
+VISIBLE_EVENT_FIELDS={
+    "reason","bar_ts","contracts","size","side","asset","market",
+    "symbol","stop","target_stop","new_stop","margin_usd","net_pnl_usd",
+    "error_type","liq_proxy","preliq_buffer","trading","product_id",
+    "new_fills","count","last","mark","mode","signal_close","level"
+}
+VISIBLE_TRADE_FIELDS={
+    "closed_at_utc","entry_time_utc","symbol","asset","market","side",
+    "contracts","qty","strike","option_type","entry_price","exit_price",
+    "underlying_entry_mark","underlying_exit_mark","entry_premium_usd",
+    "exit_value_usd","gross_pnl_usd","commissions_usd","gst_usd",
+    "net_pnl_usd","reason","option_buy_ask","option_exit_bid",
+    "margin_usd","liq_proxy","preliq_stop","assumed_scalper_offer",
+    "signal_bar_ts","entry_fee_usd","entry_gst_usd","entry_spread_pct"
+}
+REPORT_LIMIT=100
+
+def _clean(v,depth=0):
+    """Bound JSON size, reject nonfinite floats and arbitrary objects."""
+    if depth>3:return None
+    if isinstance(v,dict):
+        return {str(k)[:60]:_clean(x,depth+1) for k,x in list(v.items())[:80]}
+    if isinstance(v,list):return [_clean(x,depth+1) for x in v[:80]]
+    if isinstance(v,str):return v[:240]
+    if isinstance(v,bool) or v is None or isinstance(v,int):return v
+    if isinstance(v,float):return v if math.isfinite(v) else None
+    return str(v)[:120]
+
+def _only(data,allowed):
+    return {k:_clean(v) for k,v in data.items() if k in allowed} if isinstance(data,dict) else None
+
+def _readonly_db(directory):
+    """Strict SQLite read-only URI: dashboard MUST NOT create/modify a journal."""
+    path=directory/"bot.sqlite3"
+    if not path.is_file():return None
+    conn=sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=0.5)
+    conn.row_factory=sqlite3.Row
+    conn.execute("PRAGMA query_only=ON")
+    return conn
+
+def _get(conn,key):
+    row=conn.execute("SELECT value FROM kv WHERE key=?",(key,)).fetchone()
+    if row is None:return None
+    return json.loads(row["value"])
+
+def _rows(conn,sql,args=()):
+    try:return [dict(x) for x in conn.execute(sql,args).fetchall()]
+    except sqlite3.OperationalError:return []
+
+def _systemd():
+    """One read-only process query per refresh, not nine expensive calls."""
+    try:
+        proc=subprocess.run(
+            ["systemctl","--user","list-units","--all","--plain","--no-legend",
+             "--no-pager","delta-algo-demo*"],
+            stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+            check=False,text=True,timeout=2)
+    except (OSError,subprocess.TimeoutExpired):return {}
+    if proc.returncode!=0:return {}
+    units={}
+    for line in proc.stdout.splitlines():
+        fields=line.strip().split()
+        if len(fields)<4:continue
+        unit=fields[0]
+        if not unit.startswith("delta-algo-demo"):continue
+        units[unit]={"load":fields[1],"active":fields[2],"sub":fields[3]}
+    return units
+
+def _config(lane):
+    """Allowlist only public runtime settings; never return credentials."""
+    file=ENV_ROOT/(lane.id+".env")
+    data=dotenv_values(file) if file.is_file() else {}
+    # .env values may include references, secrets, internal URLs. Only known
+    # enum/boolean/numeric values from our contract are exposed.
+    cleaned={}
+    for k,v in data.items():
+        if k not in SAFE_SETTINGS or v is None:continue
+        if k in ("MODE","ASSET","MARKET","FUTURES_STRATEGY_PROFILE",
+                 "OPTIONS_TIMEFRAME","MARGIN_MODE","STRATEGY_INSTANCE_ID"):
+            if len(v)>64 or any(not(x.isalnum() or x in "_-.") for x in v):continue
+            cleaned[k]=v
+        elif v.lower() in ("true","false","yes","no"):
+            cleaned[k]=v.lower() in ("true","yes")
+        else:
+            try:
+                n=float(v)
+                if math.isfinite(n) and 0<=n<=1e8:cleaned[k]=n
+            except (ValueError,TypeError):pass
+    actual_dir=data.get("STATE_DIR")
+    if actual_dir:
+        try:
+            resolved=Path(actual_dir).resolve()
+            if resolved.is_relative_to(STATE_ROOT) and resolved.name==lane.state_name:
+                directory=resolved
+            else:
+                return cleaned,STATE_ROOT/lane.state_name,"state_dir_mismatch"
+        except (ValueError,OSError):
+            return cleaned,STATE_ROOT/lane.state_name,"state_dir_invalid"
+    else:
+        directory=STATE_ROOT/lane.state_name
+    if cleaned.get("MODE","demo")!="demo" or cleaned.get("ASSET",lane.asset)!=lane.asset:
+        return cleaned,directory,"lane_config_mismatch"
+    if lane.mode=="options_paper":
+        if cleaned.get("TRADING_ENABLED") is True:return cleaned,directory,"options_order_writes_invalid"
+        if lane.timeframe=="1H" and cleaned.get("OPTIONS_TIMEFRAME")!="1h":
+            return cleaned,directory,"hourly_options_timeframe_invalid"
+    elif lane.mode=="futures_order":
+        if cleaned.get("TRADING_ENABLED") is False:return cleaned,directory,"futures_orders_not_enabled"
+        if cleaned.get("FUTURES_STRATEGY_PROFILE")!="ema20_st_1h_100_50":
+            return cleaned,directory,"wrong_futures_strategy"
+    return cleaned,directory,None
+
+def _read_lane(lane,units,now):
+    cfg,directory,config_error=_config(lane)
+    service="delta-algo-demo@"+lane.id+".service"
+    sysd=units.get(service)
+    state=sysd["active"] if sysd else "unknown"
+    result=dict(
+        id=lane.id,label=lane.label,asset=lane.asset,market=lane.market,
+        timeframe=lane.timeframe,execution=lane.mode,
+        paper=(lane.mode!="futures_order"),order_writes=(lane.mode=="futures_order"),
+        service=service,service_state=state,service_substate=sysd.get("sub") if sysd else None,
+        profile=cfg.get("FUTURES_STRATEGY_PROFILE") if lane.market=="futures" else
+                "ema20_st_1h_100_50" if lane.timeframe=="1H" else "legacy_15m",
+        config=cfg,configuration_error=config_error,
+        state="not_started",heartbeat_age_seconds=None,
+        last_heartbeat_utc=None,halted=None,position=None,
+        position_source="exchange_journal" if lane.mode=="futures_order" else "paper_journal",
+        pending=False,exit_pending=False,latest_signal=None,last_candle=None,
+        ticker=None,paper_cash_usd=None,paper_equity_bid_usd=None,
+        starting_paper_wallet_usd=None,closed_equity_usd=None,
+        closed_net_usd=None,net_pnl_type="exchange_fill_estimate_before_funding"
+            if lane.mode=="futures_order" else "paper_closed_net_after_modeled_costs",
+        trades_count=None,profit_factor=None,win_rate_pct=None,drawdown_pct=None,
+        fee_model=("Exchange fill commissions + estimated GST; funding not included"
+                   if lane.mode=="futures_order" else
+                   "Paper modeled entry/exit fees + GST, options at bid/ask"),
+        fees_usd=None,gst_usd=None,liquidations=None,
+        exchange_equity_usd=None,shared_equity=True if lane.mode=="futures_order" else False,
+        last_event=None,alerts_recent=0,last_fill_synced_at=None,
+        monthly=[],stats_note=None)
+    try:conn=_readonly_db(directory)
+    except (sqlite3.Error,OSError):
+        result["state"]="journal_error"
+        return result
+    if conn is None:
+        result["state"]="starting" if state=="active" else "not_started"
+        return result
+    try:
+        heart=_get(conn,"heartbeat") or {}
+        ts=heart.get("now")
+        age=round(now-float(ts),1) if ts is not None else None
+        result["heartbeat_age_seconds"]=age
+        result["last_heartbeat_utc"]=(
+            datetime.fromtimestamp(float(ts),tz=timezone.utc).isoformat() if ts else None)
+        result["halted"]=_clean(_get(conn,"halted"))
+        result["latest_signal"]=_only(_get(conn,"latest_signal"),VISIBLE_SIGNAL_FIELDS)
+        result["last_candle"]=_clean(_get(conn,"last_market_bar"))
+        result["ticker"]=_only(_get(conn,"ticker"),{"last","mark","best_bid","best_ask","ts"})
+        result["pending"]=bool(_get(conn,"pending"))
+        result["exit_pending"]=bool(_get(conn,"exit_pending") or _get(conn,"paper_exit_pending"))
+        position=_get(conn,"active") if lane.mode=="futures_order" else _get(conn,"paper_position")
+        result["position"]=_only(position,VISIBLE_POSITION_FIELDS)
+        events=_rows(conn,"SELECT time_utc,level,kind FROM events ORDER BY id DESC LIMIT 30")
+        result["last_event"]=events[0] if events else None
+        result["alerts_recent"]=sum(x.get("level") in ("ERROR","WARN") for x in events)
+        if lane.mode=="futures_order":
+            fill=_get(conn,"fill_attribution") or {}
+            result["closed_net_usd"]=_clean(fill.get("estimated_net_before_funding_usd"))
+            result["trades_count"]=_clean(fill.get("fills"))
+            result["liquidations"]=_clean(fill.get("liquidation_fills"))
+            result["fees_usd"]=_clean(fill.get("exchange_reported_commissions_usd"))
+            result["gst_usd"]=_clean(fill.get("estimated_gst_usd"))
+            result["exchange_equity_usd"]=_clean(_get(conn,"exchange_equity_usd"))
+            result["last_fill_synced_at"]=_clean(_get(conn,"fills_synced_at"))
+            result["stats_note"]="Fill count is not closed-trade count. Estimated net excludes funding and account-level adjustments. Shared Portfolio Margin balance is the SAME account for BTC/ETH; do not sum."
+        else:
+            stats=_get(conn,"paper_stats") or {}
+            cash=_get(conn,"paper_wallet")
+            result["paper_cash_usd"]=_clean(cash)
+            result["paper_equity_bid_usd"]=_clean(_get(conn,"paper_equity_bid_estimate"))
+            result["starting_paper_wallet_usd"]=_clean(stats.get("starting_balance_usd") or 100)
+            result["closed_equity_usd"]=_clean(stats.get("closed_equity_usd") if stats else cash)
+            result["closed_net_usd"]=_clean(stats.get("net_profit_usd") if stats else (
+                float(cash)-100.0 if cash is not None and position is None else None))
+            result["trades_count"]=_clean(stats.get("trades",0))
+            result["profit_factor"]=_clean(stats.get("profit_factor"))
+            result["drawdown_pct"]=_clean(stats.get("max_closed_equity_drawdown_pct"))
+            winners=stats.get("winners")
+            count=stats.get("trades")
+            result["win_rate_pct"]=round(100*float(winners)/float(count),2) if count and winners is not None else None
+            costs=_rows(conn,"SELECT COALESCE(SUM(commissions_usd),0) AS commissions, "
+                        "COALESCE(SUM(gst_usd),0) AS gst FROM paper_trades")
+            if costs and result["trades_count"]:
+                result["fees_usd"]=round(costs[0]["commissions"],4)
+                result["gst_usd"]=round(costs[0]["gst"],4)
+            result["monthly"]=_rows(conn,
+                "SELECT substr(closed_at_utc,1,7) AS month, COUNT(*) AS trades, "
+                "ROUND(SUM(net_pnl_usd),4) AS net, "
+                "ROUND(SUM(commissions_usd),4) AS fees, "
+                "ROUND(SUM(gst_usd),4) AS gst "
+                "FROM paper_trades GROUP BY substr(closed_at_utc,1,7) ORDER BY month DESC LIMIT 24")
+            result["stats_note"]="Forward quote-based paper fills; opening positions marked only when a fresh bid exists. Each paper wallet is independent; not actual exchange equity."
+        if result["halted"]:
+            result["state"]="halted"
+        elif config_error:
+            result["state"]="config_error"
+        elif state not in ("active","unknown"):
+            result["state"]="offline"
+        elif age is None:
+            result["state"]="starting"
+        elif age< -10 or age>max(25,30):
+            result["state"]="stale"
+        elif state=="unknown":
+            result["state"]="health_unverified"
+        else:
+            result["state"]="healthy"
+        return result
+    except (sqlite3.Error,ValueError,TypeError,OverflowError,KeyError) as exc:
+        result["state"]="journal_error"
+        result["stats_note"]="Could not read the strategy journal ("+type(exc).__name__+"); no result fabricated."
+        return result
+    finally:conn.close()
+
+def _dashboard():
+    now=time.time()
+    units=_systemd()
+    lanes=[_read_lane(l,units,now) for l in LANES]
+    service="delta-algo-demo-dashboard.service"
+    dash=units.get(service)
+    if dash is None:dash_state="unknown"
+    else:dash_state=dash["active"]
+    active=sum(l["service_state"]=="active" for l in lanes)
+    healthy=sum(l["state"]=="healthy" for l in lanes)
+    alerts=sum(l["state"] in ("halted","stale","config_error","journal_error","offline")
+               for l in lanes)
+    return dict(
+        environment="Delta Exchange India · Demo",
+        fetched_at_utc=datetime.fromtimestamp(now,tz=timezone.utc).isoformat(),
+        total_services=9,bot_services=8,paper_services=6,order_writing_services=2,
+        active_bot_units=active,healthy_bots=healthy,alerts=alerts,
+        dashboard_service={"unit":service,"state":dash_state},
+        lanes=lanes,
+        warnings=[
+            "READ ONLY: this dashboard cannot start, stop, place, edit, or cancel exchange orders.",
+            "BTC and ETH 1H Demo futures share Portfolio Margin. Exchange account equity repeats for both; never sum. Strategy-specific isolated liquidation is not guaranteed.",
+            "Exchange-fill P&L estimates include reported commissions and modeled GST, but exclude funding, deposits/transfers, and other adjustments.",
+            "Options and 15m futures are hypothetical forward paper trades; historical backtest results are NOT included in forward P&L.",
+            "A running service with stale or missing heartbeats is NOT counted as healthy.",
+        ])
+
+@app.get("/api/dashboard")
+def dashboard():
+    return _dashboard()
+
+def _require_lane(lane):
+    if lane not in BY_ID:raise HTTPException(400,"Unknown strategy lane")
+    return BY_ID[lane]
+
+@app.get("/api/dashboard/history")
+def history(lane:str,kind:str="trades",limit:int=Query(50,ge=1,le=REPORT_LIMIT),
+            offset:int=Query(0,ge=0,le=100000)):
+    l=_require_lane(lane)
+    if kind not in ("trades","events","fills"):
+        raise HTTPException(400,"Invalid history kind")
+    if (kind=="fills")!=(l.mode=="futures_order") and kind!="events":
+        raise HTTPException(400,"Use fills for exchange lane, trades for paper lane")
+    cfg,directory,error=_config(l)
+    if error:raise HTTPException(409,"Strategy config invalid; cannot display history")
+    try:conn=_readonly_db(directory)
+    except (sqlite3.Error,OSError):raise HTTPException(503,"Journal unavailable")
+    if conn is None:return {"lane":lane,"kind":kind,"rows":[],"total":0,"more":False}
+    try:
+        if kind=="events":
+            total=conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+            rows=_rows(conn,"SELECT time_utc,level,kind,data_json FROM events "
+                       "ORDER BY id DESC LIMIT ? OFFSET ?",(limit,offset))
+            out=[]
+            for row in rows:
+                try:data=json.loads(row.get("data_json") or "{}")
+                except (ValueError,TypeError):data={}
+                out.append({"time_utc":row["time_utc"],"level":row["level"],
+                            "kind":str(row["kind"])[:90],
+                            "details":_only(data,VISIBLE_EVENT_FIELDS)})
+        elif kind=="fills":
+            total=conn.execute("SELECT COUNT(*) FROM exchange_fills").fetchone()[0]
+            rows=_rows(conn,"SELECT created_at,side,size,price,commission,"
+                       "liquidation_charge,fill_type FROM exchange_fills "
+                       "ORDER BY created_at DESC LIMIT ? OFFSET ?",(limit,offset))
+            out=[_clean(row) for row in rows]
+        else:
+            total=conn.execute("SELECT COUNT(*) FROM paper_trades").fetchone()[0]
+            rows=_rows(conn,"SELECT closed_at_utc,trade_json FROM paper_trades "
+                       "ORDER BY id DESC LIMIT ? OFFSET ?",(limit,offset))
+            out=[]
+            for row in rows:
+                try:details=json.loads(row["trade_json"])
+                except (ValueError,TypeError):details={}
+                rec=_only(details,VISIBLE_TRADE_FIELDS) or {}
+                rec.setdefault("closed_at_utc",row["closed_at_utc"])
+                out.append(rec)
+        return {"lane":lane,"kind":kind,"rows":out,"total":total,"more":offset+len(out)<total}
+    except sqlite3.Error:
+        raise HTTPException(503,"Journal read failed")
+    finally:conn.close()
+
+@app.get("/api/health")
+def health():
+    return {"status":"ok","read_only":True,"service_count":9,"app":"nine-lane-demo-dashboard"}
+
+@app.get("/",response_class=HTMLResponse)
+def home():
+    return HTMLResponse(UI_FILE.read_text(encoding="utf-8"),
+        headers={"Cache-Control":"no-store","X-Content-Type-Options":"nosniff",
+                 "Referrer-Policy":"no-referrer",
+                 "Content-Security-Policy":"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'"})

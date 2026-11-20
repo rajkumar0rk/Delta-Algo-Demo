@@ -1,0 +1,101 @@
+name: Deploy nine-service read-only dashboard (no bot restarts)
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/deploy-nine-lane-dashboard.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps
+  cancel-in-progress: false
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Validate dashboard backend, frontend and all existing bots
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python -m pip install -r vps-btc-ema-st/requirements.txt
+          python -m compileall -q vps-btc-ema-st
+          bash -n deploy/install_nine_lane_dashboard.sh
+          python - <<'PY'
+          from pathlib import Path
+          html=Path('vps-btc-ema-st/dashboard_v2.html').read_text()
+          Path('/tmp/delta_dashboard.js').write_text(html.split('<script>',1)[1].split('</script>',1)[0])
+          PY
+          node --check /tmp/delta_dashboard.js
+          cd vps-btc-ema-st
+          MODE=demo TRADING_ENABLED=false DELTA_DEMO_API_KEY='' DELTA_DEMO_API_SECRET='' python -m pytest -q tests/
+      - name: Read-only and no-trading-bot-disruption contract
+        shell: bash
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          api=Path('vps-btc-ema-st/dashboard_v2.py').read_text()
+          script=Path('deploy/install_nine_lane_dashboard.sh').read_text()
+          assert "mode=ro" in api and "PRAGMA query_only=ON" in api
+          assert "Delta(" not in api
+          assert ".place_order(" not in api and ".cancel_order(" not in api
+          assert 'systemctl --user restart "$service_name"' in script
+          assert 'systemctl --user stop "delta-algo-demo@' not in script
+          assert 'systemctl --user restart "delta-algo-demo@' not in script
+          assert 'units_before' in script and 'old_current' in script
+          print('Dashboard-only upgrade; all 8 trading bot services protected')
+          PY
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dashboard-only release on Oracle VPS; rollback on failure
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for v in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS"; do
+              [[ -n "$v" ]] || { echo "::error::Oracle VPS connection secret missing"; exit 2; }
+          done
+          port="${VPS_PORT:-22}"
+          [[ "$port" =~ ^[0-9]+$ ]] || exit 2
+          KEY="$RUNNER_TEMP/delta_dash.key"
+          KNOWN="$RUNNER_TEMP/delta_dash.known"
+          umask 077
+          printf '%s\n' "$VPS_SSH_KEY" > "$KEY"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$KNOWN"
+          chmod 600 "$KEY" "$KNOWN"
+          trap 'rm -f "$KEY" "$KNOWN"' EXIT
+          HOST="$VPS_USER@$VPS_HOST"
+          OPTS=(-i "$KEY" -p "$port" -o StrictHostKeyChecking=yes
+                -o "UserKnownHostsFile=$KNOWN" -o IdentitiesOnly=yes
+                -o BatchMode=yes -o ConnectTimeout=15)
+          echo "Upload new immutable dashboard code without changing current bot release"
+          ssh "${OPTS[@]}" "$HOST" "mkdir -p \$HOME/delta-algo-demo/releases/$GITHUB_SHA"
+          RSYNC_SSH="ssh -i $KEY -p $port -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$KNOWN -o IdentitiesOnly=yes -o BatchMode=yes"
+          rsync -az --delete -e "$RSYNC_SSH" \
+            --exclude='.git/' --exclude='.github/' --exclude='.venv/' \
+            --exclude='.env' --exclude='lane-env/' --exclude='state/' \
+            --exclude='__pycache__/' --exclude='.pytest_cache/' \
+            ./ "$HOST:delta-algo-demo/releases/$GITHUB_SHA/"
+          echo "Start independent dashboard preview and update ONLY dashboard systemd unit"
+          ssh "${OPTS[@]}" "$HOST" \
+            "bash \$HOME/delta-algo-demo/releases/$GITHUB_SHA/deploy/install_nine_lane_dashboard.sh '$GITHUB_SHA'"
+          {
+            echo "## Nine-service Delta Demo dashboard deployed"
+            echo "Old four-lane dashboard replaced at http://127.0.0.1:8765"
+            echo "8 bot PIDs unchanged; deployed dashboard is read-only."
+            echo "Release pinned to `$GITHUB_SHA`."
+          } >> "$GITHUB_STEP_SUMMARY"
