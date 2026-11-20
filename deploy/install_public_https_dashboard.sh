@@ -170,7 +170,7 @@ chmod 0600 "$authcfg"
 trap 'rm -f "$authcfg"' EXIT
 
 # TLS may take minutes to obtain a CA-issued cert if OCI ports are not open.
-# Never use --insecure/-k to claim trusted HTTPS.
+# Never bypass TLS certificate validation when claiming trusted HTTPS.
 trusted=false
 for attempt in $(seq 1 12); do
     status="$(curl --silent --show-error --max-time 5 --resolve "$IP:443:127.0.0.1" \
