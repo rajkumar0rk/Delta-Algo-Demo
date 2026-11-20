@@ -45,6 +45,15 @@ class Config:
     eth_preliq_buffer_usd:float=0.20
     margin_mode:str="portfolio"
     portfolio_shock_pct:float=1.0
+    futures_strategy_profile:str="legacy_15m"
+
+    @property
+    def futures_bar_seconds(self):
+        return 3600 if self.futures_strategy_profile=="ema20_st_1h_100_50" else 900
+
+    @property
+    def scalper_offer_minutes(self):
+        return 27 if self.futures_strategy_profile=="ema20_st_1h_100_50" else 30
 
     @property
     def symbol(self):
@@ -107,6 +116,15 @@ class Config:
         preliq_reference_btc_price=float(os.getenv("PRELIQ_BTC_REFERENCE_PRICE","80000"))
         eth_preliq_buffer_usd=float(os.getenv("ETH_PRELIQ_BUFFER_USD","0.20"))
         portfolio_shock_pct=float(os.getenv("PORTFOLIO_RISK_SHOCK_PCT","1.0"))
+        strategy_profile=os.getenv("FUTURES_STRATEGY_PROFILE","legacy_15m").strip().lower()
+        if strategy_profile not in ("legacy_15m","ema20_st_1h_100_50"):
+            raise ValueError("Invalid FUTURES_STRATEGY_PROFILE")
+        # The 100x backtest and its $10-loss cap were ISOLATED. Portfolio
+        # Margin is a different shared-collateral risk engine. Do not claim
+        # execution parity or expose another position to that risk by trading
+        # the isolated research profile under Portfolio Margin.
+        if market=="futures" and trading and strategy_profile=="ema20_st_1h_100_50" and margin_mode!="isolated":
+            raise ValueError("1h 100x isolated strategy requires Delta Demo Isolated Margin; Portfolio Margin is not equivalent")
         if not(0<preliq_btc_points<=5000 and 1000<=preliq_reference_btc_price<=1000000):
             raise ValueError("Invalid pre-liquidation price buffer/reference")
         if not(portfolio>0 and 0<margin<=portfolio and 0<leverage<=200):
@@ -129,4 +147,4 @@ class Config:
                    state,asset,market,optpremium,min_dte,max_dte,spread,fee,cap,
                    flag("FUTURES_PAPER_ENABLED",True),
                    flag("PRELIQ_STOP_ENABLED",True),preliq_btc_points,preliq_reference_btc_price,
-                   eth_preliq_buffer_usd,margin_mode,portfolio_shock_pct)
+                   eth_preliq_buffer_usd,margin_mode,portfolio_shock_pct,strategy_profile)
