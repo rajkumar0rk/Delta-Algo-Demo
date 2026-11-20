@@ -82,7 +82,7 @@ curl -fsS --max-time 3 http://127.0.0.1:8766/dashboard.js \
     | grep -q 'dashboardJs="ready"' || {
       echo "Client dashboard.js did not load from preview; old dashboard untouched"; exit 4;
     }
-curl -fsSI --max-time 3 http://127.0.0.1:8766/ \
+curl -fsS --max-time 3 -D - -o /dev/null http://127.0.0.1:8766/ \
     | grep -iq "content-security-policy:.*script-src 'self';" || {
       echo "Preview CSP does not allow same-origin external scripts"; exit 4;
     }
