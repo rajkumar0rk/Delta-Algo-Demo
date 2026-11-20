@@ -51,7 +51,12 @@ jobs:
           done
           printf 'dashboard='
           systemctl --user is-active delta-algo-demo-dashboard.service 2>/dev/null || true
-          echo "===== JOURNAL OWNERSHIP (READ ONLY) ====="
+          echo "===== SYSTEMD SERVICE EXECUTION STATUS (READ ONLY) ====="
+          for name in BTC_futures_paper15m ETH_futures_paper15m BTC_futures ETH_futures BTC_options ETH_options; do
+            echo "$name"
+            systemctl --user show "delta-algo-demo@$name.service" -p ActiveState -p SubState -p Result -p ExecMainStatus --no-pager 2>/dev/null || true
+          done
+          echo "===== JOURNAL OWNERSHIP AND HEALTH (READ ONLY) ====="
           python3 - "$root/shared/state" <<'PY'
           import sqlite3,json,sys
           from pathlib import Path
@@ -67,6 +72,14 @@ jobs:
                           elif k=='strategy_profile':out[k]=x
                           elif k=='lane_identity':out[k]=x
                       out['unknown_intents']=db.execute("SELECT COUNT(*) FROM intents WHERE status='submitted_or_unknown'").fetchone()[0]
+                      hr=db.execute("SELECT value FROM kv WHERE key='heartbeat'").fetchone()
+                      h=json.loads(hr[0]) if hr else None
+                      out['heartbeat_age_seconds']=(round(__import__('time').time()-float(h.get('now',0)),1)
+                          if isinstance(h,dict) and h.get('now') is not None else None)
+                      halt=db.execute("SELECT value FROM kv WHERE key='halted'").fetchone()
+                      out['halted']=bool(json.loads(halt[0])) if halt else False
+                      recent=db.execute("SELECT level,kind FROM events ORDER BY id DESC LIMIT 5").fetchall()
+                      out['recent_event_types']=[str(row[0])+':'+str(row[1]) for row in recent]
                       print(f.relative_to(root),json.dumps(out,separators=(',',':')),flush=True)
               except Exception as e:
                   print('JOURNAL_READ_ERROR',f.relative_to(root),type(e).__name__,flush=True)
