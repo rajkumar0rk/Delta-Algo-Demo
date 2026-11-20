@@ -5,7 +5,7 @@ from config import Config,ROOT
 from delta import Delta
 from store import Store
 from audit import sync_fills,summarize_fills
-from signals import closed_bars
+from signals import closed_bars,strategy_seconds
 from bot import Bot,position_size
 from options_paper import OptionsPaperBot,good_quote
 from futures_paper import FuturesPaperBot
@@ -14,6 +14,7 @@ def doctor(cfg):
     print("ENVIRONMENT",cfg.mode,"HOST",cfg.base_url,"ASSET",cfg.asset,"MARKET",cfg.market)
     print("ORDER WRITES",cfg.trading,"OPTIONS PAPER ONLY",cfg.market=="options")
     print("CONFIGURED MARGIN MODE",cfg.margin_mode,"ETH FIXED BUFFER USD",cfg.eth_preliq_buffer_usd)
+    print("FUTURES STRATEGY PROFILE",cfg.futures_strategy_profile,"BAR SECONDS",cfg.futures_bar_seconds)
     d=Delta(cfg)
     p=d.product(cfg.symbol)
     if p.get("symbol")!=cfg.symbol or p.get("contract_type")!="perpetual_futures":
@@ -23,8 +24,10 @@ def doctor(cfg):
     tick=d.ticker(cfg.symbol)
     print("UNDERLYING TICKER",tick.get("close"),"mark",tick.get("mark_price"),
           "timestamp",tick.get("timestamp"))
-    start=int((time.time()-10)//900)*900-160*900
-    f=closed_bars(d.candles(start,int(time.time())+1,symbol=cfg.symbol))
+    duration=(strategy_seconds(cfg.futures_strategy_profile) if cfg.market=="futures" else 900)
+    start=int((time.time()-10)//duration)*duration-160*duration
+    f=closed_bars(d.candles(start,int(time.time())+1,symbol=cfg.symbol,
+        resolution="1h" if duration==3600 else "15m"),bar_seconds=duration)
     print("COMPLETE BARS",len(f),"LAST",f.index[-1])
     if cfg.market=="options":
         chain=d.option_chain(cfg.asset)
@@ -63,6 +66,8 @@ def status(cfg):
     try:
         result={
           "lane":cfg.lane,"mode":cfg.mode,"order_writes_enabled":cfg.trading,
+          "configured_strategy_profile":cfg.futures_strategy_profile,
+          "active_journal_strategy_profile":db.get("strategy_profile"),
           "trading_type":("quote_based_options_paper" if cfg.market=="options" else
                     "forward_futures_paper" if not cfg.trading and cfg.futures_paper else "exchange_futures"),
           "heartbeat":db.get("heartbeat"),"halted":db.get("halted"),
