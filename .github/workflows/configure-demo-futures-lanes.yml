@@ -1,0 +1,52 @@
+name: Configure BTC ETH Delta Demo Portfolio futures lane-env
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'deploy/configure_demo_futures_lanes.sh'
+      - '.github/workflows/configure-demo-futures-lanes.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps
+  cancel-in-progress: false
+jobs:
+  configure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate lane-config script
+        run: |
+          bash -n deploy/configure_demo_futures_lanes.sh
+          grep -q "TRADING_ENABLED=true" deploy/configure_demo_futures_lanes.sh
+          grep -q "FUTURES_PAPER_ENABLED=false" deploy/configure_demo_futures_lanes.sh
+      - name: Safely configure private persistent lane env on Oracle VPS
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for v in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS"; do
+            [[ -n "$v" ]] || { echo 'Missing required VPS deployment secret'; exit 2; }
+          done
+          VPS_PORT="${VPS_PORT:-22}"
+          [[ "$VPS_PORT" =~ ^[0-9]+$ ]] || { echo 'Invalid SSH port'; exit 2; }
+          umask 077
+          KEY="$RUNNER_TEMP/delta_algo_lane_key"
+          KNOWN="$RUNNER_TEMP/delta_algo_lane_known_hosts"
+          printf '%s\n' "$VPS_SSH_KEY" > "$KEY"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$KNOWN"
+          chmod 600 "$KEY" "$KNOWN"
+          trap 'rm -f "$KEY" "$KNOWN"' EXIT
+          ssh -i "$KEY" -p "$VPS_PORT" -o StrictHostKeyChecking=yes \
+              -o "UserKnownHostsFile=$KNOWN" -o IdentitiesOnly=yes \
+              -o BatchMode=yes -o ConnectTimeout=15 \
+              "$VPS_USER@$VPS_HOST" 'bash -s' < deploy/configure_demo_futures_lanes.sh
+      - name: Report completion
+        run: echo "VPS lane-env updated. No systemd service started; NO orders sent."
