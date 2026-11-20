@@ -561,6 +561,16 @@ class Bot:
         lock=open(self.cfg.state_dir/"runner.lock","w")
         try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:raise RuntimeError("Another bot runner already holds lock")
+        if self.cfg.trading and getattr(self.cfg,"margin_mode","isolated")=="portfolio":
+            # Portfolio risk is account-wide, so BTC and ETH demo lanes MUST
+            # never independently send orders on the same demo account.
+            # With a common shared/state/demo parent only ONE can run.
+            global_lock_path=self.cfg.state_dir.parent/"portfolio_account_runner.lock"
+            global_lock_path.parent.mkdir(parents=True,exist_ok=True)
+            global_lock=open(global_lock_path,"w")
+            try:fcntl.flock(global_lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise RuntimeError("Portfolio account already has an active strategy runner")
         if self.is_halted():raise RuntimeError("Halted state persisted; inspect and reset manually")
         if self.db.unresolved():
             self.halt("Unresolved order intents; manual reconciliation required")
