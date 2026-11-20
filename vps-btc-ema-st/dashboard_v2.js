@@ -262,5 +262,6 @@ $("pause-button").addEventListener("click",()=>{paused=!paused;$("pause-button")
 $("ledger-kind").addEventListener("change",()=>{historyKind=$("ledger-kind").value;historyOffset=0;loadHistory()});
 $("ledger-prev").addEventListener("click",()=>{historyOffset=Math.max(0,historyOffset-PAGE_SIZE);loadHistory()});
 $("ledger-next").addEventListener("click",()=>{if(historyMore){historyOffset+=PAGE_SIZE;loadHistory()}});
+$("boot-warning").classList.remove("visible");
 refresh();setInterval(refresh,5000);
 document.documentElement.dataset.dashboardJs="ready";
