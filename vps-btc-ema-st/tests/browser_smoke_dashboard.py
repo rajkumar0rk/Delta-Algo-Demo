@@ -68,6 +68,11 @@ def main():
                     "dashboardJs":page.evaluate("document.documentElement.dataset.dashboardJs"),
                     "scriptSources":page.locator("script[src]").evaluate_all("(els)=>els.map(x=>x.src)"),
                     "errors":errors,
+                    "lastUpdated":page.locator("#last-updated").inner_text(),
+                    "uiError":page.locator("#error").inner_text(),
+                    "overviewKpis":page.locator("#overview-kpis").inner_text()[:400],
+                    "exchangeCards":page.locator("#overview-exchange .strategy-card").count(),
+                    "paperCards":page.locator("#overview-paper .strategy-card").count(),
                     "resourceEntries":page.evaluate(
                         "performance.getEntriesByType('resource').map(x=>({name:x.name,duration:x.duration}))"),
                 }),flush=True)
