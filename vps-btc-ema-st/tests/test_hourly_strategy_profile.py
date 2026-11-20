@@ -187,3 +187,24 @@ def test_subaccount_identity_uses_authenticated_profile_not_api_key():
         else {"id":201,"margin_mode":"isolated"})
     with pytest.raises(DeltaError,match="does not match"):
         d.account_identity()
+
+def test_exact_ten_lot_reduce_only_close_with_dedicated_subaccount(tmp_path):
+    """The bot sends only its recorded 10-lot size (never size=0, never 15)."""
+    c=SimpleNamespace(asset="ETH",market="futures",mode="demo",trading=True,
+        state_dir=tmp_path,symbol="ETHUSD",
+        base_url="https://cdn-ind.testnet.deltaex.org",
+        key="test",secret="test",futures_strategy_profile=PROFILE)
+    b=Bot(c)
+    b.pid=12345
+    submitted=[]
+    b.place=lambda action,payload:submitted.append((action,payload))
+    b.emergency_close({"side":"buy","size":10,"entry":4000.}, "test_exit")
+    assert len(submitted)==1
+    action,payload=submitted[0]
+    assert action=="reduce_only_close"
+    assert payload["product_id"]==12345
+    assert payload["size"]==10
+    assert payload["side"]=="sell"
+    assert payload["reduce_only"] is True
+    assert payload["order_type"]=="market_order"
+    b.db.close()
