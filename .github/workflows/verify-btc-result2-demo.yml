@@ -1,0 +1,133 @@
+name: Verify BTC Result 2 parity (read-only)
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/verify-btc-result2-demo.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: btc-result2-readonly-parity
+  cancel-in-progress: false
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compare version-controlled backtest and demo engine
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          root=Path("vps-btc-ema-st")
+          s=json.loads(Path("analysis/btc_ema_st_fixed_10_margin_20261119/summary.json").read_text())
+          settings=s["settings"]
+          signal=(root/"signals.py").read_text()
+          engine=(root/"bot.py").read_text()
+          paper=(root/"futures_paper.py").read_text()
+          config=(root/"config.py").read_text()
+          checks={
+              "Reference is BTC 15m / EMA20 + ST":settings["signal_tf"]=="15m" and "x.low<=x.ema and x.close>x.ema" in signal,
+              "Reference expects isolated margin":settings["margin_mode"]=="isolated" and settings["fixed_isolated_margin_budget_usd_per_trade"]==10,
+              "Reference expects 100x and $100":settings["leverage"]==100 and settings["portfolio_initial_equity_usd"]==100,
+              "Reference 30-minute fee window":settings["scalper_fee_waiver_window_minutes_assumed"]==30,
+              "Demo engine has EMA20 touch entry": "x.low<=x.ema and x.close>x.ema" in signal and "x.high>=x.ema and x.close<x.ema" in signal,
+              "Demo original trailing 150 / 50": "trailing_points(self.cfg.asset,entry)" in engine,
+              "Paper-only 30-minute waiver assumption": "hold<=30" in paper and "assumed_scalper_offer" in paper,
+              "Portfolio is demo config default": 'margin_mode:str="portfolio"' in config,
+          }
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as out:
+              out.write("## BTC Result 2 vs Demo engine\n\n")
+              for name,ok in checks.items():
+                  out.write(f"- {'PASS' if ok else 'FAIL'}: {name}\n")
+              out.write("\nReference: +$813.1264, 1,000 simulated trades, 627 assumed eligible, 42 modeled liquidations.\n")
+              out.write("\n**Not equivalent by default**: Result 2 is isolated margin; demo configuration defaults to Portfolio Margin.\n")
+              out.write("\nThe 30-minute waiver is implemented in forward-paper accounting. Exchange-order P&L uses actual fill commissions and does not prove the exchange granted a waiver.\n")
+              out.write("\nOffline replay uses 15-minute OHLC with zero slippage/spread/funding; the Demo bot uses market execution and real bid/ask/mark behavior.\n")
+          for name,ok in checks.items():
+              print(("PASS" if ok else "FAIL"),name)
+          if not all(checks.values()):
+              raise SystemExit("Reference/source checks failed")
+          PY
+
+      - name: Inspect BTC Demo VPS without modifying bot or state
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for v in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS"; do
+            [[ -n "$v" ]] || { echo "Missing VPS connection secret"; exit 2; }
+          done
+          VPS_PORT="${VPS_PORT:-22}"
+          [[ "$VPS_PORT" =~ ^[0-9]+$ ]] || exit 2
+          KEY="$RUNNER_TEMP/result2_verify_key"
+          KNOWN="$RUNNER_TEMP/result2_verify_hosts"
+          umask 077
+          printf '%s\n' "$VPS_SSH_KEY" > "$KEY"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$KNOWN"
+          chmod 600 "$KEY" "$KNOWN"
+          trap 'rm -f "$KEY" "$KNOWN"' EXIT
+          ssh -i "$KEY" -p "$VPS_PORT" -o StrictHostKeyChecking=yes \
+            -o "UserKnownHostsFile=$KNOWN" -o IdentitiesOnly=yes \
+            -o BatchMode=yes -o ConnectTimeout=15 "$VPS_USER@$VPS_HOST" 'bash -s' <<'REMOTE'
+          set -Eeuo pipefail
+          ROOT="$HOME/delta-algo-demo"
+          [[ -f "$ROOT/current/vps-btc-ema-st/config.py" ]] || { echo "Missing deployed engine"; exit 3; }
+          printf 'DEPLOYED_RELEASE=%s\n' "$(basename "$(readlink -f "$ROOT/current")")"
+          export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          for lane in BTC_futures ETH_futures; do
+            state="$(systemctl --user is-active "delta-algo-demo@$lane.service" 2>/dev/null || true)"
+            printf '%s_SERVICE=%s\n' "$lane" "$state"
+          done
+          python3 - "$ROOT" <<'PY'
+          from pathlib import Path
+          import sys
+          root=Path(sys.argv[1])
+          def read_values(path):
+              if not path.is_file(): return {}
+              values={}
+              for raw in path.read_text().splitlines():
+                  s=raw.strip()
+                  if not s or s.startswith("#") or "=" not in s:continue
+                  k,v=s.split("=",1)
+                  values[k.strip()]=v.strip().strip("'").strip('"')
+              return values
+          main=read_values(root/"shared/.env")
+          lane=read_values(root/"shared/lane-env/BTC_futures.env")
+          effective={**main,**lane}
+          allowed={
+              "MODE":"demo","ASSET":"BTC","MARKET":"futures",
+              "TRADING_ENABLED":"false","FUTURES_PAPER_ENABLED":"true",
+              "MARGIN_MODE":"portfolio","PORTFOLIO_BUDGET_USD":"100",
+              "MARGIN_PER_TRADE_USD":"10","LEVERAGE":"100",
+              "PRELIQ_STOP_ENABLED":"true","PRELIQ_BTC_BUFFER_POINTS":"1",
+              "POLL_SECONDS":"3",
+          }
+          print("VPS_BTC_CONFIGURATION (allowlisted; no credentials):")
+          for k,default in allowed.items():
+              print(f"  {k}={effective.get(k,default)}")
+          if not (root/"shared/lane-env/BTC_futures.env").is_file():
+              print("WARNING: BTC lane env missing")
+          print("NOTE: settings describe files; running processes may have loaded older environment.")
+          print("NOTE: no orders, service changes, database writes, or credential reads performed.")
+          PY
+          REMOTE
+
+      - name: Parity verdict
+        shell: bash
+        run: |
+          echo 'Result 2 parity is NOT VERIFIED by a passing deployment or unit test.'
+          echo 'The isolated-account liquidation model and exchange-granted 30m fee relief'
+          echo 'cannot be established from source checks alone; use DEMO fill reconciliation.'
+          echo 'This job is a read-only audit. No bot was stopped, started, or modified.'
