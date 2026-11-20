@@ -46,19 +46,39 @@ def test_read_only_account_margin_mode_identity_verified():
     called=[]
     def fake(method,path,**kw):
         called.append((method,path,kw.get("auth")))
-        if path.endswith("trading_preferences"):return {"user_id":101}
-        if path.endswith("sub_accounts"):
-            return [{"id":"100","margin_mode":"isolated"},
-                    {"id":"101","margin_mode":"portfolio"}]
-        raise AssertionError("Unexpected endpoint")
+        if path=="/v2/users/trading_preferences":return {"user_id":101}
+        if path=="/v2/profile":return {"id":"101","margin_mode":"portfolio"}
+        raise AssertionError("Unexpected endpoint: "+path)
     api.request=fake
     assert api.account_margin_mode()=="portfolio"
-    assert all(auth and method=="GET" for method,_,auth in called)
+    assert called==[
+        ("GET","/v2/users/trading_preferences",True),
+        ("GET","/v2/profile",True)]
+    # The user's actual Demo GET /sub_accounts returned an empty list;
+    # it should never be required for a direct authenticated profile.
+    assert not any("sub_accounts" in path for _,path,_ in called)
+
+@pytest.mark.parametrize("pref,profile,expected", [
+    ({"user_id":102},{"id":"101","margin_mode":"portfolio"},"does not match"),
+    ({"user_id":101},{"id":"101","margin_mode":"cross"},"did not report"),
+    ({"user_id":101},{"id":"101"},"did not report"),
+    ({"user_id":101},{"margin_mode":"portfolio"},"Cannot verify"),
+    ({},{"id":"101","margin_mode":"portfolio"},"Cannot identify"),
+])
+def test_account_mode_fail_closed_on_missing_identity_or_unknown_mode(pref,profile,expected):
+    api=Delta(SimpleNamespace(base_url="https://cdn-ind.testnet.deltaex.org",key="k",secret="s"))
     api.request=lambda method,path,**kw: (
-        {"user_id":102} if path.endswith("trading_preferences") else
-        [{"id":"101","margin_mode":"portfolio"}])
-    with pytest.raises(DeltaError,match="did not report"):
+        pref if path=="/v2/users/trading_preferences" else profile)
+    with pytest.raises(DeltaError,match=expected):
         api.account_margin_mode()
+
+def test_isolated_profile_mode_is_never_mistaken_for_portfolio():
+    api=Delta(SimpleNamespace(base_url="https://cdn-ind.testnet.deltaex.org",key="k",secret="s"))
+    api.request=lambda method,path,**kw: (
+        {"user_id":101} if path=="/v2/users/trading_preferences"
+        else {"id":101,"margin_mode":"isolated"})
+    assert api.account_margin_mode()=="isolated"
+
 
 def test_eth_fixed_020_and_pm_proxy():
     entry=4000.0;qty=.25;equity=100.0
