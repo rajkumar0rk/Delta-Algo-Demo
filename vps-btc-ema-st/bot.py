@@ -690,6 +690,12 @@ class Bot:
         # Persistent journals survive deployments; refuse to change strategy
         # while a position/order belongs to a prior profile.
         saved_profile=self.db.get("strategy_profile")
+        if saved_profile is None and self.strategy_profile==PROFILE_LEGACY:
+            # Backward-compatible upgrade for pre-profile legacy journals,
+            # including those with open positions. NEVER strand an older
+            # active strategy solely due to a metadata migration.
+            self.db.set("strategy_profile",PROFILE_LEGACY)
+            saved_profile=PROFILE_LEGACY
         if saved_profile!=self.strategy_profile:
             if (self.db.get("active") or self.db.get("pending") or
                 self.db.get("exit_pending") or self.db.unresolved() or
