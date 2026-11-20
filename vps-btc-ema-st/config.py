@@ -50,6 +50,7 @@ class Config:
     dedicated_subaccount_confirmed:bool=False
     expected_exchange_account_id:str=""
     manual_main_account_id:str=""
+    shared_account_1h_demo_ack:bool=False
 
     @property
     def futures_bar_seconds(self):
@@ -128,28 +129,34 @@ class Config:
         dedicated=flag("DEDICATED_SUBACCOUNT_CONFIRMED",False)
         expected_id=os.getenv("EXPECTED_DELTA_ACCOUNT_ID","").strip()
         manual_id=os.getenv("MAIN_MANUAL_DELTA_ACCOUNT_ID","").strip()
+        shared_ack=flag("SHARED_ACCOUNT_1H_DEMO_ACK",False)
         if expected_id and (not expected_id.isdigit() or int(expected_id)<=0):
             raise ValueError("EXPECTED_DELTA_ACCOUNT_ID must be a positive exchange user id")
         if manual_id and (not manual_id.isdigit() or int(manual_id)<=0):
             raise ValueError("MAIN_MANUAL_DELTA_ACCOUNT_ID must be a positive exchange user id")
         if strategy_profile not in ("legacy_15m","ema20_st_1h_100_50"):
             raise ValueError("Invalid FUTURES_STRATEGY_PROFILE")
-        # The 100x backtest and its $10-loss cap were ISOLATED. Portfolio
-        # Margin is a different shared-collateral risk engine. Do not claim
-        # execution parity or expose another position to that risk by trading
-        # the isolated research profile under Portfolio Margin.
+        # The historical 100x / $10 margin simulation used ISOLATED margin.
+        # A current shared-account Portfolio Margin test is explicitly a
+        # DIFFERENT risk model: LEVERAGE is a notional ceiling, $10 is not
+        # reserved collateral, and positions net by instrument.
         if market=="futures" and trading and strategy_profile=="ema20_st_1h_100_50":
-            if margin_mode!="isolated":
-                raise ValueError("1h 100x isolated strategy requires Delta Demo Isolated Margin; Portfolio Margin is not equivalent")
-            # Separate exchange user/account ID per strategy is required, not
-            # merely a different API key or client_order_id. Same-account
-            # futures are NETTED and reduce_only cannot isolate a 10-lot trade.
-            if not (dedicated and expected_id and manual_id and expected_id!=manual_id):
-                raise ValueError("Dedicated subaccount, verified account ID and distinct manual main-account ID required for 1h strategy exchange orders")
-            if instance=="default":
-                raise ValueError("New 1h exchange strategy needs a distinct STRATEGY_INSTANCE_ID")
-            if os.getenv("STATE_DIR","").strip()=="":
-                raise ValueError("New exchange strategy requires its own persistent STATE_DIR")
+            if instance=="default" or not os.getenv("STATE_DIR","").strip():
+                raise ValueError("1h exchange strategy requires STRATEGY_INSTANCE_ID and persistent STATE_DIR")
+            if dedicated:
+                if not (expected_id and manual_id and expected_id!=manual_id):
+                    raise ValueError("Dedicated 1h subaccount requires distinct authenticated account IDs")
+                if margin_mode!="isolated":
+                    raise ValueError("Dedicated 100x strategy requires Isolated Margin")
+                if shared_ack:
+                    raise ValueError("Cannot enable shared-account ACK for a dedicated subaccount")
+            else:
+                if not shared_ack or margin_mode!="portfolio":
+                    raise ValueError("Shared 1h Demo order writes require Portfolio Margin and explicit SHARED_ACCOUNT_1H_DEMO_ACK=true")
+                if manual_id:
+                    raise ValueError("Shared 1h profile must not pretend a distinct manual account is isolated")
+        if market=="futures" and trading and flag("FUTURES_PAPER_ENABLED",True):
+            raise ValueError("Exchange order writes require FUTURES_PAPER_ENABLED=false")
         if not(0<preliq_btc_points<=5000 and 1000<=preliq_reference_btc_price<=1000000):
             raise ValueError("Invalid pre-liquidation price buffer/reference")
         if not(portfolio>0 and 0<margin<=portfolio and 0<leverage<=200):
@@ -173,4 +180,4 @@ class Config:
                    flag("FUTURES_PAPER_ENABLED",True),
                    flag("PRELIQ_STOP_ENABLED",True),preliq_btc_points,preliq_reference_btc_price,
                    eth_preliq_buffer_usd,margin_mode,portfolio_shock_pct,strategy_profile,
-                   instance,dedicated,expected_id,manual_id)
+                   instance,dedicated,expected_id,manual_id,shared_ack)

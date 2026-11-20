@@ -61,23 +61,34 @@ class Bot:
         self._verified_account_id=None
 
     def verify_dedicated_account(self):
-        """No new-profile exchange orders before checking exact account identity.
+        """Verify account binding for 1h demo exchange orders (shared or dedicated).
 
-        The 'manual account' must be DIFFERENT, because Delta nets all same-
-        contract positions inside one account, even if client IDs differ.
+        On the current Portfolio Margin account, this is a *netted instrument*
+        position, NOT a strategy-isolated one. Existing manual positions/orders
+        for this same product are refused by the normal entry/start checks.
         """
         if not (self.cfg.trading and self.strategy_profile=="ema20_st_1h_100_50"):
             return
+        dedicated=bool(getattr(self.cfg,"dedicated_subaccount_confirmed",False))
+        shared=bool(getattr(self.cfg,"shared_account_1h_demo_ack",False))
         expected=str(getattr(self.cfg,"expected_exchange_account_id",""))
         manual=str(getattr(self.cfg,"manual_main_account_id",""))
-        if not expected or expected==manual or not getattr(self.cfg,"dedicated_subaccount_confirmed",False):
-            raise RuntimeError("Dedicated Delta subaccount ownership not configured")
+        if dedicated:
+            if shared or not expected or not manual or expected==manual:
+                raise RuntimeError("Dedicated Delta subaccount ownership not configured")
+        else:
+            if not shared or getattr(self.cfg,"margin_mode","")!="portfolio":
+                raise RuntimeError("Shared 1h Demo requires explicit Portfolio Margin acknowledgement")
         account=self.delta.account_identity()
         actual=str(account["user_id"])
-        if actual!=expected or actual==manual:
+        if dedicated and (actual!=expected or actual==manual):
             raise RuntimeError("Authenticated Delta account ID differs from expected bot-only subaccount")
-        if account["margin_mode"]!="isolated":
-            raise RuntimeError("100x isolated backtest profile cannot order-write in Portfolio Margin")
+        if not dedicated and expected and actual!=expected:
+            raise RuntimeError("Authenticated Delta account ID differs from expected shared Demo account")
+        if account["margin_mode"]!=getattr(self.cfg,"margin_mode",None):
+            raise RuntimeError("Authenticated Delta margin mode differs from configured margin mode")
+        if dedicated and account["margin_mode"]!="isolated":
+            raise RuntimeError("Dedicated 100x backtest profile requires Isolated Margin")
         previous=self.db.get("strategy_exchange_account_id")
         if previous is not None and str(previous)!=actual:
             raise RuntimeError("Strategy journal belongs to a different exchange account; refusing takeover")
@@ -85,6 +96,9 @@ class Bot:
             if self.db.get("active") or self.db.get("pending") or self.db.unresolved():
                 raise RuntimeError("Cannot establish identity on journal with existing position or pending orders")
             self.db.set("strategy_exchange_account_id",actual)
+        self.db.set("exchange_position_ownership",{
+            "account_id":actual,"scope":"dedicated_subaccount" if dedicated else "netted_same_contract",
+            "profile":self.strategy_profile})
         self._verified_account_id=actual
 
     @property
@@ -669,7 +683,7 @@ class Bot:
             account_handle=open(account_lock,"w")
             try:fcntl.flock(account_handle,fcntl.LOCK_EX|fcntl.LOCK_NB)
             except BlockingIOError:
-                raise RuntimeError("Same-account/same-contract strategy already running; use separate Delta subaccount")
+                raise RuntimeError("Same-account/same-contract strategy already running; cannot share netted position")
         if self.cfg.trading and getattr(self.cfg,"margin_mode","isolated")=="portfolio":
             # Different futures products may run independently, but multiple
             # runners on the SAME product must never own the net position.
