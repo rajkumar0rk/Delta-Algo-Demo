@@ -55,8 +55,8 @@ jobs:
           port="${VPS_PORT:-22}"
           sshopts=(-i "$KEY" -p "$port" -o StrictHostKeyChecking=yes
                    -o "UserKnownHostsFile=$KNOWN" -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=15)
-          scp -i "$KEY" -P "$port" -o StrictHostKeyChecking=yes
-              -o "UserKnownHostsFile=$KNOWN" -o BatchMode=yes -o IdentitiesOnly=yes
+          scp -i "$KEY" -P "$port" -o StrictHostKeyChecking=yes \
+              -o "UserKnownHostsFile=$KNOWN" -o BatchMode=yes -o IdentitiesOnly=yes \
               deploy/allow_public_dashboard_ingress.sh "$host:delta-algo-demo/shared/ops/allow_public_dashboard_ingress.sh"
           ssh "${sshopts[@]}" "$host" "bash \$HOME/delta-algo-demo/shared/ops/allow_public_dashboard_ingress.sh"
       - name: Independently check external HTTPS certificate and login wall
