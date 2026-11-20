@@ -25,10 +25,6 @@ class Config:
     portfolio:float
     margin:float
     leverage:int
-    daily_loss_limit:float
-    max_trades:int
-    halt_on_liquidation:bool
-    buffer_pct:float
     staleness:int
     poll:float
     host:str
@@ -46,6 +42,9 @@ class Config:
     preliq_enabled:bool=True
     preliq_btc_points:float=1.0
     preliq_reference_btc_price:float=80000.0
+    eth_preliq_buffer_usd:float=0.20
+    margin_mode:str="portfolio"
+    portfolio_shock_pct:float=1.0
 
     @property
     def symbol(self):
@@ -83,14 +82,17 @@ class Config:
         if mode=="live" and trading:
             if os.getenv("LIVE_TRADING_ACK")!="I_ACCEPT_REAL_"+asset+"USD_TRADES":
                 raise ValueError("Live trading is locked for "+asset+"USD")
-        if market=="futures" and trading and not flag("ISOLATED_MARGIN_CONFIRMED"):
-            raise ValueError("Confirm isolated mode and disable auto-add margin in exchange UI first")
+        margin_mode=os.getenv("MARGIN_MODE","portfolio").strip().lower()
+        if margin_mode not in ("isolated","portfolio"):
+            raise ValueError("MARGIN_MODE must be isolated/portfolio")
+        if market=="futures" and trading:
+            if margin_mode=="portfolio" and not flag("PORTFOLIO_MARGIN_CONFIRMED"):
+                raise ValueError("Confirm portfolio account mode in Delta Demo; app will additionally verify it via API")
+            if margin_mode=="isolated" and not flag("ISOLATED_MARGIN_CONFIRMED"):
+                raise ValueError("Confirm isolated mode and disable auto-add margin in Delta Demo")
         portfolio=float(os.getenv("PORTFOLIO_BUDGET_USD","100"))
         margin=float(os.getenv("MARGIN_PER_TRADE_USD","10"))
         leverage=int(os.getenv("LEVERAGE","100"))
-        daily=float(os.getenv("DAILY_LOSS_LIMIT_USD","10"))
-        ntrades=int(os.getenv("MAX_TRADES_PER_DAY","10"))
-        buffer=float(os.getenv("MIN_LIQUIDATION_BUFFER_PCT","0.25"))
         staleness=int(os.getenv("MAX_MARK_STALENESS_SECONDS","15"))
         poll=float(os.getenv("POLL_SECONDS","3"))
         host=os.getenv("DASHBOARD_HOST","127.0.0.1")
@@ -103,12 +105,14 @@ class Config:
         cap=float(os.getenv("OPTION_PREMIUM_FEE_CAP_PCT","3.5"))
         preliq_btc_points=float(os.getenv("PRELIQ_BTC_BUFFER_POINTS","1"))
         preliq_reference_btc_price=float(os.getenv("PRELIQ_BTC_REFERENCE_PRICE","80000"))
+        eth_preliq_buffer_usd=float(os.getenv("ETH_PRELIQ_BUFFER_USD","0.20"))
+        portfolio_shock_pct=float(os.getenv("PORTFOLIO_RISK_SHOCK_PCT","1.0"))
         if not(0<preliq_btc_points<=5000 and 1000<=preliq_reference_btc_price<=1000000):
             raise ValueError("Invalid pre-liquidation price buffer/reference")
         if not(portfolio>0 and 0<margin<=portfolio and 0<leverage<=200):
             raise ValueError("Unsafe portfolio/margin/leverage")
-        if not(0<daily<=portfolio and 1<=ntrades<=100 and 0<=buffer<2):
-            raise ValueError("Invalid daily risk limits")
+        if not(0<eth_preliq_buffer_usd<=500 and 0<portfolio_shock_pct<=10):
+            raise ValueError("Invalid ETH buffer or portfolio risk-shock assumption")
         if not(0<optpremium<=portfolio and 24<=min_dte<=24*10
                 and min_dte/24<max_dte<=45 and 0<spread<=50
                 and 0<=fee<=0.01 and 0<cap<=20):
@@ -121,8 +125,8 @@ class Config:
         if not state.is_absolute():state=APP_DIR/state
         if state.resolve()==APP_DIR.resolve():
             raise ValueError("STATE_DIR may not be application root")
-        return cls(mode,trading,key,secret,portfolio,margin,leverage,daily,ntrades,
-                   flag("HALT_AFTER_LIQUIDATION",True),buffer,staleness,poll,host,port,
+        return cls(mode,trading,key,secret,portfolio,margin,leverage,staleness,poll,host,port,
                    state,asset,market,optpremium,min_dte,max_dte,spread,fee,cap,
                    flag("FUTURES_PAPER_ENABLED",True),
-                   flag("PRELIQ_STOP_ENABLED",True),preliq_btc_points,preliq_reference_btc_price)
+                   flag("PRELIQ_STOP_ENABLED",True),preliq_btc_points,preliq_reference_btc_price,
+                   eth_preliq_buffer_usd,margin_mode,portfolio_shock_pct)
