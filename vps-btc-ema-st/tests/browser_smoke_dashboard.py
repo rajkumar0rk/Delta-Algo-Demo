@@ -60,6 +60,17 @@ def main():
                         if r.status>=400 else None)
                 response=page.goto(BASE+"/?smoke=1",wait_until="domcontentloaded",timeout=20000)
                 assert response and response.status==200
+                print("PAGE_CSP",response.headers.get("content-security-policy","none"),flush=True)
+                print("SCRIPT_TAGS",page.locator("script[src]").count(),flush=True)
+                page.wait_for_timeout(800)
+                print("EARLY_JS_DIAGNOSTICS",json.dumps({
+                    "document_ready":page.evaluate("document.readyState"),
+                    "dashboardJs":page.evaluate("document.documentElement.dataset.dashboardJs"),
+                    "scriptSources":page.locator("script[src]").evaluate_all("(els)=>els.map(x=>x.src)"),
+                    "errors":errors,
+                    "resourceEntries":page.evaluate(
+                        "performance.getEntriesByType('resource').map(x=>({name:x.name,duration:x.duration}))"),
+                }),flush=True)
                 page.wait_for_function(
                     "() => document.documentElement.dataset.dashboardJs === 'ready'",
                     timeout=10000)
