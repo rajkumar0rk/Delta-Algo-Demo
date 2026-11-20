@@ -24,7 +24,8 @@ def doctor(cfg):
     tick=d.ticker(cfg.symbol)
     print("UNDERLYING TICKER",tick.get("close"),"mark",tick.get("mark_price"),
           "timestamp",tick.get("timestamp"))
-    duration=(strategy_seconds(cfg.futures_strategy_profile) if cfg.market=="futures" else 900)
+    duration=(strategy_seconds(cfg.futures_strategy_profile) if cfg.market=="futures"
+              else cfg.options_bar_seconds)
     start=int((time.time()-10)//duration)*duration-160*duration
     f=closed_bars(d.candles(start,int(time.time())+1,symbol=cfg.symbol,
         resolution="1h" if duration==3600 else "15m"),bar_seconds=duration)
