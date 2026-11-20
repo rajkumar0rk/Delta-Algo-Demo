@@ -46,6 +46,10 @@ class Config:
     margin_mode:str="portfolio"
     portfolio_shock_pct:float=1.0
     futures_strategy_profile:str="legacy_15m"
+    strategy_instance_id:str="default"
+    dedicated_subaccount_confirmed:bool=False
+    expected_exchange_account_id:str=""
+    manual_main_account_id:str=""
 
     @property
     def futures_bar_seconds(self):
@@ -117,14 +121,35 @@ class Config:
         eth_preliq_buffer_usd=float(os.getenv("ETH_PRELIQ_BUFFER_USD","0.20"))
         portfolio_shock_pct=float(os.getenv("PORTFOLIO_RISK_SHOCK_PCT","1.0"))
         strategy_profile=os.getenv("FUTURES_STRATEGY_PROFILE","legacy_15m").strip().lower()
+        import re
+        instance=os.getenv("STRATEGY_INSTANCE_ID","default").strip().lower()
+        if not re.fullmatch(r"[a-z][a-z0-9_-]{0,30}",instance):
+            raise ValueError("STRATEGY_INSTANCE_ID must be 1-31 safe lowercase characters")
+        dedicated=flag("DEDICATED_SUBACCOUNT_CONFIRMED",False)
+        expected_id=os.getenv("EXPECTED_DELTA_ACCOUNT_ID","").strip()
+        manual_id=os.getenv("MAIN_MANUAL_DELTA_ACCOUNT_ID","").strip()
+        if expected_id and (not expected_id.isdigit() or int(expected_id)<=0):
+            raise ValueError("EXPECTED_DELTA_ACCOUNT_ID must be a positive exchange user id")
+        if manual_id and (not manual_id.isdigit() or int(manual_id)<=0):
+            raise ValueError("MAIN_MANUAL_DELTA_ACCOUNT_ID must be a positive exchange user id")
         if strategy_profile not in ("legacy_15m","ema20_st_1h_100_50"):
             raise ValueError("Invalid FUTURES_STRATEGY_PROFILE")
         # The 100x backtest and its $10-loss cap were ISOLATED. Portfolio
         # Margin is a different shared-collateral risk engine. Do not claim
         # execution parity or expose another position to that risk by trading
         # the isolated research profile under Portfolio Margin.
-        if market=="futures" and trading and strategy_profile=="ema20_st_1h_100_50" and margin_mode!="isolated":
-            raise ValueError("1h 100x isolated strategy requires Delta Demo Isolated Margin; Portfolio Margin is not equivalent")
+        if market=="futures" and trading and strategy_profile=="ema20_st_1h_100_50":
+            if margin_mode!="isolated":
+                raise ValueError("1h 100x isolated strategy requires Delta Demo Isolated Margin; Portfolio Margin is not equivalent")
+            # Separate exchange user/account ID per strategy is required, not
+            # merely a different API key or client_order_id. Same-account
+            # futures are NETTED and reduce_only cannot isolate a 10-lot trade.
+            if not (dedicated and expected_id and manual_id and expected_id!=manual_id):
+                raise ValueError("Dedicated subaccount, verified account ID and distinct manual main-account ID required for 1h strategy exchange orders")
+            if instance=="default":
+                raise ValueError("New 1h exchange strategy needs a distinct STRATEGY_INSTANCE_ID")
+            if os.getenv("STATE_DIR","").strip()=="":
+                raise ValueError("New exchange strategy requires its own persistent STATE_DIR")
         if not(0<preliq_btc_points<=5000 and 1000<=preliq_reference_btc_price<=1000000):
             raise ValueError("Invalid pre-liquidation price buffer/reference")
         if not(portfolio>0 and 0<margin<=portfolio and 0<leverage<=200):
@@ -147,4 +172,5 @@ class Config:
                    state,asset,market,optpremium,min_dte,max_dte,spread,fee,cap,
                    flag("FUTURES_PAPER_ENABLED",True),
                    flag("PRELIQ_STOP_ENABLED",True),preliq_btc_points,preliq_reference_btc_price,
-                   eth_preliq_buffer_usd,margin_mode,portfolio_shock_pct,strategy_profile)
+                   eth_preliq_buffer_usd,margin_mode,portfolio_shock_pct,strategy_profile,
+                   instance,dedicated,expected_id,manual_id)
