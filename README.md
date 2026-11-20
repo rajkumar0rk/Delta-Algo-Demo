@@ -16,7 +16,7 @@ Standalone **DEMO ONLY** BTC/ETH EMA20 + Supertrend trading automation, migrated
 
 **Read [Step-by-step Oracle VPS deployment](docs/VPS_DEPLOYMENT.md).**
 
-Create GitHub Environment **demo-vps** with secrets:
+Create **Repository Actions secrets** via Settings → Secrets and variables → Actions:
 VPS_HOST, VPS_USER, VPS_SSH_KEY, VPS_KNOWN_HOSTS, and optionally VPS_PORT.
 
 Run **Actions → Deploy Delta Algo Demo to Oracle VPS → Run workflow** on main, typing **DEPLOY_DEMO**. The workflow uploads and tests one release, keeps server-only config and trade data intact, and restarts only the read-only dashboard. **It never restarts trading bots automatically.**

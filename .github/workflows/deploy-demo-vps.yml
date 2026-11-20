@@ -37,7 +37,7 @@ jobs:
   deploy:
     name: Upload, validate and switch demo release
     needs: verify
-    environment: demo-vps
+    # Repository-level secrets support private GitHub Free repositories.
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:

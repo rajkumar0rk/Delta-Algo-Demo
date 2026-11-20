@@ -82,23 +82,26 @@ cat ~/.ssh/delta_algo_demo_known_hosts
 
 Compare the two SHA256 fingerprints before trusting the known-hosts line. If different, STOP. Keep the FULL line (not only fingerprint) to enter as VPS_KNOWN_HOSTS. For non-standard SSH port, the known_hosts entry must use the corresponding [hostname]:port.
 
-## 4. Set up GitHub Environment and secrets
+## 4. Set up GitHub Repository Actions Secrets
 
-Open repository → Settings → Environments → New environment → name it exactly **demo-vps**. If your plan supports required reviewers, configure an approver.
+Open https://github.com/rajkumar0rk/Delta-Algo-Demo
 
-Add the following Environment secrets under demo-vps:
+Go to **Settings → Secrets and variables → Actions → New repository secret**. This works with private repositories on GitHub Free, whereas GitHub Environment secrets require eligible paid GitHub plans.
+
+Create the following **REPOSITORY secrets**:
 
 | Secret | Value |
 |---|---|
 | VPS_HOST | Oracle public IP or DNS (no https://) |
 | VPS_USER | ubuntu |
-| VPS_SSH_KEY | Full PRIVATE deploy key generated in Step 2 including BEGIN/END lines |
-| VPS_KNOWN_HOSTS | Full verified ssh-keyscan known_hosts line |
-| VPS_PORT | 22 (optional, defaults to 22) |
+| VPS_SSH_KEY | Full PRIVATE deployment SSH key from Step 2, including BEGIN/END lines |
+| VPS_KNOWN_HOSTS | Full verified ssh-keyscan known_hosts line from Step 3 |
+| VPS_PORT | 22 (optional; workflow defaults to 22) |
 
-Enable repository Actions in Settings → Actions if disabled.
+Never commit these values and never paste private keys into ChatGPT. **Do NOT store Delta API credentials in GitHub**; keep those only in ~/delta-algo-demo/shared/.env on the VPS.
 
-**Do NOT store Delta exchange API keys in GitHub.** All Delta credentials stay on the VPS in a protected .env file.
+Confirm GitHub Actions is enabled in the repository Settings → Actions. The deploy workflow requires manual workflow_dispatch, main branch, and exact confirmation DEPLOY_DEMO. If you later upgrade to a GitHub plan that supports private-repo deployment Environments and approval protections, the workflow can be extended, but it does not depend on those features today.
+
 
 ## 5. Run the first deployment
 
