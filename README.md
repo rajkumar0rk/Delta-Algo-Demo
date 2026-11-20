@@ -4,7 +4,9 @@ Standalone **DEMO ONLY** BTC/ETH EMA20 + Supertrend trading automation, migrated
 
 ## Included
 
-- BTCUSD and ETHUSD futures: Delta India DEMO exchange adapter, isolated margin (manually confirmed), ATR / Supertrend / trailing exits and one-point BTC / scaled ETH pre-liquidation protection.
+- BTCUSD and ETHUSD futures: Delta India DEMO exchange adapter with Portfolio Margin account-mode verification, original ATR / Supertrend / trailing exits, BTC $1 and ETH fixed $0.20 *synthetic account-liquidation proxy* stops. Isolated mode remains optional with actual position liquidation price.
+- No strategy-independent daily loss/trade-count caps, no automatic post-liquidation strategy halt and no unused minimum liquidation-buffer filter. Operational failures, mismatched exchange mode, unexpected exposure and missing protective orders still stop execution.
+- Portfolio Margin is **account-level shared collateral**. Exchange bot allows one supervised portfolio strategy worker per VPS; account-wide positions and open orders are verified before any new trade. Portfolio notional sizing is an assumption, not a guarantee of a $10 exchange margin requirement.
 - Independent BTC/ETH futures forward paper portfolios and long CALL/PUT option quote-based paper portfolios.
 - Read-only localhost comparison dashboard, persistent SQLite journals and offline tests.
 - Lightweight historic BTC/ETH futures monthly summaries. Full raw market archive and detailed backtest programs remain in BTC-Analysis.
@@ -41,4 +43,4 @@ cd vps-btc-ema-st
 .venv/bin/python -m pytest tests/ -q
 ~~~
 
-Never commit API keys, deployment private keys or state files. A stopped futures bot can still leave a live DEMO position and native stop orders; always inspect the exchange before deployment or restart. A stop $1 before liquidation is not a guarantee of execution before liquidation.
+Never commit API keys, deployment private keys or state files. A stopped futures bot can still leave a live DEMO position and native stop orders; always inspect the exchange before deployment or restart. A stop $1 before isolated liquidation, or $0.20 before a **synthetic portfolio account threshold**, is not a guarantee of execution before liquidation. Demo exchange order path remains unverified end-to-end.

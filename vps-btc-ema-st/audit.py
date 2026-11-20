@@ -37,7 +37,7 @@ def sync_fills(exchange,store,product_id,halt_after_liq=True):
         inserted+=n
         # Check fill type even when repeated API pages contain duplicates;
         # stop only on liquidation fills after the first app start.
-        if n and halt_after_liq:
+        if n:
             for row in rows:
                 if str(row["id"]) in new_ids and row.get("fill_type")=="liquidation":
                     created=row.get("created_at")
@@ -61,8 +61,11 @@ def sync_fills(exchange,store,product_id,halt_after_liq=True):
     store.set("fills_synced_at",datetime.now(timezone.utc).isoformat())
     if inserted:store.event("INFO","exchange_fills_synced",new_fills=inserted)
     if liq_new:
-        store.event("ERROR","exchange_liquidation_fill",count=liq_new)
-        store.set("halted","New exchange liquidation fill found; inspect risk and manual restart")
+        store.event("ERROR" if halt_after_liq else "WARN",
+                    "exchange_liquidation_fill",count=liq_new,
+                    strategy_halt=halt_after_liq)
+        if halt_after_liq:
+            store.set("halted","New exchange liquidation fill found; inspect risk and manual restart")
     return inserted
 
 def summarize_fills(rows,contract_value=0.001,gst_fraction=0.18):

@@ -12,6 +12,8 @@ from audit import sync_fills,summarize_fills
 from signals import BAR_SECONDS,closed_bars,signal,indicators,quantize_stop,size_contracts,trailing_points
 from preliq import (pre_liq_buffer,pre_liq_stop,effective_stop,
                     reported_liquidation,estimate_liquidation,stop_crossed)
+from portfolio_margin import portfolio_synthetic_stop,portfolio_size_contracts
+from config import APP_DIR
 
 def oid(prefix):
     # <=32 chars and unique among open orders.
@@ -100,14 +102,36 @@ class Bot:
 
     def preliq_parameters(self,entry):
         """Quote-based buffer for this instrument, not a liquidation calculation."""
-        return pre_liq_buffer(self.cfg.asset,entry,self.tick,
+        if self.cfg.asset=="ETH":
+            # Fixed ETH price-unit buffer, NOT scaled by BTC / $80,000.
+            return float(getattr(self.cfg,"eth_preliq_buffer_usd",0.20))
+        return pre_liq_buffer("BTC",entry,self.tick,
                getattr(self.cfg,"preliq_btc_points",1.0),
                getattr(self.cfg,"preliq_reference_btc_price",80000.0))
 
     def exchange_liq_stop(self,position,side,entry):
         """Source: Delta authenticated GET /v2/positions for this product."""
-        liq=reported_liquidation(position,side,entry)
         buffer=self.preliq_parameters(entry)
+        if getattr(self.cfg,"margin_mode","isolated")=="portfolio":
+            # Portfolio margin has no authenticated position liquidation price.
+            # Use account-exclusive synthetic proxy only; 0.20 is NOT guaranteed.
+            active=self.db.get("active") or {}
+            equity=active.get("pm_equity_at_entry")
+            if equity is None:
+                raise ValueError("Missing portfolio entry-equity snapshot")
+            size=abs(position_size(position))
+            if size<=0:
+                raise ValueError("Missing portfolio position size")
+            liq,stop=portfolio_synthetic_stop(entry,size*self.value,side,
+                 float(equity),self.tick,buffer,
+                 getattr(self.cfg,"portfolio_shock_pct",1.0))
+            self.db.set("liquidation_risk",{
+                "source":"SYNTHETIC_PORTFOLIO_ACCOUNT_PROXY_NOT_EXCHANGE",
+                "modeled_account_threshold":liq,
+                "pre_liquidation_stop":stop,"pre_liquidation_buffer":buffer,
+                "asset":self.cfg.asset,"observed_at":time.time()})
+            return liq,stop,buffer
+        liq=reported_liquidation(position,side,entry)
         stop=pre_liq_stop(side,liq,buffer,self.tick)
         self.db.set("liquidation_risk",{
             "source":"DELTA_POSITION_API","liquidation_price":liq,
@@ -120,18 +144,33 @@ class Bot:
         return [o for o in orders if int(o.get("product_id",-1))==self.pid]
 
     def wallet_check(self):
+        # Only check available account equity for strategy-sized entries.
+        # No additional daily loss or trade-count cap.
         actual=wallet_equity(self.delta.wallet())
-        if not math.isfinite(actual) or actual<=0:self.halt("Invalid account equity")
-        day=dt_day()
-        saved=self.db.get("daily_snapshot")
-        if not saved or saved["day"]!=day:
-            saved={"day":day,"start_equity":actual,"entries":0}
-            self.db.set("daily_snapshot",saved)
-        if actual<=saved["start_equity"]-self.cfg.daily_loss_limit:
-            self.halt("Daily wallet drawdown reached",initial=saved["start_equity"],current=actual)
-        if saved["entries"]>=self.cfg.max_trades:
-            return False,actual
-        return True,actual
+        if not math.isfinite(actual) or actual<=0:
+            self.halt("Invalid account equity")
+        return actual
+
+    def assert_portfolio_account_clean(self,require_flat=False):
+        """Portfolio collateral is shared; never silently overlap other positions."""
+        actual=self.delta.account_margin_mode()
+        if actual!="portfolio":
+            self.halt("Exchange account is not in Portfolio Margin",reported=actual)
+        positions=self.delta.account_positions()
+        for p in positions:
+            if not isinstance(p,dict):
+                self.halt("Unrecognized exchange account position")
+            sz=float(p.get("size",0))
+            if sz and (require_flat or int(p.get("product_id",-1))!=self.pid):
+                self.halt("Portfolio account has an unrelated/open position",
+                          product_id=p.get("product_id"))
+        orders=self.delta.account_open_orders()
+        for o in orders:
+            if not isinstance(o,dict):
+                self.halt("Unrecognized exchange order")
+            if require_flat or int(o.get("product_id",-1))!=self.pid:
+                self.halt("Portfolio account has an unrelated/open order",
+                          product_id=o.get("product_id"))
 
     def configure_product(self):
         p=self.delta.product(self.cfg.symbol)
@@ -151,15 +190,22 @@ class Bot:
             size=position_size(pstate)
             if size and not (self.db.get("active") or self.db.get("pending")):
                 self.halt("Unexpected existing " + self.cfg.symbol + " position: use dedicated account",size=size)
-            lev=self.delta.get_leverage(self.pid)
-            current=float(lev.get("leverage",0))
-            if current!=self.cfg.leverage:
-                if size:self.halt("Cannot change leverage with an existing position")
-                self.delta.set_leverage(self.pid,self.cfg.leverage)
-                confirmed=self.delta.get_leverage(self.pid)
-                if float(confirmed.get("leverage",0))!=self.cfg.leverage:
-                    self.halt("Leverage change not confirmed")
-            # A manual isolated-vs-cross setting is required; API does not verify it.
+            if getattr(self.cfg,"margin_mode","isolated")=="portfolio":
+                self.assert_portfolio_account_clean()
+                # LEVERAGE is a notional sizing ceiling; portfolio uses a
+                # risk-matrix margin model. Do NOT set isolated leverage.
+            else:
+                reported=self.delta.account_margin_mode()
+                if reported!="isolated":
+                    self.halt("Exchange account is not in Isolated Margin",reported=reported)
+                lev=self.delta.get_leverage(self.pid)
+                current=float(lev.get("leverage",0))
+                if current!=self.cfg.leverage:
+                    if size:self.halt("Cannot change leverage with an existing position")
+                    self.delta.set_leverage(self.pid,self.cfg.leverage)
+                    confirmed=self.delta.get_leverage(self.pid)
+                    if float(confirmed.get("leverage",0))!=self.cfg.leverage:
+                        self.halt("Leverage change not confirmed")
         self.emit("INFO","startup",mode=self.cfg.mode,trading=self.cfg.trading,
                   product_id=self.pid,leverage=self.cfg.leverage,
                   margin_budget=self.cfg.margin)
@@ -267,15 +313,20 @@ class Bot:
                     "stop":bracket_stop,"initial_stop":bracket_stop,
                     "strategy_atr_stop":strategy_atr_stop,
                     "best":entry,"trail_active":False,"stop_id":None,
+                    "pm_equity_at_entry":pending.get("equity_before"),
                     "entry_oid":pending["client_id"],"entry_time":time.time()}
             self.db.set("active",active)
             self.db.set("pending",None)
             if getattr(self.cfg,"preliq_enabled",True):
                 try:
                     liq,near,buff=self.exchange_liq_stop(ps,pending["side"],entry)
-                    active.update(exchange_liquidation_price=liq,
+                    active.update(exchange_liquidation_price=(liq if getattr(
+                                   self.cfg,"margin_mode","isolated")=="isolated" else None),
+                                  modeled_account_threshold=(liq if getattr(
+                                   self.cfg,"margin_mode","isolated")=="portfolio" else None),
                                   preliq_stop=near,preliq_buffer=buff)
-                    desired=effective_stop(pending["side"],strategy_atr_stop,near,entry)
+                    desired=(effective_stop(pending["side"],strategy_atr_stop,near,entry)
+                             if near is not None else strategy_atr_stop)
                 except ValueError as exc:
                     self.emit("ERROR","missing_or_invalid_actual_liquidation_price",
                               error=str(exc))
@@ -311,11 +362,15 @@ class Bot:
             # Never rely indefinitely on its entry-time value.
             try:
                 liq,near,buff=self.exchange_liq_stop(ps,active["side"],active["entry"])
-                active.update(exchange_liquidation_price=liq,
+                active.update(exchange_liquidation_price=(liq if getattr(
+                               self.cfg,"margin_mode","isolated")=="isolated" else None),
+                              modeled_account_threshold=(liq if getattr(
+                               self.cfg,"margin_mode","isolated")=="portfolio" else None),
                               preliq_stop=near,preliq_buffer=buff)
-                desired=effective_stop(active["side"],
+                desired=(effective_stop(active["side"],
                     active.get("strategy_atr_stop",active["initial_stop"]),near,
-                    active["entry"])
+                    active["entry"]) if near is not None else
+                    active.get("strategy_atr_stop",active["initial_stop"]))
             except ValueError as exc:
                 self.emit("ERROR","invalid_exchange_liquidation_price",error=str(exc))
                 self.emergency_close(active,"cannot_verify_current_liquidation_price")
@@ -340,16 +395,17 @@ class Bot:
         # Native pre-liquidation stop is based on Delta's *actual position* price.
         if getattr(self.cfg,"preliq_enabled",True):
             near=active.get("preliq_stop")
-            if near is None:
+            if near is None and getattr(self.cfg,"margin_mode","isolated")!="portfolio":
                 self.emergency_close(active,"missing_pre_liquidation_stop")
                 return
-            strategy=active.get("strategy_atr_stop",active["initial_stop"])
-            try:
-                guarded=effective_stop(active["side"],strategy,near,entry)
-            except ValueError:
-                self.emergency_close(active,"pre_liquidation_stop_invalid_or_near_entry")
-                return
-            desired=max(desired,guarded) if side==1 else min(desired,guarded)
+            if near is not None:
+                strategy=active.get("strategy_atr_stop",active["initial_stop"])
+                try:
+                    guarded=effective_stop(active["side"],strategy,near,entry)
+                except ValueError:
+                    self.emergency_close(active,"pre_liquidation_stop_invalid_or_near_entry")
+                    return
+                desired=max(desired,guarded) if side==1 else min(desired,guarded)
 
         best=float(active["best"])
         activation,distance=trailing_points(self.cfg.asset,entry)
@@ -417,14 +473,16 @@ class Bot:
             return
         if position_size(self.exchange_position())!=0 or self.matching_orders():
             self.halt("Exchange not flat/clean at new entry candle")
-        can_enter,equity=self.wallet_check()
-        if not can_enter:
-            self.emit("INFO","skip",reason="daily_trade_limit")
-            return
+        if getattr(self.cfg,"margin_mode","isolated")=="portfolio":
+            self.assert_portfolio_account_clean(require_flat=True)
+        equity=self.wallet_check()
         if equity<self.cfg.margin+1:
             self.emit("WARN","skip",reason="insufficient_exchange_equity")
             return
-        contracts=size_contracts(price,self.value,self.cfg.margin,self.cfg.leverage)
+        contracts=(portfolio_size_contracts(price,self.value,self.cfg.margin,
+                   self.cfg.leverage,getattr(self.cfg,"portfolio_shock_pct",1.0))
+                   if getattr(self.cfg,"margin_mode","isolated")=="portfolio"
+                   else size_contracts(price,self.value,self.cfg.margin,self.cfg.leverage))
         if contracts<=0:self.emit("WARN","skip",reason="less_than_one_contract");return
         # Limit stale candle-close -> live fill divergence; avoid chasing.
         if abs(price-s["signal_close"])/s["signal_close"]>0.002:
@@ -438,11 +496,17 @@ class Bot:
             try:
                 # Provisional bracket price, for the brief interval before the
                 # fill is known. Replaced using actual /v2/positions liq price.
-                liq_est=estimate_liquidation(price,s["side"],self.cfg.leverage,
-                    float(self.product["maintenance_margin"]))
                 buffer=self.preliq_parameters(price)
-                near=pre_liq_stop(s["side"],liq_est,buffer,self.tick)
-                stop=effective_stop(s["side"],strategy_atr_stop,near,price)
+                if getattr(self.cfg,"margin_mode","isolated")=="portfolio":
+                    liq_est,near=portfolio_synthetic_stop(price,
+                        contracts*self.value,s["side"],equity,self.tick,buffer,
+                        getattr(self.cfg,"portfolio_shock_pct",1.0))
+                else:
+                    liq_est=estimate_liquidation(price,s["side"],self.cfg.leverage,
+                        float(self.product["maintenance_margin"]))
+                    near=pre_liq_stop(s["side"],liq_est,buffer,self.tick)
+                if near is not None:
+                    stop=effective_stop(s["side"],strategy_atr_stop,near,price)
             except ValueError as exc:
                 self.emit("WARN","skip",
                           reason="cannot_construct_valid_provisional_bracket",error=str(exc))
@@ -459,11 +523,9 @@ class Bot:
                  "bracket_stop_trigger_method":"mark_price"}
         self.db.set("pending",{"client_id":client_id,"side":s["side"],
                 "contracts":contracts,"stop_distance":s["stop_distance_points"],
-                "bracket_stop":stop,"submitted_at":time.time(),"bar_ts":bar_ts})
+                "bracket_stop":stop,"submitted_at":time.time(),"bar_ts":bar_ts,
+                "equity_before":equity})
         self.place("entry_with_attached_stop",payload)
-        d=self.db.get("daily_snapshot")
-        d["entries"]+=1
-        self.db.set("daily_snapshot",d)
         self.emit("INFO","entry_sent",client_id=client_id,size=contracts,
                   stop=stop,atr_stop=strategy_atr_stop,
                   preliq_enabled=getattr(self.cfg,"preliq_enabled",True),
@@ -475,7 +537,9 @@ class Bot:
             self.reconcile(mark)
         if self.cfg.key and self.cfg.secret:
             if time.time()-self.db.get("fills_last_poll",0)>60:
-                sync_fills(self.delta,self.db,self.pid,self.cfg.halt_on_liquidation)
+                # Record exchange liquidations, but no strategy-independent
+                # permanent halt; failures/missing stops still fail closed.
+                sync_fills(self.delta,self.db,self.pid,False)
                 self.db.set("fills_last_poll",time.time())
                 self.db.set("fill_attribution",summarize_fills(self.db.fills(),self.value))
                 self.db.set("exchange_equity_usd",wallet_equity(self.delta.wallet()))
@@ -498,6 +562,16 @@ class Bot:
         lock=open(self.cfg.state_dir/"runner.lock","w")
         try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:raise RuntimeError("Another bot runner already holds lock")
+        if self.cfg.trading and getattr(self.cfg,"margin_mode","isolated")=="portfolio":
+            # Portfolio risk is account-wide, so BTC and ETH demo lanes MUST
+            # never independently send orders on the same demo account.
+            # With a common shared/state/demo parent only ONE can run.
+            global_lock_path=APP_DIR/"state"/self.cfg.mode/"portfolio_account_runner.lock"
+            global_lock_path.parent.mkdir(parents=True,exist_ok=True)
+            global_lock=open(global_lock_path,"w")
+            try:fcntl.flock(global_lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise RuntimeError("Portfolio account already has an active strategy runner")
         if self.is_halted():raise RuntimeError("Halted state persisted; inspect and reset manually")
         if self.db.unresolved():
             self.halt("Unresolved order intents; manual reconciliation required")

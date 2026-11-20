@@ -4,6 +4,7 @@ on:
     branches:
       - main
       - feature/migrate-trading-app-github-actions-vps
+      - feature/demo-portfolio-margin-eth-fixed020
   pull_request:
     branches: [main]
   workflow_dispatch:

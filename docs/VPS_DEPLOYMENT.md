@@ -176,69 +176,115 @@ journalctl --user -u delta-algo-demo@BTC_futures -f
 
 Paper wallets and SQLite records stay in shared/state across code updates. Testnet option feeds may have missing quotes, so some option entries will be skipped rather than fabricated.
 
-## 8. Enable FUTURES DEMO orders later (BTC first)
+## 8. Enable Portfolio Margin FUTURES DEMO orders (after read-only verification)
 
-First inspect Delta Exchange India DEMO web UI: BTCUSD perpetual, **Isolated** margin, **100x** if offered, auto-margin top-up DISABLED at account/position level, no current position or pending order. Create restricted testnet trading keys, ideally IP-allowlisted to your Oracle VPS outbound IP.
+This application supports **DEMO ONLY** and **one exchange-writing portfolio
+futures strategy at a time** on the same account. Portfolio is an account-level
+margin mode; BTC and ETH share all account collateral. It is NOT Isolated $10
+position risk, and `LEVERAGE=100` is used as the position-notional **sizing ceiling**,
+not an exchange Portfolio Margin leverage selection. Actual risk margin depends
+on the entire account and exchange risk parameters.
 
-On VPS edit private shared config:
+In the Delta Demo UI, change the *account* to Portfolio Margin. Delta requires
+all open positions/orders to be cleared first; verify the account and ensure no
+unmanaged positions, stops or orders are present.
+
+On the VPS, edit the persistent private account configuration:
 
 ~~~bash
 nano ~/delta-algo-demo/shared/.env
 chmod 600 ~/delta-algo-demo/shared/.env
 ~~~
 
-Set/confirm:
+Keep the demo credentials only on VPS, then set:
 
 ~~~dotenv
 MODE=demo
 DELTA_DEMO_API_KEY=YOUR_DEMO_API_KEY
 DELTA_DEMO_API_SECRET=YOUR_DEMO_API_SECRET
+MARGIN_MODE=portfolio
+# Start false until exchange has been checked with read-only doctor.
+PORTFOLIO_MARGIN_CONFIRMED=false
 PORTFOLIO_BUDGET_USD=100
 MARGIN_PER_TRADE_USD=10
 LEVERAGE=100
-ISOLATED_MARGIN_CONFIRMED=true
+# Unverified PM margin-shock sizing assumption; NOT a verified Delta value.
+PORTFOLIO_RISK_SHOCK_PCT=1.0
 PRELIQ_STOP_ENABLED=true
 PRELIQ_BTC_BUFFER_POINTS=1
-PRELIQ_BTC_REFERENCE_PRICE=80000
+ETH_PRELIQ_BUFFER_USD=0.20
+POLL_SECONDS=3
+MAX_MARK_STALENESS_SECONDS=15
 ~~~
 
-Then stop BTC paper (after recording/closing its virtual position) and edit only its futures lane file:
+Delete stale `DAILY_LOSS_LIMIT_USD`, `MAX_TRADES_PER_DAY`,
+`HALT_AFTER_LIQUIDATION` and `MIN_LIQUIDATION_BUFFER_PCT` lines. The
+new code ignores these: it runs strategy entries without those extra caps,
+but never suppresses operational failure/reconciliation safeguards.
 
-~~~bash
-systemctl --user stop delta-algo-demo@BTC_futures
-nano ~/delta-algo-demo/shared/lane-env/BTC_futures.env
-~~~
-
-Change to:
-
-~~~dotenv
-MODE=demo
-ASSET=BTC
-MARKET=futures
-TRADING_ENABLED=true
-FUTURES_PAPER_ENABLED=false
-STATE_DIR=/home/ubuntu/delta-algo-demo/shared/state/demo/BTC_futures_exchange
-~~~
-
-Use your real home directory if not /home/ubuntu. Read-only check:
+First run READ-ONLY verification (no exchange orders):
 
 ~~~bash
 cd ~/delta-algo-demo/current/vps-btc-ema-st
-MODE=demo ASSET=BTC MARKET=futures TRADING_ENABLED=true STATE_DIR=/home/ubuntu/delta-algo-demo/shared/state/demo/BTC_futures_exchange .venv/bin/python app.py doctor
+MODE=demo ASSET=ETH MARKET=futures TRADING_ENABLED=false .venv/bin/python app.py doctor
+MODE=demo ASSET=BTC MARKET=futures TRADING_ENABLED=false .venv/bin/python app.py doctor
 ~~~
 
-Doctor DOES NOT automatically prove isolated/auto-add mode; independently verify in the Delta demo UI. Then supervise a first demo trade:
+Doctor must display `EXCHANGE CONFIRMED MARGIN MODE portfolio`.
+If Delta rejects the read-only account-mode query or returns a different
+mode, **do not enable exchange orders**. The authenticated account-mode
+check requires /v2/users/trading_preferences and /v2/sub_accounts; some
+subaccount keys may not expose both endpoints, in which case the app refuses
+orders rather than guessing. Doctor does not prove true available risk margin,
+slippage or a guaranteed liquidation buffer.
+
+After verification only, set `PORTFOLIO_MARGIN_CONFIRMED=true` in
+`shared/.env` and choose **ONE** demo futures lane. Example ETH:
 
 ~~~bash
-systemctl --user start delta-algo-demo@BTC_futures
-journalctl --user -u delta-algo-demo@BTC_futures -f
+systemctl --user stop delta-algo-demo@BTC_futures delta-algo-demo@ETH_futures
+nano ~/delta-algo-demo/shared/lane-env/ETH_futures.env
 ~~~
 
-Check actual order and fill, initial reduce-only mark stop, reported liquidation price, entry margin, stop edit, final fill and fees in the exchange UI. The BTC $1 before-liquidation emergency stop is not guaranteed to fill before liquidation at 100x.
+~~~dotenv
+MODE=demo
+ASSET=ETH
+MARKET=futures
+TRADING_ENABLED=true
+FUTURES_PAPER_ENABLED=false
+STATE_DIR=/home/ubuntu/delta-algo-demo/shared/state/demo/ETH_futures_exchange
+~~~
 
-For ETH, repeat after verifying ETHUSD Isolated / auto-top-up OFF, using ETH_futures.env, ASSET=ETH, and separate STATE_DIR=/home/ubuntu/delta-algo-demo/shared/state/demo/ETH_futures_exchange. BTC and ETH use shared account equity if both use the same demo API credentials.
+On the same account, **do not run both BTC and ETH demo-exchange workers**.
+A shared systemd process lock rejects a second portfolio order-writing worker
+and exchange-wide exposure checks reject any unrelated position/order.
+Options paper lanes may continue separately.
 
-Options remain PAPER-only and can never send real/demo options orders in this repo.
+When the exchange is confirmed flat and native protective order behavior is
+understood, manually start only the chosen lane and supervise the first trade:
+
+~~~bash
+systemctl --user start delta-algo-demo@ETH_futures
+journalctl --user -u delta-algo-demo@ETH_futures -f
+~~~
+
+For BTC choose BTC_futures.env and its dedicated exchange state instead.
+Do not reuse futures-paper SQLite state as exchange-order state.
+
+**Critical stop limitation:** ETH $0.20 and BTC $1 are added to a synthetic
+Portfolio Margin *account maintenance threshold*, not a Delta-reported
+individual position liquidation price. The ATR/Supertrend/trailing strategy
+remains primary; the $0.20 may make no difference when the ATR stop is tighter.
+The proxy assumes a single futures position and a configurable ETH/BTC risk
+shock. It cannot guarantee liquidation prevention. Stop fills, funding,
+slippage, mark prices and actual exchange margin require DEMO observation.
+The implementation is not yet end-to-end exchange-verified.
+
+Isolated remains an optional `MARGIN_MODE=isolated` code path, requiring
+`ISOLATED_MARGIN_CONFIRMED=true`; it uses Delta's reported liquidation
+price and can set contract leverage independently.
+
+Options remain quote-based PAPER only.
 
 ## 9. Safe updates and rollback
 
@@ -255,7 +301,7 @@ For rollback, all bots must be stopped and exchange states safely handled. Point
 
 ## Important limitations
 
-- GitHub Actions does not open Oracle firewall, add API credentials or prove isolated mode. The server must be accessible from the Actions runner and the VPS user needs user-systemd linger enabled.
+- GitHub Actions does not open Oracle firewall or add API credentials; Portfolio Margin is verified by read-only Delta account queries before any exchange order. The server must be accessible from the Actions runner and the VPS user needs user-systemd linger enabled.
 - Real/demo exchange orders can remain open even if the bot is stopped. Avoid deploying while any bot still manages an open position.
 - The demo order adapter has passed offline tests but has NOT been verified end-to-end against Delta demo. Safeguards such as native stop acceptance and fee reconciliation need supervised validation.
 - The app hard-blocks MODE=live. Historical futures summary reports were copied, not the 1-minute archive. Options have forward quote paper only, no historical options backtest.
