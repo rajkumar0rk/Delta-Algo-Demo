@@ -146,7 +146,35 @@ EOF
     mv -f "$order_tmp" "$order"
     echo "CONFIGURED $asset: 15m PAPER ($paper) + 1h DEMO ORDER-ENABLED ($order)"
 done
-echo "SUCCESS: four lane files configured, all services remain STOPPED."
+
+# Existing *_options.env files may have TRADING_ENABLED=true from older
+# setup experiments. Options always run QUOTE-BASED PAPER and Config.read()
+# intentionally rejects options exchange orders. Preserve their STATE_DIR,
+# custom quote limits and paper trade journal; update only the five required
+# mode/ownership keys. Do not print or remove any private values.
+for asset in BTC ETH; do
+    file="$LANES/${asset}_options.env"
+    if [[ -f "$file" ]]; then
+        cp -p "$file" "$file.backup-$stamp"
+    fi
+    tmp="$(mktemp "$LANES/.${asset}_options.env.tmp.XXXXXX")"
+    if [[ -f "$file" ]]; then
+        grep -Ev '^[[:space:]]*(MODE|ASSET|MARKET|TRADING_ENABLED|FUTURES_PAPER_ENABLED)[[:space:]]*=' "$file" > "$tmp" || true
+    fi
+    cat >> "$tmp" <<EOF
+
+# Options are always quote-based PAPER; never exchange order-writing.
+MODE=demo
+ASSET=$asset
+MARKET=options
+TRADING_ENABLED=false
+FUTURES_PAPER_ENABLED=true
+EOF
+    chmod 600 "$tmp"
+    mv -f "$tmp" "$file"
+    echo "CONFIGURED $asset OPTIONS: read-only quote-based paper, existing state/settings preserved"
+done
+echo "SUCCESS: six lane files configured, all services remain STOPPED."
 echo "Run doctor/status and inspect native exchange orders before manually starting."
 echo "15m paper units: delta-algo-demo@BTC_futures_paper15m and @ETH_futures_paper15m"
 echo "1h order units: delta-algo-demo@BTC_futures and @ETH_futures"
