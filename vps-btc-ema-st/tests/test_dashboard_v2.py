@@ -206,7 +206,21 @@ def test_html_has_all_tabs_and_no_trade_buttons():
     for page in ("view-overview","view-strategies","view-ledger",
                  "view-performance","view-health"):
         assert page in html
-    assert 'fetch("/api/dashboard"' in html
+    assert '<script src="/dashboard.js" defer></script>' in html
+    assert '<script>' not in html
+    assert 'fetch("/api/dashboard"' in dash.UI_SCRIPT.read_text()
+    assert "script-src 'self';" in dash.home().headers["content-security-policy"]
+    assert "'unsafe-inline'" not in dash.home().headers["content-security-policy"].split("script-src ",1)[1].split(";",1)[0]
     assert 'ORDER WRITES' not in html or "READ ONLY" in html
     assert '/api/place' not in html and '/api/cancel' not in html
     assert dash.health()["read_only"] is True
+
+def test_dashboard_script_is_same_origin_with_no_cached_inline_code():
+    assert dash.UI_SCRIPT.is_file()
+    assert dash.client_script().media_type=="text/javascript"
+    source=dash.UI_SCRIPT.read_text()
+    assert 'document.documentElement.dataset.dashboardJs="ready"' in source
+    assert '$("boot-warning").classList.remove("visible")' in source
+    assert 'document.querySelectorAll("[data-nav]")' in source
+    assert 'refresh();setInterval(refresh,5000)' in source
+    assert 'fetch("/api/dashboard"' in source
