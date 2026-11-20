@@ -51,6 +51,11 @@ class Config:
     expected_exchange_account_id:str=""
     manual_main_account_id:str=""
     shared_account_1h_demo_ack:bool=False
+    options_timeframe:str="15m"
+
+    @property
+    def options_bar_seconds(self):
+        return 3600 if self.options_timeframe=="1h" else 900
 
     @property
     def futures_bar_seconds(self):
@@ -130,6 +135,9 @@ class Config:
         expected_id=os.getenv("EXPECTED_DELTA_ACCOUNT_ID","").strip()
         manual_id=os.getenv("MAIN_MANUAL_DELTA_ACCOUNT_ID","").strip()
         shared_ack=flag("SHARED_ACCOUNT_1H_DEMO_ACK",False)
+        options_timeframe=os.getenv("OPTIONS_TIMEFRAME","15m").strip().lower()
+        if options_timeframe not in ("15m","1h"):
+            raise ValueError("OPTIONS_TIMEFRAME must be 15m or 1h")
         if expected_id and (not expected_id.isdigit() or int(expected_id)<=0):
             raise ValueError("EXPECTED_DELTA_ACCOUNT_ID must be a positive exchange user id")
         if manual_id and (not manual_id.isdigit() or int(manual_id)<=0):
@@ -180,4 +188,4 @@ class Config:
                    flag("FUTURES_PAPER_ENABLED",True),
                    flag("PRELIQ_STOP_ENABLED",True),preliq_btc_points,preliq_reference_btc_price,
                    eth_preliq_buffer_usd,margin_mode,portfolio_shock_pct,strategy_profile,
-                   instance,dedicated,expected_id,manual_id,shared_ack)
+                   instance,dedicated,expected_id,manual_id,shared_ack,options_timeframe)
