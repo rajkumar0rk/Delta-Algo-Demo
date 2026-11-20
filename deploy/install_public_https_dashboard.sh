@@ -29,11 +29,23 @@ if ! command -v openssl >/dev/null; then echo "openssl required"; exit 2; fi
 metadata="$(curl -fsS --max-time 5 -H 'Authorization: Bearer Oracle' \
     http://169.254.169.254/opc/v2/vnics/ 2>/dev/null || true)"
 if [[ -n "$metadata" ]]; then
-  printf '%s' "$metadata" | python3 - "$IP" <<'PY'
-PY
+    # Oracle metadata often provides the authoritative public IP despite a
+    # private interface IP inside the VM. Refuse a mismatched target address.
+    observed="$(python3 -c '
+import json,sys
+try:
+    data=json.load(sys.stdin)
+    print(" ".join(str(x["publicIp"]) for x in data
+          if isinstance(x,dict) and x.get("publicIp")))
+except (ValueError,TypeError): print("")
+' <<< "$metadata")"
+    if [[ -n "$observed" && " $observed " != *" $IP "* ]]; then
+        echo "VPS public-IP mismatch: refusing to issue a certificate for another host"
+        exit 3
+    fi
 fi
-# Metadata is optional because Oracle IMDS availability depends on image policy.
-# Explicit host and address in the deployment workflow are the source of truth.
+# If OCI metadata is unavailable, the GitHub deployment SSH target and
+# explicit public IPv4 supplied by the user remain authoritative.
 
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
