@@ -13,6 +13,7 @@ from signals import BAR_SECONDS,closed_bars,signal,indicators,quantize_stop,size
 from preliq import (pre_liq_buffer,pre_liq_stop,effective_stop,
                     reported_liquidation,estimate_liquidation,stop_crossed)
 from portfolio_margin import portfolio_synthetic_stop,portfolio_size_contracts
+from config import APP_DIR
 
 def oid(prefix):
     # <=32 chars and unique among open orders.
@@ -565,7 +566,7 @@ class Bot:
             # Portfolio risk is account-wide, so BTC and ETH demo lanes MUST
             # never independently send orders on the same demo account.
             # With a common shared/state/demo parent only ONE can run.
-            global_lock_path=self.cfg.state_dir.parent/"portfolio_account_runner.lock"
+            global_lock_path=APP_DIR/"state"/self.cfg.mode/"portfolio_account_runner.lock"
             global_lock_path.parent.mkdir(parents=True,exist_ok=True)
             global_lock=open(global_lock_path,"w")
             try:fcntl.flock(global_lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
