@@ -3,12 +3,9 @@
 Source: BTC-Analysis/scripts/replay_btc_ema_st_screenshot.py : indicators()
 The live candle is never used; no intrabar entry or lookahead.
 """
-import sys,time,math
-from pathlib import Path
+import time,math
 import pandas as pd
-ROOT=Path(__file__).resolve().parent.parent
-if str(ROOT/"scripts") not in sys.path:sys.path.insert(0,str(ROOT/"scripts"))
-from replay_btc_ema_st_screenshot import indicators
+from indicators import indicators
 
 BAR_SECONDS=900
 def closed_bars(raw,now=None):
