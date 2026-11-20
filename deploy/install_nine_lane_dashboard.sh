@@ -29,10 +29,10 @@ if ! flock -n 9; then
     preview_holder=()
     other_holders=()
     for pid in $(fuser "$LOCK" 2>/dev/null || true); do
-        [[ "$pid" == "$" ]] && continue
+        [[ "$pid" == "${BASHPID}" ]] && continue
         [[ "$pid" =~ ^[0-9]+$ ]] || continue
         [[ -r "/proc/$pid/cmdline" ]] || continue
-        cmd="$(tr '\\0' ' ' < "/proc/$pid/cmdline")"
+        cmd="$(tr '\0' ' ' < "/proc/$pid/cmdline")"
         if [[ "$cmd" == *"/releases/"* && "$cmd" == *"dashboard_v2:app"* \
            && "$cmd" == *"--host 127.0.0.1"* && "$cmd" == *"--port 8766"* ]]; then
             preview_holder+=("$pid")
@@ -63,7 +63,7 @@ if ! flock -n 9; then
     done
     # Revalidate the exact process signature before signalling.
     [[ -r "/proc/$orphan/cmdline" ]] || exit 2
-    latest_cmd="$(tr '\\0' ' ' < "/proc/$orphan/cmdline")"
+    latest_cmd="$(tr '\0' ' ' < "/proc/$orphan/cmdline")"
     [[ "$latest_cmd" == *"dashboard_v2:app"* && "$latest_cmd" == *"--port 8766"* \
         && "$latest_cmd" == *"--host 127.0.0.1"* ]] || exit 2
     echo "RECOVER_ABANDONED_DASHBOARD_PREVIEW pid=$orphan port=8766; no bot affected"
