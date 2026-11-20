@@ -1,0 +1,127 @@
+name: Read-only audit ETH PUT 1750 option paper entry Nov20
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/audit-eth-put-1750-entry-20261120.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: eth-put-entry-audit-readonly
+  cancel-in-progress: false
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - name: Read option BUY event and signal candle for the exact contract (no writes)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for v in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS"; do
+            [[ -n "$v" ]] || { echo "Missing VPS access secret"; exit 2; }
+          done
+          PORT="${VPS_PORT:-22}"
+          [[ "$PORT" =~ ^[0-9]+$ ]] || exit 2
+          umask 077
+          printf '%s\n' "$VPS_SSH_KEY" > "$RUNNER_TEMP/entry.key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$RUNNER_TEMP/entry.known"
+          chmod 600 "$RUNNER_TEMP/entry.key" "$RUNNER_TEMP/entry.known"
+          trap 'rm -f "$RUNNER_TEMP/entry.key" "$RUNNER_TEMP/entry.known"' EXIT
+          ssh -i "$RUNNER_TEMP/entry.key" -p "$PORT" \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/entry.known" \
+            -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 \
+            "$VPS_USER@$VPS_HOST" bash -s <<'REMOTE'
+          set -Eeuo pipefail
+          ROOT="$HOME/delta-algo-demo"
+          APP="$ROOT/current/vps-btc-ema-st"
+          [[ -x "$APP/.venv/bin/python" ]] || exit 2
+          cd "$APP"
+          "$APP/.venv/bin/python" - "$ROOT/shared/state/demo" <<'PY'
+          import sys,json,sqlite3
+          from pathlib import Path
+          from datetime import datetime,timedelta,timezone
+          from types import SimpleNamespace
+          state=Path(sys.argv[1])
+          IST=timezone(timedelta(hours=5,minutes=30))
+          contract="P-ETH-1750-041226"
+          found=[]
+          for lane,tf in [("ETH_options","15m"),("ETH_options_1h","1h")]:
+              f=state/lane/"bot.sqlite3"
+              print("CHECK_LANE",lane,"journal_exists",f.is_file(),flush=True)
+              if not f.is_file():continue
+              with sqlite3.connect(f.as_uri()+"?mode=ro",uri=True,timeout=6) as cx:
+                  cx.row_factory=sqlite3.Row
+                  cx.execute("PRAGMA query_only=ON")
+                  for row in cx.execute("SELECT id,trade_json FROM paper_trades WHERE option_symbol=? ORDER BY id DESC LIMIT 8",(contract,)):
+                      trade=json.loads(row["trade_json"])
+                      if not str(trade.get("closed_at_utc","")).startswith("2026-11-20"):continue
+                      keys=("symbol","asset","side","option_type","contracts","strike","entry_time_utc",
+                            "closed_at_utc","underlying_entry_mark","underlying_exit_mark","signal_bar_ts",
+                            "option_buy_ask","option_exit_bid","entry_premium_usd","exit_value_usd",
+                            "gross_pnl_usd","commissions_usd","gst_usd","net_pnl_usd","reason")
+                      print("MATCHED_TRADE",lane,json.dumps({k:trade.get(k) for k in keys if k in trade},sort_keys=True),flush=True)
+                      found.append((lane,tf,trade))
+                  for row in cx.execute("SELECT time_utc,kind,data_json FROM events WHERE kind IN ('paper_option_buy','paper_option_sell','underlying_signal') ORDER BY id DESC LIMIT 80"):
+                      e=json.loads(row["data_json"])
+                      if row["kind"] in ("paper_option_buy","paper_option_sell") and e.get("symbol")!=contract:continue
+                      if row["kind"]=="underlying_signal" and e.get("side")!="sell":continue
+                      keys=("symbol","asset","market","side","bar_ts","signal_close",
+                            "atr14","atr_ratio","volume_ratio","stop_distance_points",
+                            "lots","ask","bid","premium_usd","fee_usd","gst_usd",
+                            "underlying_mark","underlying_signal_bar","reason","net_usd")
+                      print("SAVED_ENTRY_OR_SIGNAL_EVENT",lane,row["time_utc"],row["kind"],
+                            json.dumps({k:e[k] for k in keys if k in e},sort_keys=True),flush=True)
+                  if found and any(rec[0]==lane for rec in found):
+                      ids=[row["product_id"] for row in cx.execute(
+                          "SELECT product_id FROM option_quote_samples ORDER BY minute_utc DESC LIMIT 30")]
+                      print("QUOTE_SAMPLE_COUNT",lane,cx.execute(
+                          "SELECT COUNT(*) FROM option_quote_samples").fetchone()[0],flush=True)
+          if not found:
+              print("NO_MATCHING_TRADE_IN_EITHER_OPTIONS_LANE",flush=True)
+              raise SystemExit(3)
+          from delta import Delta
+          from signals import closed_bars,signal
+          from indicators import indicators
+          api=Delta(SimpleNamespace(base_url="https://cdn-ind.testnet.deltaex.org",key="",secret=""))
+          for lane,tf,trade in found:
+              rawts=trade.get("signal_bar_ts")
+              if rawts is None:
+                  print("NO_STORED_SIGNAL_BAR",lane,flush=True);continue
+              ts=int(rawts);seconds=900 if tf=="15m" else 3600
+              signal_start=datetime.fromtimestamp(ts,IST)
+              print("ENTRY_CANDLE_WINDOW_IST",lane,tf,signal_start.isoformat(),
+                    datetime.fromtimestamp(ts+seconds,IST).isoformat(),flush=True)
+              print("SAVED_ENTRY_TIME_IST",lane,datetime.fromisoformat(trade["entry_time_utc"]).astimezone(IST).isoformat(),flush=True)
+              try:
+                  raw=api.candles(ts-230*seconds,ts+seconds+1,symbol="ETHUSD",resolution=tf)
+                  frame=closed_bars(raw,now=ts+seconds+10,bar_seconds=seconds)
+                  ind=indicators(frame);last=ind.iloc[-1];prior=ind.iloc[-2]
+                  keys=("open","high","low","close","ema","st","dir",
+                        "atr14","atr_ratio","volume_ratio")
+                  print("REPLAYED_ENTRY_CANDLE",lane,json.dumps({
+                      k:float(last[k]) for k in keys},sort_keys=True),flush=True)
+                  print("REPLAYED_PRIOR_DIRECTION",lane,int(prior["dir"]),flush=True)
+                  actual=signal(frame,asset="ETH",profile="legacy_15m" if tf=="15m" else "ema20_st_1h_100_50")
+                  print("REPLAYED_ETH_SIGNAL",lane,json.dumps(actual,sort_keys=True),flush=True)
+                  checks={
+                      "supertrend_bearish_current_and_previous":int(prior["dir"])==int(last["dir"])==1,
+                      "signal_high_touches_ema20":float(last["high"])>=float(last["ema"]),
+                      "signal_close_below_ema20":float(last["close"])<float(last["ema"]),
+                      "ATR_ratio_filter_applicable":tf=="15m",
+                      "ATR_ratio_ge_1":float(last["atr_ratio"])>=1.0,
+                      "volume_ratio_ge_1_5":float(last["volume_ratio"])>=1.5,
+                  }
+                  print("ENTRY_CHECKS",lane,json.dumps(checks,sort_keys=True),flush=True)
+              except Exception as exc:
+                  print("CANDLE_REPLAY_UNAVAILABLE",lane,type(exc).__name__,str(exc)[:180],flush=True)
+          print("READ_ONLY_AUDIT_COMPLETE; NO ORDERS OR STATE MUTATIONS",flush=True)
+          PY
+          REMOTE
