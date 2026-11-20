@@ -6,7 +6,7 @@ const PAGE_SIZE=35;
 const tz={timeZone:"Asia/Kolkata",year:"numeric",month:"short",day:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false};
 const money=(n,dec=2)=>n===null||n===undefined||n===""||!Number.isFinite(Number(n))?"—":(Number(n)<0?"−$":"$")+Math.abs(Number(n)).toLocaleString("en-US",{minimumFractionDigits:dec,maximumFractionDigits:dec});
 const number=(n,dec=0)=>n===null||n===undefined||!Number.isFinite(Number(n))?"—":Number(n).toLocaleString("en-US",{minimumFractionDigits:dec,maximumFractionDigits:dec});
-const percent=n===null||n===undefined||!Number.isFinite(Number(n))?"—":Number(n).toFixed(2)+"%";
+const percent=n=>n===null||n===undefined||!Number.isFinite(Number(n))?"—":Number(n).toFixed(2)+"%";
 const timefmt=s=>{if(!s)return "—";let d=new Date(s);return Number.isNaN(d.getTime())?"—":d.toLocaleString("en-IN",tz)+" IST"};
 const ago=n=>n===null||n===undefined||!Number.isFinite(Number(n))?"No heartbeat":Number(n).toFixed(1)+"s ago";
 const lower=(s)=>String(s||"").replaceAll("_"," ").toLowerCase();
