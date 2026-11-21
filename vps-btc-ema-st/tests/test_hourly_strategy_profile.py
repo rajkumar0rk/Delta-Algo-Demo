@@ -301,3 +301,71 @@ def test_shared_account_different_key_same_account_refused_by_lock_design(tmp_pa
     bot._verified_account_id="919"
     assert expected==f"account_{bot._verified_account_id}_{cfg.symbol.lower()}_runner.lock"
     bot.db.close()
+
+
+def test_supertrend_reversal_submits_normal_exit_not_permanent_halt(tmp_path):
+    """A 1H flip must close once and resume after confirmed flat; no duplicate orders."""
+    cfg=SimpleNamespace(asset="BTC",market="futures",mode="demo",trading=True,
+        state_dir=tmp_path,symbol="BTCUSD",
+        base_url="https://cdn-ind.testnet.deltaex.org",
+        key="TEST_ONLY",secret="TEST_ONLY",futures_strategy_profile=PROFILE)
+    b=Bot(cfg)
+    b.pid=1
+    active={"side":"sell","size":-17,"entry":58169.,
+            "initial_stop":59868.,"stop_id":None}
+    b.db.set("active",active)
+    sent=[]
+    b.place=lambda action,payload:sent.append((action,payload))
+    b.strategy_close(active,"opposite_supertrend_flip")
+    assert b.db.get("halted") is None
+    assert b.db.get("exit_pending")["reason"]=="opposite_supertrend_flip"
+    assert len(sent)==1
+    assert sent[0][0]=="reduce_only_close"
+    assert sent[0][1]["reduce_only"] is True
+    assert sent[0][1]["side"]=="buy" and sent[0][1]["size"]==17
+    b.strategy_close(active,"opposite_supertrend_flip")
+    assert len(sent)==1
+    b.exchange_position=lambda:{"size":0}
+    b.matching_orders=lambda:[]
+    b.reconcile(mark=58785.)
+    assert b.db.get("active") is None
+    assert b.db.get("exit_pending") is None
+    assert b.db.get("halted") is None
+    b.db.close()
+
+
+def test_supertrend_flip_on_bar_uses_strategy_close(tmp_path,monkeypatch):
+    import bot as bot_module
+    cfg=SimpleNamespace(asset="BTC",market="futures",mode="demo",trading=True,
+        state_dir=tmp_path,symbol="BTCUSD",
+        base_url="https://cdn-ind.testnet.deltaex.org",
+        key="TEST_ONLY",secret="TEST_ONLY",futures_strategy_profile=PROFILE)
+    b=Bot(cfg)
+    b.db.set("processed_bar",1)
+    active={"side":"sell","size":-17}
+    b.db.set("active",active)
+    monkeypatch.setattr(bot_module,"indicators",
+                        lambda frame:pd.DataFrame({"dir":[1,-1]}))
+    seen=[]
+    b.strategy_close=lambda state,reason:seen.append((state,reason))
+    b.emergency_close=lambda *args:pytest.fail("Normal flip invoked emergency close")
+    frame=pd.DataFrame({"close":[1.,2.]},
+        index=pd.date_range("2026-11-21T12:00:00Z",periods=2,freq="h"))
+    b.on_bar(frame,2.,2.)
+    assert seen==[(active,"opposite_supertrend_flip")]
+    b.db.close()
+
+
+def test_stale_strategy_exit_halts_instead_of_retrying(tmp_path):
+    cfg=SimpleNamespace(asset="BTC",market="futures",mode="demo",trading=True,
+        state_dir=tmp_path,symbol="BTCUSD",
+        base_url="https://cdn-ind.testnet.deltaex.org",
+        key="TEST_ONLY",secret="TEST_ONLY",futures_strategy_profile=PROFILE)
+    b=Bot(cfg)
+    b.db.set("active",{"side":"buy","size":10})
+    b.db.set("exit_pending",{"reason":"opposite_supertrend_flip","time":1.0})
+    b.exchange_position=lambda:{"size":10}
+    with pytest.raises(RuntimeError,match="Exit submitted but exchange position not confirmed flat"):
+        b.reconcile(mark=58785.)
+    assert "not confirmed flat" in b.db.get("halted")
+    b.db.close()
