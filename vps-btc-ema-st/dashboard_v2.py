@@ -26,6 +26,8 @@ STATE_ROOT=(APP_DIR/"state").resolve()/"demo"
 ENV_ROOT=(APP_DIR/"lane-env").resolve()
 UI_FILE=APP_DIR/"dashboard_v2.html"
 UI_SCRIPT=APP_DIR/"dashboard_v2.js"
+V3_UI_SCRIPT=APP_DIR/"dashboard_v3.js"
+V3_STYLES=APP_DIR/"dashboard_v3.css"
 
 app=FastAPI(title="Delta Demo · Nine-Strategy Operations",docs_url=None,
             redoc_url=None,openapi_url=None)
@@ -237,6 +239,24 @@ def _read_lane(lane,units,now):
         result["exit_pending"]=bool(_get(conn,"exit_pending") or _get(conn,"paper_exit_pending"))
         position=_get(conn,"active") if lane.mode=="futures_order" else _get(conn,"paper_position")
         result["position"]=_only(position,VISIBLE_POSITION_FIELDS)
+        # Mark-to-market GROSS estimate only with fresh journaled mark data.
+        # It is not independently verified exchange unrealized P&L.
+        result["unrealized_gross_mark_estimate_usd"]=None
+        if lane.mode=="futures_order" and isinstance(position,dict):
+            contract=(_get(conn,"product") or {}).get("contract_value")
+            tick=_get(conn,"ticker") or {}
+            try:
+                qty=float(position["size"])
+                entry=float(position.get("entry",position.get("entry_price")))
+                mark=float(tick["mark"])
+                tick_time=float(tick["ts"])
+                cv=float(contract)
+                if (all(math.isfinite(n) for n in (qty,entry,mark,tick_time,cv))
+                        and cv>0 and entry>0 and mark>0 and -8<=now-tick_time<=12):
+                    result["unrealized_gross_mark_estimate_usd"]=round(
+                        (mark-entry)*qty*cv,4)
+            except (TypeError,ValueError,KeyError,OverflowError):
+                pass
         events=_rows(conn,"SELECT time_utc,level,kind FROM events ORDER BY id DESC LIMIT 30")
         result["last_event"]=events[0] if events else None
         result["alerts_recent"]=sum(x.get("level") in ("ERROR","WARN") for x in events)
@@ -529,6 +549,22 @@ def client_script():
         "X-Content-Type-Options":"nosniff",
         "Cross-Origin-Resource-Policy":"same-origin",
     })
+
+@app.get("/dashboard-v3.js")
+def client_v3_script():
+    return FileResponse(V3_UI_SCRIPT,media_type="text/javascript",headers={
+        "Cache-Control":"no-store","X-Content-Type-Options":"nosniff",
+        "Cross-Origin-Resource-Policy":"same-origin",
+    })
+
+
+@app.get("/dashboard-v3.css")
+def client_v3_styles():
+    return FileResponse(V3_STYLES,media_type="text/css",headers={
+        "Cache-Control":"no-store","X-Content-Type-Options":"nosniff",
+        "Cross-Origin-Resource-Policy":"same-origin",
+    })
+
 
 @app.get("/",response_class=HTMLResponse)
 def home():
