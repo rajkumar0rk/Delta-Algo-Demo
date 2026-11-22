@@ -1,0 +1,53 @@
+name: Guarded ETH 1H Demo service restart (leave manual order untouched)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/start-eth-1h-manual-limit-20261122.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: delta-algo-demo-eth-1h-guarded-start
+  cancel-in-progress: false
+
+jobs:
+  guarded-eth-start:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate guarded ETH-only restart script
+        run: |
+          set -Eeuo pipefail
+          bash -n deploy/start_eth_1h_with_manual_limit_20261122.sh
+          test "$(git hash-object vps-btc-ema-st/bot.py)" = "a6b8c68ed22e93e76af19a9df35d38919c987e8a"
+      - name: Start ETH only after live exchange and journal verification
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          for v in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS"; do
+            [[ -n "$v" ]] || { echo "VPS_SSH_CONFIG_UNAVAILABLE"; exit 2; }
+          done
+          PORT="${VPS_PORT:-22}"
+          [[ "$PORT" =~ ^[0-9]+$ ]] || exit 2
+          KEY="$RUNNER_TEMP/eth_guarded_start_key"
+          KNOWN="$RUNNER_TEMP/eth_guarded_start_hosts"
+          printf '%s\n' "$VPS_SSH_KEY" > "$KEY"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$KNOWN"
+          chmod 600 "$KEY" "$KNOWN"
+          trap 'rm -f "$KEY" "$KNOWN"' EXIT
+          SSHOPTS=(-i "$KEY" -p "$PORT" -o StrictHostKeyChecking=yes
+            -o "UserKnownHostsFile=$KNOWN" -o IdentitiesOnly=yes
+            -o BatchMode=yes -o ConnectTimeout=15)
+          ssh "${SSHOPTS[@]}" "$VPS_USER@$VPS_HOST" 'bash -s' \
+            < deploy/start_eth_1h_with_manual_limit_20261122.sh
