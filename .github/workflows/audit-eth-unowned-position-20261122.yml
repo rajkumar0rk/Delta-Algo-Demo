@@ -1,0 +1,45 @@
+name: Read-only ETH Demo 1H unowned position investigation
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/audit-eth-unowned-position-20261122.yml
+
+permissions:
+  contents: read
+
+jobs:
+  inspect-eth-without-changing-trading:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read-only incident audit
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          bash -n deploy/audit_eth_unowned_position_20261122.sh
+          for v in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS"; do
+            [[ -n "$v" ]] || { echo "Missing SSH connection"; exit 2; }
+          done
+          umask 077
+          PORT="${VPS_PORT:-22}"
+          [[ "$PORT" =~ ^[0-9]+$ ]] || exit 2
+          KEY="$RUNNER_TEMP/eth_audit_key"
+          KNOWN="$RUNNER_TEMP/eth_audit_known_hosts"
+          printf '%s\n' "$VPS_SSH_KEY" > "$KEY"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$KNOWN"
+          chmod 600 "$KEY" "$KNOWN"
+          trap 'rm -f "$KEY" "$KNOWN"' EXIT
+          SSHOPTS=(-i "$KEY" -p "$PORT" -o StrictHostKeyChecking=yes
+            -o "UserKnownHostsFile=$KNOWN" -o IdentitiesOnly=yes
+            -o BatchMode=yes -o ConnectTimeout=15)
+          ssh "${SSHOPTS[@]}" "$VPS_USER@$VPS_HOST" 'bash -s' \
+            < deploy/audit_eth_unowned_position_20261122.sh
