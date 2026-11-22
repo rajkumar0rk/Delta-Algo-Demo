@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - .github/workflows/audit-eth-unowned-position-20261122.yml
+      - deploy/audit_eth_unowned_position_20261122.sh
 
 permissions:
   contents: read
