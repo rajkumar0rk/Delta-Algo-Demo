@@ -1,0 +1,49 @@
+name: Guarded BTC 1H Demo recovery with active native stop
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/restart-btc-1h-after-stale-ticker-20261122.yml
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-btc-1h-stale-ticker-restart
+  cancel-in-progress: false
+jobs:
+  guarded-btc-restart:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate guarded recovery script
+        run: |
+          set -Eeuo pipefail
+          bash -n deploy/restart_btc_1h_after_stale_ticker_20261122.sh
+          test "$(git hash-object vps-btc-ema-st/bot.py)" = "a6b8c68ed22e93e76af19a9df35d38919c987e8a"
+      - name: Verify live BTC position and protective stop before restarting only BTC
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          for v in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS"; do
+            [[ -n "$v" ]] || { echo "VPS_SSH_UNAVAILABLE"; exit 2; }
+          done
+          PORT="${VPS_PORT:-22}"
+          [[ "$PORT" =~ ^[0-9]+$ ]] || exit 2
+          KEY="$RUNNER_TEMP/btc_stale_restart_key"
+          KNOWN="$RUNNER_TEMP/btc_stale_restart_hosts"
+          printf '%s\n' "$VPS_SSH_KEY" > "$KEY"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$KNOWN"
+          chmod 600 "$KEY" "$KNOWN"
+          trap 'rm -f "$KEY" "$KNOWN"' EXIT
+          SSHOPTS=(-i "$KEY" -p "$PORT" -o StrictHostKeyChecking=yes
+            -o "UserKnownHostsFile=$KNOWN" -o IdentitiesOnly=yes
+            -o BatchMode=yes -o ConnectTimeout=15)
+          ssh "${SSHOPTS[@]}" "$VPS_USER@$VPS_HOST" 'bash -s' \
+            < deploy/restart_btc_1h_after_stale_ticker_20261122.sh
