@@ -1,7 +1,7 @@
 /* Delta Demo client controls — served same-origin, never inline. */
 "use strict";
 const $=id=>document.getElementById(id);
-let model=null,selected="BTC_futures",view="overview",paused=false,historyOffset=0,historyKind="fills",historyCount=0,historyMore=false;
+let model=null,selected="BTC_futures",view="overview",paused=false,historyOffset=0,historyKind="round_trips",historyCount=0,historyMore=false;
 const PAGE_SIZE=35;
 const tz={timeZone:"Asia/Kolkata",year:"numeric",month:"short",day:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false};
 const money=(n,dec=2)=>n===null||n===undefined||n===""||!Number.isFinite(Number(n))?"—":(Number(n)<0?"−$":"$")+Math.abs(Number(n)).toLocaleString("en-US",{minimumFractionDigits:dec,maximumFractionDigits:dec});
@@ -144,9 +144,10 @@ function renderDetails(){
  $("detail-note").textContent=s.stats_note||"This dashboard never sends trading commands.";
 }
 function configureHistoryKind(){
- const s=lane(selected),el=$("ledger-kind"),wanted=s?.paper?"trades":"fills";
+ const s=lane(selected),el=$("ledger-kind"),wanted=s?.paper?"trades":"round_trips";
  el.replaceChildren();
- const opts=s?.paper?[["trades","Closed paper trades"],["events","Strategy events"]]:[["fills","Exchange fills"],["events","Strategy events"]];
+ const opts=s?.paper?[["trades","Closed paper trades"],["events","Strategy events"]]
+                   :[["round_trips","Completed exchange trades · Est. P&L"],["fills","Individual exchange fills"],["events","Strategy events"]];
  for(const [key,text] of opts){const o=node("option",text);o.value=key;el.append(o)}
  historyKind=wanted;el.value=wanted;historyOffset=0;
 }
@@ -155,7 +156,16 @@ function renderTable(headers,rows){
  headers.forEach(x=>tr.append(node("th",x)));h.append(tr);
  const b=clear("ledger-body");
  if(!rows.length){const r=node("tr"),td=node("td","No records found yet.","center-note");td.colSpan=headers.length;r.append(td);b.append(r);return}
- for(const row of rows){const r=node("tr");row.forEach((v,i)=>{const e=node("td",v??"—");if((headers[i]||"").includes("Net")){e.className=tone(Number(String(v).replace(/[^0-9.\-]/g,"")))}r.append(e)});b.append(r)}
+ for(const row of rows){
+  const r=node("tr");
+  row.forEach(v=>{
+   const styled=v&&typeof v==="object"&&Object.hasOwn(v,"text")?v:null;
+   const cell=node("td",styled?styled.text:v??"—");
+   if(styled&&Number.isFinite(Number(styled.numeric)))cell.className=tone(styled.numeric);
+   r.append(cell);
+  });
+  b.append(r);
+ }
 }
 async function loadHistory(){
  if(view!=="ledger")return;
@@ -172,17 +182,26 @@ async function loadHistory(){
   }else if(historyKind==="fills"){
    renderTable(["Timestamp (IST)","Side","Lots","Fill price","Commission","Liquidation charge","Type"],j.rows.map(x=>[
     timefmt(x.created_at),x.side,number(x.size,0),money(x.price),money(x.commission,4),money(x.liquidation_charge,4),x.fill_type]));
+  }else if(historyKind==="round_trips"){
+   renderTable(["Entry (IST)","Exit (IST)","Contract","Side","Lots","Avg entry","Avg exit","Gross P&L","Fees","Est. GST","Liq. charge","Est. net P&L"],j.rows.map(x=>[
+    timefmt(x.entry_time_utc),timefmt(x.closed_at_utc),s.asset+"USD",
+    x.side==="buy"?"LONG":"SHORT",number(x.contracts),money(x.entry_price),money(x.exit_price),
+    {text:money(x.gross_pnl_usd,4),numeric:x.gross_pnl_usd},
+    money(x.commissions_usd,4),money(x.gst_usd,4),money(x.liquidation_charges_usd,4),
+    {text:money(x.net_pnl_usd,4),numeric:x.net_pnl_usd}]));
   }else{
    renderTable(["Closed (IST)","Contract","Side","Lots","Entry / ask","Exit / bid","Net P&L","Fees","GST","Exit reason"],j.rows.map(x=>[
     timefmt(x.closed_at_utc),x.symbol,x.side?.toUpperCase(),number(x.contracts),
     money(x.entry_price??x.option_buy_ask),money(x.exit_price??x.option_exit_bid),
-    money(x.net_pnl_usd),money(x.commissions_usd,4),money(x.gst_usd,4),x.reason]));
+    {text:money(x.net_pnl_usd),numeric:x.net_pnl_usd},money(x.commissions_usd,4),money(x.gst_usd,4),x.reason]));
   }
-  $("ledger-count").textContent=number(j.total)+" "+(historyKind==="trades"?"closed trades":historyKind==="fills"?"exchange fills":"journal events");
+  $("ledger-count").textContent=number(j.total)+" "+(historyKind==="round_trips"?"completed exchange round trips":historyKind==="trades"?"closed paper trades":historyKind==="fills"?"exchange fills":"journal events");
   $("ledger-prev").disabled=historyOffset===0;$("ledger-next").disabled=!historyMore;
-  $("ledger-page").textContent=number(historyOffset+1)+"–"+number(Math.min(historyOffset+PAGE_SIZE,j.total))+" / "+number(j.total);
-  $("ledger-note").textContent=historyKind==="fills"
-    ?"Exchange fills are individual executions, not completed trade round trips. Fees are exchange-reported; GST and funding may require separate reconciliation."
+  $("ledger-page").textContent=(j.total?number(historyOffset+1):"0")+"–"+number(Math.min(historyOffset+PAGE_SIZE,j.total))+" / "+number(j.total);
+  $("ledger-note").textContent=historyKind==="round_trips"
+    ?"Instrument-level estimates reconstructed from authenticated BTCUSD/ETHUSD fills; same-symbol manual trades may be included, so these are not guaranteed bot-only results. Fees and liquidation charges are exchange-reported, GST is estimated at 18%. Funding, credits and transfers excluded. If fill history starts mid-position, earlier trades cannot be reconstructed; opening fees on still-open trades are not included."
+    :historyKind==="fills"
+    ?"Individual exchange executions, not completed trades. Commission is exchange-reported; GST and funding need separate reconciliation."
     :historyKind==="trades"
     ?"These are completed PAPER trades only. Ask-entry/bid-exit options and spread-sensitive futures quotes include modeled costs; no exchange order was placed for this ledger."
     :"Events are a redacted, read-only operational log; secrets and arbitrary event payloads are never displayed.";
