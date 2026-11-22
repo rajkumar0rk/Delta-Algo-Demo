@@ -18,6 +18,7 @@ import time
 from dotenv import dotenv_values
 from fastapi import FastAPI,HTTPException,Query
 from fastapi.responses import HTMLResponse,FileResponse,Response
+from exchange_trades import reconstruct_completed_round_trips
 
 APP_DIR=Path(__file__).resolve().parent
 STATE_ROOT=(APP_DIR/"state").resolve()/"demo"
@@ -350,10 +351,12 @@ def _require_lane(lane):
 def history(lane:str,kind:str="trades",limit:int=Query(50,ge=1,le=REPORT_LIMIT),
             offset:int=Query(0,ge=0,le=100000)):
     l=_require_lane(lane)
-    if kind not in ("trades","events","fills"):
+    if kind not in ("trades","events","fills","round_trips"):
         raise HTTPException(400,"Invalid history kind")
-    if (kind=="fills")!=(l.mode=="futures_order") and kind!="events":
-        raise HTTPException(400,"Use fills for exchange lane, trades for paper lane")
+    if kind in ("fills","round_trips") and l.mode!="futures_order":
+        raise HTTPException(400,"Exchange history is available only for order-writing lanes")
+    if kind=="trades" and l.mode=="futures_order":
+        raise HTTPException(400,"Use round_trips for exchange profit estimates")
     cfg,directory,error=_config(l)
     if error:raise HTTPException(409,"Strategy config invalid; cannot display history")
     try:conn=_readonly_db(directory)
@@ -377,6 +380,23 @@ def history(lane:str,kind:str="trades",limit:int=Query(50,ge=1,le=REPORT_LIMIT),
                        "liquidation_charge,fill_type FROM exchange_fills "
                        "ORDER BY created_at DESC LIMIT ? OFFSET ?",(limit,offset))
             out=[_clean(row) for row in rows]
+        elif kind=="round_trips":
+            # Match completed exchange inventory cycles in chronological order.
+            # No broker calls, state writes or bot attribution inference.
+            product=_get(conn,"product") or {}
+            value=product.get("contract_value")
+            if value is None:
+                raise HTTPException(409,"Verified contract value unavailable; cannot estimate trade profit")
+            records=_rows(conn,"SELECT created_at,fill_id,side,size,price,commission,"
+                         "liquidation_charge FROM exchange_fills "
+                         "ORDER BY created_at,fill_id")
+            try:
+                completed=reconstruct_completed_round_trips(records,value)
+            except (ValueError,TypeError,KeyError,ZeroDivisionError):
+                raise HTTPException(409,"Invalid exchange fill data; trade P&L cannot be reconstructed")
+            total=len(completed)
+            # Newest completed trade first; keep full-history matching before pagination.
+            out=[_clean(row) for row in reversed(completed)][offset:offset+limit]
         else:
             total=conn.execute("SELECT COUNT(*) FROM paper_trades").fetchone()[0]
             rows=_rows(conn,"SELECT closed_at_utc,trade_json FROM paper_trades "
