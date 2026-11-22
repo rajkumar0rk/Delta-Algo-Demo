@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - .github/workflows/start-eth-1h-manual-limit-20261122.yml
+      - deploy/start_eth_1h_with_manual_limit_20261122.sh
 
 permissions:
   contents: read
