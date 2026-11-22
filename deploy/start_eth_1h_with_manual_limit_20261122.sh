@@ -46,8 +46,10 @@ with sqlite3.connect(f"file:{dbpath}?mode=ro",uri=True,timeout=5) as db:
         row=db.execute("SELECT value FROM kv WHERE key=?",(k,)).fetchone()
         return json.loads(row[0]) if row else None
     halted=get("halted")
-    expected="Unexpected position; bot will not take ownership" if phase=="before" else None
-    need(halted==expected,"unexpected_halt_reason")
+    known_reasons=("Unexpected position; bot will not take ownership",
+                   "Exchange not flat/clean at new entry candle")
+    need(halted in known_reasons if phase=="before" else halted is None,
+         "unexpected_halt_reason")
     need(get("strategy_profile")=="ema20_st_1h_100_50","journal_profile_mismatch")
     need(not any(get(k) for k in ("active","pending","exit_pending")),"journal_position_or_exit_pending")
     unresolved=db.execute("SELECT COUNT(*) FROM intents WHERE status='submitted_or_unknown'").fetchone()[0]
@@ -67,6 +69,8 @@ pos=position_size(api.position(pid))
 orders=result_list(api.open_orders(pid))
 need(pos==0,"manual_eth_position_open")
 need(len(orders)<=1,"multiple_eth_orders")
+if halted=="Exchange not flat/clean at new entry candle":
+    need(len(orders)==0,"manual_order_still_present")
 if orders:
     o=orders[0]
     need(o.get("side")=="buy","unexpected_order_side")
