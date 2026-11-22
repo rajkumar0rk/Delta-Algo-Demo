@@ -378,18 +378,37 @@ class Bot:
         self.emit("WARN","standalone_stop_created",order_id=order["id"])
         return False
 
-    def emergency_close(self,active,reason):
-        if not self.cfg.trading:self.halt("Emergency close needed but trading disabled")
-        # Record durable intent first. Never submit a second close blindly.
+    def submit_reduce_only_close(self,active,reason,emergency):
+        """Send exactly one close; only actual emergencies persist a halt.
+
+        Normal strategy exits remain pending until the exchange confirms flat.
+        Never retry an ambiguous order or remove a protective stop early.
+        """
+        if not self.cfg.trading:
+            self.halt("Close needed but trading disabled")
+        if self.db.get("exit_pending"):
+            if emergency:
+                self.db.set("halted",reason)
+            return
+        # Record intent before placing, so a failure cannot cause a duplicate close.
         self.db.set("exit_pending",{"reason":reason,"time":time.time()})
         payload={"product_id":self.pid,"size":abs(active["size"]),
                  "side":"sell" if active["size"]>0 else "buy",
                  "order_type":"market_order","reduce_only":True,
                  "client_order_id":oid("x")}
         self.place("reduce_only_close",payload)
-        self.emit("WARN","emergency_close_sent",reason=reason)
-        self.db.set("halted",reason)
+        self.emit("WARN" if emergency else "INFO",
+                  "emergency_close_sent" if emergency else "strategy_close_sent",
+                  reason=reason)
+        if emergency:
+            self.db.set("halted",reason)
         # Do not remove native stop until the position is verifiably flat.
+
+    def strategy_close(self,active,reason):
+        self.submit_reduce_only_close(active,reason,emergency=False)
+
+    def emergency_close(self,active,reason):
+        self.submit_reduce_only_close(active,reason,emergency=True)
 
     def reconcile(self,mark):
         if not self.cfg.trading:return
@@ -457,6 +476,13 @@ class Bot:
         elif active and size!=active["size"]:
             self.halt("Unexpected partial fill or changed position size",size=size,
                       expected=active["size"])
+        elif active and size and self.db.get("exit_pending"):
+            # An acknowledged reduce-only exit is not proof of a fill.
+            # Do not resume entries or leave a stale exit pending indefinitely.
+            exit_state=self.db.get("exit_pending")
+            if time.time()-float(exit_state.get("time",0))>30:
+                self.halt("Exit submitted but exchange position not confirmed flat",
+                          size=size,exit_reason=exit_state.get("reason"))
         elif active and size and getattr(self.cfg,"preliq_enabled",True) and not self.db.get("exit_pending"):
             # Liquidation price can move if the venue changes margin/funding.
             # Never rely indefinitely on its entry-time value.
@@ -562,7 +588,7 @@ class Bot:
             if (side==1 and direction.iloc[-2]==-1 and direction.iloc[-1]==1) or (
                 side==-1 and direction.iloc[-2]==1 and direction.iloc[-1]==-1):
                 if self.cfg.trading:
-                    self.emergency_close(active,"opposite_supertrend_flip")
+                    self.strategy_close(active,"opposite_supertrend_flip")
                 return
         s=signal(frame,asset=self.cfg.asset,profile=self.strategy_profile)
         self.db.set("latest_signal",s or {"bar_ts":bar_ts,"side":"none"})
