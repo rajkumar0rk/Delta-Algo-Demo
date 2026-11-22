@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="dark">
-<title>Delta Demo · Trading Command Center</title>
+<title>Delta Command V3 · Trading Operations</title>
 <style>
 :root{--bg:#080f1d;--shell:#0b1424;--surface:#101d30;--surface2:#14243a;--raised:#192a41;--line:#23364f;--text:#e9f3ff;--muted:#91a8c3;--soft:#69839f;--teal:#5be0ca;--blue:#75a7ff;--good:#5fe0af;--warn:#f5c47c;--bad:#ff8394;--violet:#a99bff;--shadow:0 14px 50px #0206114d}
 *{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;font:13.5px/1.55 Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--text);background:radial-gradient(70vw 32vw at 73% -10%,#10294a 0%,transparent 85%),var(--bg)}
@@ -25,11 +25,12 @@ a{color:var(--teal);text-decoration:none}a:hover{text-decoration:underline}.layo
 @media(max-width:760px){.layout{display:block}.sidebar{position:relative;width:100%;min-height:0;border-right:0;border-bottom:1px solid var(--line);padding:12px 14px 8px}.brand{padding:4px 5px 9px}.nav{flex-direction:row;overflow:auto;scrollbar-width:thin;padding-bottom:2px}.nav-label,.sidebar-bottom{display:none}.nav button{padding:8px 11px;font-size:11px;gap:5px}.nav-icon{font-size:13px}.main{padding:22px 14px 40px}.mast{align-items:flex-start}.mast-controls{justify-content:start}.split,.triple{grid-template-columns:1fr}.lane-grid{grid-template-columns:1fr 1fr}.kpis{gap:9px}.kpi{padding:14px}.kpi .big{font-size:25px}}
 @media(max-width:510px){.lane-grid{grid-template-columns:1fr}.mast h1{font-size:24px}.mast{display:block}.mast-controls{margin-top:14px}.detail-kpis{grid-template-columns:1fr 1fr;gap:8px}.panel{padding:14px}.section-controls select,.filter{min-width:100%;width:100%}.chart-row{grid-template-columns:60px 1fr 75px;gap:7px}}
 </style>
+<link rel="stylesheet" href="/dashboard-v3.css">
 </head>
 <body>
 <div class="layout">
 <aside class="sidebar">
- <div class="brand"><div class="brand-logo">◈</div><div><div class="brand-name">Delta Command</div><div class="brand-sub">STRATEGY OPERATIONS</div></div></div>
+ <div class="brand"><div class="brand-logo">◈</div><div><div class="brand-name">Delta Command <span style="color:var(--teal);font-size:10px">V3</span></div><div class="brand-sub">STRATEGY OPERATIONS</div></div></div>
  <div class="nav-label">WORKSPACE</div>
  <nav class="nav" aria-label="Dashboard sections">
   <button data-nav="overview" class="active"><span class="nav-icon">▦</span> Overview</button>
@@ -37,19 +38,29 @@ a{color:var(--teal);text-decoration:none}a:hover{text-decoration:underline}.layo
   <button data-nav="ledger"><span class="nav-icon">≡</span> Trade ledger</button>
   <button data-nav="performance"><span class="nav-icon">▥</span> Performance</button>
   <button data-nav="health"><span class="nav-icon">◉</span> Health &amp; safety</button>
+  <button data-nav="compare"><span class="nav-icon">▥</span> Compare strategies</button>
+  <button data-nav="incidents"><span class="nav-icon">⚠</span> Incident center</button>
  </nav>
  <div class="sidebar-bottom"><div><i class="tiny-dot"></i>Delta Exchange India</div><div style="margin-top:8px"><b>DEMO</b> · No real money order access</div><div style="margin-top:8px">Dashboard is read-only.<br>Trading services run independently.</div></div>
 </aside>
 <div class="main">
  <header class="mast">
   <div><div class="eyebrow">TRADING OPERATIONS / DEMO</div><h1 id="page-title">Every strategy. One live view.</h1><p id="page-subtitle">BTCUSD + ETHUSD · Futures and options · All nine services</p></div>
-  <div><div class="mast-controls"><span class="live-tag"><span class="tiny-dot"></span> DEMO / TESTNET</span><span class="readonly">READ ONLY</span><button class="control" id="refresh-button" title="Refresh now">⟳ Refresh</button><button class="control" id="pause-button" title="Pause automatic refresh">Ⅱ Pause</button></div><div class="time" id="last-updated">Connecting to VPS…</div></div>
+  <div><div class="mast-controls"><span class="live-tag"><span class="tiny-dot"></span> DEMO / TESTNET</span><span class="readonly">READ ONLY</span><button class="v3-btn" id="v3-theme-toggle" title="Switch light and dark theme" aria-label="Switch light and dark theme" aria-pressed="false">☀ Theme</button><button class="control" id="refresh-button" title="Refresh now">⟳ Refresh</button><button class="control" id="pause-button" title="Pause automatic refresh">Ⅱ Pause</button></div><div class="time" id="last-updated">Connecting to VPS…</div><div class="time" id="v3-data-age" role="status">Checking journal freshness…</div></div>
  </header>
  <div class="errorbox visible" role="status" id="boot-warning">Dashboard controls have not initialized. If this message remains visible, the browser may be blocking JavaScript. Reload the page or check browser console errors.</div>
  <div class="errorbox" role="status" id="error"></div>
  <div class="banner"><b>Execution clarity:</b> BTC and ETH 1H futures can write orders on the shared Delta Demo Portfolio Margin account. The other six trading strategies are independent <b>paper simulations</b>. Shared exchange equity is displayed per symbol but must <b>never be added together</b>.</div>
  <section class="view" id="view-overview">
   <div class="kpis" id="overview-kpis"><div class="kpi">Loading current service health…</div></div>
+  <div class="v3-overview-block" id="v3-overview-alert" aria-live="polite"></div>
+  <div class="v3-surface v3-overview-block">
+   <div class="v3-headline"><div><h2>Live position monitor</h2><p>Journal positions and protective levels · never assume a saved stop is exchange-verified</p></div><span class="v3-tag">AUTOMATIC UPDATE · 5S</span></div>
+   <div class="v3-positions-grid" id="v3-positions"><div class="v3-empty">Loading positions…</div></div>
+  </div>
+  <div class="section-head"><div><h2>Strategy fleet</h2><p>Filter by asset and execution mode; open any card for details</p></div>
+   <div class="v3-quick"><label class="v3-compact-label">Asset <select id="v3-asset-filter" aria-label="Filter strategies by asset"><option value="all">BTC + ETH</option><option value="BTC">BTC</option><option value="ETH">ETH</option></select></label>
+   <label class="v3-compact-label">Execution <select id="v3-mode-filter" aria-label="Filter strategies by execution"><option value="all">All strategies</option><option value="demo">Demo orders</option><option value="paper">Paper simulation</option></select></label></div></div>
   <div class="section-head"><div><h2>Exchange-order strategies</h2><p>1-hour futures · Real orders on Demo only</p></div><span class="pill order">2 ORDER-WRITING</span></div>
   <div class="lane-grid" id="overview-exchange"></div>
   <div class="section-head"><div><h2>Forward paper strategies</h2><p>15-minute futures, 15-minute options and 1-hour options</p></div><span class="pill paper">6 PAPER LANES</span></div>
@@ -69,20 +80,46 @@ a{color:var(--teal);text-decoration:none}a:hover{text-decoration:underline}.layo
    <div class="panel"><h3>Execution costs and accounting</h3><div id="detail-costs"></div></div>
   </div>
   <div class="note" id="detail-note"></div>
+  <div class="v3-surface v3-logic"><div class="v3-headline"><div><h2>Strategy logic reference</h2><p>Documented rules and latest journaled signal; not a live exchange verification</p></div></div><div id="v3-logic-content"></div></div>
  </section>
  <section class="view" id="view-ledger" hidden>
   <div class="section-controls"><div><h2 style="margin:0">Strategy trade ledger</h2><p class="muted" style="font-size:11px;margin:3px 0">Completed Demo exchange trades (estimated profit), raw fills and events; paper trades remain separate</p></div><select id="ledger-select" aria-label="Select ledger strategy lane"></select></div>
   <div class="section-controls"><div class="filters" style="display:flex;align-items:center;gap:9px"><select id="ledger-kind" aria-label="Ledger category"></select></div><div class="muted" style="font-size:11px" id="ledger-count">—</div></div>
+  <div id="v3-ledger-tools" class="v3-surface" style="margin-bottom:13px">
+   <div class="v3-filters">
+    <label><span>From (IST)</span><input id="v3-date-start" type="date" aria-label="Start date IST"></label>
+    <label><span>To (IST)</span><input id="v3-date-end" type="date" aria-label="End date IST"></label>
+    <label><span>Direction</span><select id="v3-side"><option value="all">All directions</option><option value="long">LONG</option><option value="short">SHORT</option></select></label>
+    <label><span>Outcome</span><select id="v3-outcome"><option value="all">All outcomes</option><option value="profit">Profits</option><option value="loss">Losses</option><option value="breakeven">Breakeven</option></select></label>
+    <label><span>Sort</span><select id="v3-sort"><option value="newest">Newest first</option><option value="oldest">Oldest first</option><option value="profit_desc">Highest profit</option><option value="profit_asc">Largest loss</option></select></label>
+   </div>
+   <div class="v3-filter-actions"><div class="v3-quick" style="flex:1"><input id="v3-search" type="search" class="filter" style="min-width:190px;flex:1" placeholder="Search time, price, reason…" aria-label="Search completed trades">
+    <button class="v3-btn v3-btn-primary" id="v3-apply-filters" type="button">Apply filters</button>
+    <button class="v3-btn" id="v3-reset-filters" type="button">Clear</button></div>
+    <button class="v3-btn" id="v3-export-csv" type="button">↓ Export CSV</button></div>
+   <div id="v3-ledger-source" class="v3-results-source" aria-live="polite">Completed-trade filters apply to Demo and paper ledgers; raw exchange fills remain unchanged.</div>
+  </div>
   <div class="panel"><div class="tablewrap"><table><thead id="ledger-head"></thead><tbody id="ledger-body"><tr><td>Loading…</td></tr></tbody></table></div><div class="pagination"><button id="ledger-prev">Previous</button><span id="ledger-page">—</span><button id="ledger-next">Next</button></div><div class="note" id="ledger-note"></div></div>
  </section>
  <section class="view" id="view-performance" hidden>
   <div class="section-controls"><div><h2 style="margin:0">P&amp;L analysis</h2><p class="muted" style="font-size:11px;margin:3px 0">Each strategy is tracked individually; simulations are never mixed with exchange equity</p></div><select id="performance-select" aria-label="Select performance strategy lane"></select></div>
   <div class="detail-kpis" id="performance-kpis"></div>
-  <div class="split">
+  <div id="v3-performance-detail" class="v3-performance-block">
+   <div class="v3-metrics-grid" id="v3-perf-metrics"></div>
+   <div class="v3-surface"><div class="v3-headline"><div><h2>Cumulative closed-trade P&amp;L</h2><p id="v3-perf-source">Select a strategy to inspect closed-trade results</p></div><span class="v3-tag">FUNDING EXCLUDED</span></div>
+    <div id="v3-equity-chart" role="img" aria-label="Cumulative completed trade net profit chart" class="v3-empty">Loading P&amp;L series…</div>
+   </div>
+   <div class="v3-surface" style="margin-top:13px">
+    <div class="v3-calendar-head"><div><h2 style="margin:0 0 4px;font-size:16px">Daily profit calendar</h2><p class="muted" style="font-size:11px;margin:0">Completed-trade P&amp;L by India Standard Time close date · select a day to filter ledger</p></div>
+     <div class="v3-quick"><button type="button" class="v3-btn" id="v3-month-prev" aria-label="Previous month">‹</button><strong id="v3-month-label" style="min-width:110px;text-align:center">—</strong><button type="button" class="v3-btn" id="v3-month-next" aria-label="Next month">›</button></div></div>
+    <div id="v3-profit-calendar" class="v3-calendar"></div>
+   </div>
+  </div>
+  <div class="split" id="v3-legacy-performance-details">
    <div class="panel"><h3>Monthly realized P&amp;L</h3><div id="monthly-chart" class="chart-rows"></div><p class="muted" style="font-size:10px" id="monthly-foot"></p></div>
    <div class="panel"><h3>Cost and drawdown review</h3><div id="performance-details"></div></div>
   </div>
-  <div class="panel" style="margin-top:13px"><h3>Monthly trade ledger</h3><div class="tablewrap"><table><thead><tr><th>Month (UTC)</th><th>Closed trades</th><th>Net P&amp;L</th><th>Commissions</th><th>GST</th></tr></thead><tbody id="monthly-table"></tbody></table></div></div>
+  <div class="panel" id="v3-legacy-monthly-table" style="margin-top:13px"><h3>Monthly trade ledger</h3><div class="tablewrap"><table><thead><tr><th>Month (UTC)</th><th>Closed trades</th><th>Net P&amp;L</th><th>Commissions</th><th>GST</th></tr></thead><tbody id="monthly-table"></tbody></table></div></div>
  </section>
  <section class="view" id="view-health" hidden>
   <div class="section-head"><div><h2>Service health and execution safety</h2><p>Compare systemd process state with the last journal heartbeat</p></div><button class="control" id="health-refresh">⟳ Check again</button></div>
@@ -94,8 +131,26 @@ a{color:var(--teal);text-decoration:none}a:hover{text-decoration:underline}.layo
   </div>
   <div class="panel" style="margin-top:13px"><h3>Data quality disclosures</h3><div id="warning-list"></div></div>
  </section>
- <footer><div>Delta Demo · Nine-strategy command center · Localhost SSH tunnel only</div><div>Times in IST (UTC+05:30) · Auto-refresh every 5 seconds · No trade controls</div></footer>
+ <section class="view" id="view-compare" hidden>
+  <div class="v3-headline"><div><h2>Compare all eight strategies</h2><p>Performance metrics based on completed trades only; exchange estimates and paper simulations are never combined</p></div><button class="v3-btn" id="v3-compare-refresh">⟳ Refresh comparison</button></div>
+  <div class="v3-surface" style="margin-top:14px"><div class="tablewrap"><table class="v3-compare-table"><thead><tr><th>Strategy</th><th>Execution</th><th>Health</th><th>Completed</th><th>Closed net</th><th>Win rate</th><th>Profit factor</th><th>Max closed DD</th></tr></thead><tbody id="v3-compare-body"><tr><td colspan="8">Loading comparison…</td></tr></tbody></table></div>
+  <p class="v3-subnote">Exchange rows may include manual same-symbol trades. Percentage drawdown is not inferred from shared Portfolio Margin equity. Paper strategies use independent simulated journals.</p></div>
+ </section>
+ <section class="view" id="view-incidents" hidden>
+  <div class="v3-headline"><div><h2>Incident center</h2><p>Investigate halts, exchange-order errors, stale market data and other warning events</p></div><button class="v3-btn" id="v3-incidents-refresh">⟳ Refresh incidents</button></div>
+  <div id="v3-incident-status" style="margin:14px 0"></div>
+  <div class="v3-surface"><div class="v3-filter-actions"><div class="v3-quick">
+   <select id="v3-incident-lane" aria-label="Incident strategy filter"><option value="all">All strategies</option></select>
+   <select id="v3-incident-severity" aria-label="Incident severity filter"><option value="all">Warnings + errors</option><option value="ERROR">Errors only</option><option value="WARN">Warnings only</option></select></div>
+   <small class="muted">Historical events are not necessarily active incidents</small></div><div id="v3-incidents-list" class="v3-incidents"><div class="v3-empty">Loading incidents…</div></div></div>
+ </section>
+ <dialog class="v3-dialog" id="v3-trade-dialog" aria-labelledby="v3-trade-dialog-title">
+  <div class="v3-dialog-top"><div><div class="eyebrow">TRADE DETAIL · READ ONLY</div><h2 style="margin:0;font-size:19px" id="v3-trade-dialog-title">Completed trade</h2></div><button class="v3-btn" id="v3-trade-close" type="button" aria-label="Close trade details">✕ Close</button></div>
+  <div class="v3-dialog-grid" id="v3-trade-detail"></div><div class="v3-muted-disclosure" id="v3-trade-disclosure"></div>
+ </dialog>
+ <footer><div>Delta Command V3 · Read-only trading operations · No execution controls</div><div>Times in IST (UTC+05:30) · Auto-refresh every 5 seconds · No trade controls</div></footer>
 </div></div>
 <script src="/dashboard.js" defer></script>
+<script src="/dashboard-v3.js" defer></script>
 </body>
 </html>
