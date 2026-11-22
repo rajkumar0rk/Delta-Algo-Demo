@@ -80,11 +80,25 @@ def main():
                     "() => document.documentElement.dataset.dashboardJs === 'ready'",
                     timeout=10000)
                 page.wait_for_function(
+                    "() => document.documentElement.dataset.dashboardV3 === 'ready'",
+                    timeout=10000)
+                assert page.locator("#v3-theme-toggle").count()==1
+                page.locator("#v3-theme-toggle").click()
+                assert page.evaluate("document.documentElement.dataset.theme")=="light"
+                page.locator("#v3-theme-toggle").click()
+                assert page.evaluate("document.documentElement.dataset.theme")=="dark"
+                assert page.locator("#v3-positions").count()==1
+                page.wait_for_function(
                     "() => document.querySelectorAll('#overview-paper .strategy-card').length === 6",
                     timeout=10000)
                 assert page.locator("#overview-exchange .strategy-card").count()==2
                 assert page.locator("#overview-paper .strategy-card").count()==6
                 assert page.locator("#overview-kpis .kpi").count()==4
+                page.locator("#v3-asset-filter").select_option("BTC")
+                assert page.locator("#overview-exchange .strategy-card:visible").count()==1
+                assert page.locator("#overview-paper .strategy-card:visible").count()==3
+                page.locator("#v3-asset-filter").select_option("all")
+                assert page.locator("#overview-paper .strategy-card:visible").count()==6
                 assert not page.locator("#boot-warning").is_visible()
                 assert "Connecting" not in page.locator("#last-updated").inner_text()
 
@@ -105,6 +119,13 @@ def main():
                 assert page.locator("#view-ledger").is_visible()
                 assert page.locator("#ledger-select option").count()==8
                 assert page.locator("#ledger-kind").input_value()=="trades"
+                assert page.locator("#v3-ledger-tools").is_visible()
+                page.locator("#v3-search").fill("sample")
+                page.locator("#v3-apply-filters").click()
+                page.wait_for_function("() => document.querySelector('#ledger-count').textContent !== '—'",timeout=10000)
+                page.locator("#v3-reset-filters").click()
+                assert page.locator("#v3-search").input_value()==""
+                assert page.locator("#v3-trade-dialog").count()==1
                 page.locator("#ledger-kind").select_option("events")
                 page.wait_for_timeout(1000)
                 print("LEDGER_DIAGNOSTICS",json.dumps({
@@ -122,9 +143,18 @@ def main():
                 page.locator('[data-nav="performance"]').click()
                 assert page.locator("#view-performance").is_visible()
                 assert page.locator("#performance-kpis .kpi").count()==4
+                page.wait_for_function("() => document.querySelector('#v3-perf-metrics .v3-metric') !== null",timeout=10000)
+                assert page.locator("#v3-perf-metrics .v3-metric").count()==8
+                assert page.locator("#v3-profit-calendar button").count()>=28
                 page.locator('[data-nav="health"]').click()
                 assert page.locator("#view-health").is_visible()
                 assert page.locator("#health-body tr").count()==9
+                page.locator('[data-nav="compare"]').click()
+                assert page.locator("#view-compare").is_visible()
+                page.wait_for_function("() => document.querySelectorAll('#v3-compare-body tr').length >= 8",timeout=10000)
+                page.locator('[data-nav="incidents"]').click()
+                assert page.locator("#view-incidents").is_visible()
+                page.wait_for_function("() => document.querySelector('#v3-incident-status').textContent.length > 0",timeout=10000)
                 page.locator('[data-nav="overview"]').click()
                 assert page.locator("#view-overview").is_visible()
 
@@ -135,6 +165,9 @@ def main():
                 page.locator("#refresh-button").click()
                 page.wait_for_timeout(400)
                 assert "Checked" in page.locator("#last-updated").inner_text()
+                page.set_viewport_size({"width":390,"height":844})
+                page.wait_for_timeout(200)
+                assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 2"), "V3 causes horizontal overflow on mobile"
                 assert not errors, "Browser JS / HTTP errors: "+repr(errors)
                 print("REAL_BROWSER_SMOKE_OK: 8 cards, 9 health rows, 5 working nav tabs,")
                 print("strategy selectors, ledger, monthly performance, refresh, pause;")
