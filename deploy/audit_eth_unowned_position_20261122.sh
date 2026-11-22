@@ -55,5 +55,27 @@ for asset in ("ETH","BTC"):
                    "reduce_only":o.get("reduce_only"),"stop_price":o.get("stop_price")}
                   for o in orders[:10]]
     })
+    if asset=="ETH":
+        with sqlite3.connect(f"file:{dbp}?mode=ro",uri=True,timeout=5) as db:
+            for order in orders[:10]:
+                client=str(order.get("client_order_id") or "")
+                intent=db.execute("SELECT action,status FROM intents WHERE client_id=?",(client,)).fetchone() if client else None
+                dump("ETH_ORDER_PROVENANCE",{
+                    "created_at":order.get("created_at"),
+                    "limit_price":order.get("limit_price"),
+                    "state":order.get("state"),
+                    "client_id_present":bool(client),
+                    "client_id_bot_prefix":client.startswith("ves") if client else False,
+                    "matched_journal_intent":bool(intent),
+                    "journal_intent_action":intent[0] if intent else None
+                })
+        import time
+        result=api.fills_page(pid,int((time.time()-6*3600)*1_000_000))
+        fills=result.get("result") or []
+        dump("ETH_RECENT_EXCHANGE_FILLS_6H",[
+            {"created_at":f.get("created_at"),"side":f.get("side"),"size":f.get("size"),
+             "price":f.get("price"),"fill_type":f.get("fill_type")}
+            for f in fills[:20]
+        ])
 print("ETH_READ_ONLY_AUDIT_COMPLETE",flush=True)
 PY
