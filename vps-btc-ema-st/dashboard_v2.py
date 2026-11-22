@@ -419,7 +419,8 @@ def v3_trades(lane:str,kind:str="trades",
               limit:int=Query(35,ge=1,le=100),
               offset:int=Query(0,ge=0,le=25000),
               start:str|None=None,end:str|None=None,
-              side:str="all",outcome:str="all",sort:str="newest"):
+              side:str="all",outcome:str="all",sort:str="newest",
+              search:str=Query("",max_length=80)):
     """Server-filtered completed trades; page boundaries match user-selected filters."""
     target=_require_lane(lane)
     expected="round_trips" if target.mode=="futures_order" else "trades"
@@ -435,6 +436,13 @@ def v3_trades(lane:str,kind:str="trades",
     try:
         records=read_completed_trades(conn,target.mode)
         chosen=filtered_trades(records,start,end,side,outcome,sort)
+        term=search.strip().lower()
+        if term:
+            # Search only safe allowlisted display fields, never raw fill metadata.
+            chosen=[row for row in chosen
+                    if term in " ".join(str(row.get(key) or "") for key in
+                       ("side","symbol","entry_time_utc","closed_at_utc",
+                        "entry_price","exit_price","reason")).lower()]
         out=[_clean(row) for row in chosen[offset:offset+limit]]
         return {"lane":lane,"kind":kind,"rows":out,"total":len(chosen),
                 "more":offset+len(out)<len(chosen),
