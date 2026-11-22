@@ -8,6 +8,10 @@ on:
       - vps-btc-ema-st/dashboard_v2.py
       - vps-btc-ema-st/dashboard_v2.js
       - vps-btc-ema-st/dashboard_v2.html
+      - vps-btc-ema-st/dashboard_v3.js
+      - vps-btc-ema-st/dashboard_v3.css
+      - vps-btc-ema-st/dashboard_v3_data.py
+      - vps-btc-ema-st/tests/test_dashboard_v3.py
       - vps-btc-ema-st/tests/browser_smoke_dashboard.py
   workflow_dispatch:
 permissions:
@@ -32,10 +36,13 @@ jobs:
           python -m compileall -q vps-btc-ema-st
           bash -n deploy/install_nine_lane_dashboard.sh
           node --check vps-btc-ema-st/dashboard_v2.js
+          node --check vps-btc-ema-st/dashboard_v3.js
           python - <<'PY'
           from pathlib import Path
           html=Path('vps-btc-ema-st/dashboard_v2.html').read_text()
           assert '<script src="/dashboard.js" defer></script>' in html
+          assert '<script src="/dashboard-v3.js" defer></script>' in html
+          assert '<link rel="stylesheet" href="/dashboard-v3.css">' in html
           PY
           cd vps-btc-ema-st
           MODE=demo TRADING_ENABLED=false DELTA_DEMO_API_KEY='' DELTA_DEMO_API_SECRET='' python -m pytest -q tests/
@@ -54,6 +61,7 @@ jobs:
           script=Path('deploy/install_nine_lane_dashboard.sh').read_text()
           assert "mode=ro" in api and "PRAGMA query_only=ON" in api
           assert "Delta(" not in api
+          assert "Delta(" not in Path("vps-btc-ema-st/dashboard_v3_data.py").read_text()
           assert ".place_order(" not in api and ".cancel_order(" not in api
           assert 'systemctl --user restart "$service_name"' in script
           assert 'systemctl --user stop "delta-algo-demo@' not in script

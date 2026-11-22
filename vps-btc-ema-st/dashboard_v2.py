@@ -19,12 +19,15 @@ from dotenv import dotenv_values
 from fastapi import FastAPI,HTTPException,Query
 from fastapi.responses import HTMLResponse,FileResponse,Response
 from exchange_trades import reconstruct_completed_round_trips
+from dashboard_v3_data import read_completed_trades,filtered_trades,performance_series
 
 APP_DIR=Path(__file__).resolve().parent
 STATE_ROOT=(APP_DIR/"state").resolve()/"demo"
 ENV_ROOT=(APP_DIR/"lane-env").resolve()
 UI_FILE=APP_DIR/"dashboard_v2.html"
 UI_SCRIPT=APP_DIR/"dashboard_v2.js"
+V3_UI_SCRIPT=APP_DIR/"dashboard_v3.js"
+V3_STYLES=APP_DIR/"dashboard_v3.css"
 
 app=FastAPI(title="Delta Demo · Nine-Strategy Operations",docs_url=None,
             redoc_url=None,openapi_url=None)
@@ -236,6 +239,24 @@ def _read_lane(lane,units,now):
         result["exit_pending"]=bool(_get(conn,"exit_pending") or _get(conn,"paper_exit_pending"))
         position=_get(conn,"active") if lane.mode=="futures_order" else _get(conn,"paper_position")
         result["position"]=_only(position,VISIBLE_POSITION_FIELDS)
+        # Mark-to-market GROSS estimate only with fresh journaled mark data.
+        # It is not independently verified exchange unrealized P&L.
+        result["unrealized_gross_mark_estimate_usd"]=None
+        if lane.mode=="futures_order" and isinstance(position,dict):
+            contract=(_get(conn,"product") or {}).get("contract_value")
+            tick=_get(conn,"ticker") or {}
+            try:
+                qty=float(position["size"])
+                entry=float(position.get("entry",position.get("entry_price")))
+                mark=float(tick["mark"])
+                tick_time=float(tick["ts"])
+                cv=float(contract)
+                if (all(math.isfinite(n) for n in (qty,entry,mark,tick_time,cv))
+                        and cv>0 and entry>0 and mark>0 and -8<=now-tick_time<=12):
+                    result["unrealized_gross_mark_estimate_usd"]=round(
+                        (mark-entry)*qty*cv,4)
+            except (TypeError,ValueError,KeyError,OverflowError):
+                pass
         events=_rows(conn,"SELECT time_utc,level,kind FROM events ORDER BY id DESC LIMIT 30")
         result["last_event"]=events[0] if events else None
         result["alerts_recent"]=sum(x.get("level") in ("ERROR","WARN") for x in events)
@@ -413,6 +434,106 @@ def history(lane:str,kind:str="trades",limit:int=Query(50,ge=1,le=REPORT_LIMIT),
         raise HTTPException(503,"Journal read failed")
     finally:conn.close()
 
+@app.get("/api/dashboard/v3/trades")
+def v3_trades(lane:str,kind:str="trades",
+              limit:int=Query(35,ge=1,le=100),
+              offset:int=Query(0,ge=0,le=25000),
+              start:str|None=None,end:str|None=None,
+              side:str="all",outcome:str="all",sort:str="newest",
+              search:str=""):
+    """Server-filtered completed trades; page boundaries match user-selected filters."""
+    target=_require_lane(lane)
+    expected="round_trips" if target.mode=="futures_order" else "trades"
+    if kind!=expected:
+        raise HTTPException(400,"History category does not match strategy execution")
+    if len(search)>80:
+        raise HTTPException(400,"Search exceeds permitted length")
+    _,directory,error=_config(target)
+    if error:raise HTTPException(409,"Strategy config invalid")
+    try:conn=_readonly_db(directory)
+    except (sqlite3.Error,OSError):raise HTTPException(503,"Journal unavailable")
+    if conn is None:
+        return {"lane":lane,"kind":kind,"rows":[],"total":0,"more":False,
+                "source":"exchange_instrument_estimate" if target.mode=="futures_order" else "paper_closed"}
+    try:
+        records=read_completed_trades(conn,target.mode)
+        chosen=filtered_trades(records,start,end,side,outcome,sort)
+        term=search.strip().lower()
+        if term:
+            # Search only safe allowlisted display fields, never raw fill metadata.
+            chosen=[row for row in chosen
+                    if term in " ".join(str(row.get(key) or "") for key in
+                       ("side","symbol","entry_time_utc","closed_at_utc",
+                        "entry_price","exit_price","reason")).lower()]
+        out=[_clean(row) for row in chosen[offset:offset+limit]]
+        return {"lane":lane,"kind":kind,"rows":out,"total":len(chosen),
+                "more":offset+len(out)<len(chosen),
+                "source":"exchange_instrument_estimate" if target.mode=="futures_order" else "paper_closed",
+                "attribution":"may_include_manual_same_contract" if target.mode=="futures_order" else "paper_only"}
+    except (ValueError,TypeError,KeyError,sqlite3.Error) as exc:
+        raise HTTPException(409,"Historical ledger cannot be reconstructed ("+
+                            type(exc).__name__+")")
+    finally:conn.close()
+
+
+@app.get("/api/dashboard/v3/performance")
+def v3_performance(lane:str):
+    target=_require_lane(lane)
+    _,directory,error=_config(target)
+    if error:raise HTTPException(409,"Strategy config invalid")
+    try:conn=_readonly_db(directory)
+    except (sqlite3.Error,OSError):raise HTTPException(503,"Journal unavailable")
+    if conn is None:
+        return performance_series([],exchange=target.mode=="futures_order")
+    try:
+        records=read_completed_trades(conn,target.mode)
+        baseline=None
+        if target.mode!="futures_order":
+            stats=_get(conn,"paper_stats") or {}
+            baseline=stats.get("starting_balance_usd")
+        return performance_series(records,baseline=baseline,
+                                  exchange=target.mode=="futures_order")
+    except (ValueError,TypeError,KeyError,sqlite3.Error) as exc:
+        raise HTTPException(409,"Performance history is incomplete or invalid ("+
+                            type(exc).__name__+")")
+    finally:conn.close()
+
+
+@app.get("/api/dashboard/v3/incidents")
+def v3_incidents():
+    """Historical WARN/ERROR events, distinct from each lane's CURRENT health."""
+    status=_dashboard()
+    state={lane["id"]:lane for lane in status["lanes"]}
+    incidents=[]
+    for lane in LANES:
+        _,directory,error=_config(lane)
+        if error:continue
+        try:conn=_readonly_db(directory)
+        except (sqlite3.Error,OSError):continue
+        if conn is None:continue
+        try:
+            rows=_rows(conn,"SELECT time_utc,level,kind,data_json FROM events "
+                       "WHERE level IN ('ERROR','WARN') ORDER BY id DESC LIMIT 30")
+            for item in rows:
+                try:detail=json.loads(item.get("data_json") or "{}")
+                except (TypeError,ValueError):detail={}
+                if not isinstance(detail,dict):detail={}
+                summary=_only(detail,{"reason","error_type","size","asset","symbol",
+                                       "stop","target_stop","new_stop","count"}) or {}
+                incidents.append(dict(lane=lane.id,label=lane.label,
+                                      time_utc=item["time_utc"],
+                                      severity=item["level"],
+                                      kind=str(item["kind"])[:90],
+                                      details=summary,
+                                      lane_state=state[lane.id]["state"]))
+        except (sqlite3.Error,ValueError,TypeError):
+            continue
+        finally:conn.close()
+    incidents.sort(key=lambda item:item["time_utc"],reverse=True)
+    return {"incidents":incidents[:100],"current_alerts":status["alerts"],
+            "note":"Historical warnings do not mean a bot is currently halted. Current state is shown separately."}
+
+
 @app.get("/api/health")
 def health():
     return {"status":"ok","read_only":True,"service_count":9,"app":"nine-lane-demo-dashboard"}
@@ -430,6 +551,22 @@ def client_script():
         "X-Content-Type-Options":"nosniff",
         "Cross-Origin-Resource-Policy":"same-origin",
     })
+
+@app.get("/dashboard-v3.js")
+def client_v3_script():
+    return FileResponse(V3_UI_SCRIPT,media_type="text/javascript",headers={
+        "Cache-Control":"no-store","X-Content-Type-Options":"nosniff",
+        "Cross-Origin-Resource-Policy":"same-origin",
+    })
+
+
+@app.get("/dashboard-v3.css")
+def client_v3_styles():
+    return FileResponse(V3_STYLES,media_type="text/css",headers={
+        "Cache-Control":"no-store","X-Content-Type-Options":"nosniff",
+        "Cross-Origin-Resource-Policy":"same-origin",
+    })
+
 
 @app.get("/",response_class=HTMLResponse)
 def home():

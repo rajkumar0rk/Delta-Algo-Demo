@@ -101,9 +101,9 @@ if [[ ! -x "$APP/.venv/bin/python" ]]; then python3 -m venv "$APP/.venv"; fi
 "$APP/.venv/bin/python" -m pip install --disable-pip-version-check -q -r "$APP/requirements.txt"
 (
     cd "$APP"
-    "$APP/.venv/bin/python" -m compileall -q dashboard_v2.py
+    "$APP/.venv/bin/python" -m compileall -q dashboard_v2.py dashboard_v3_data.py
     MODE=demo TRADING_ENABLED=false DELTA_DEMO_API_KEY='' DELTA_DEMO_API_SECRET='' \
-      "$APP/.venv/bin/python" -m pytest -q tests/test_dashboard_v2.py
+      "$APP/.venv/bin/python" -m pytest -q tests/test_dashboard_v2.py tests/test_dashboard_v3.py
 )
 
 # Test the EXACT new code on loopback port 8766 before touching the existing
@@ -134,6 +134,9 @@ curl -fsS --max-time 3 http://127.0.0.1:8766/dashboard.js \
     | grep -q 'dashboardJs="ready"' || {
       echo "Client dashboard.js did not load from preview; old dashboard untouched"; exit 4;
     }
+curl -fsS --max-time 3 http://127.0.0.1:8766/dashboard-v3.js | "$APP/.venv/bin/python" -c 'import sys;assert "dataset.dashboardV3" in sys.stdin.read()' || { echo 'V3 client script unavailable in preview'; exit 4; }
+curl -fsS --max-time 3 http://127.0.0.1:8766/dashboard-v3.css | "$APP/.venv/bin/python" -c 'import sys;assert "Delta Command V3" in sys.stdin.read()' || { echo 'V3 stylesheet unavailable in preview'; exit 4; }
+curl -fsS --max-time 3 http://127.0.0.1:8766/api/dashboard/v3/incidents | "$APP/.venv/bin/python" -c 'import json,sys;assert isinstance(json.load(sys.stdin)["incidents"],list)' || { echo 'V3 incident endpoint failed in preview'; exit 4; }
 curl -fsS --max-time 3 -D - -o /dev/null http://127.0.0.1:8766/ \
     | grep -iq "content-security-policy:.*script-src 'self';" || {
       echo "Preview CSP does not allow same-origin external scripts"; exit 4;
@@ -222,7 +225,9 @@ curl -fsS --max-time 3 http://127.0.0.1:8765/ \
     | grep -q 'Delta Demo · Trading Command Center' || { echo "Wrong HTML"; exit 6; }
 curl -fsS --max-time 3 http://127.0.0.1:8765/dashboard.js \
     | grep -q 'dashboardJs="ready"' || { echo "Browser script unavailable after deploy"; exit 6; }
-echo "DASHBOARD_JS_SERVING_OK localhost=127.0.0.1:8765"
+curl -fsS --max-time 3 http://127.0.0.1:8765/dashboard-v3.js | "$APP/.venv/bin/python" -c 'import sys;assert "dataset.dashboardV3" in sys.stdin.read()' || { echo "V3 browser script unavailable"; exit 6; }
+curl -fsS --max-time 3 http://127.0.0.1:8765/dashboard-v3.css | "$APP/.venv/bin/python" -c 'import sys;assert "Delta Command V3" in sys.stdin.read()' || { echo "V3 browser stylesheet unavailable"; exit 6; }
+echo "DASHBOARD_JS_SERVING_OK localhost=127.0.0.1:8765; V3 assets available"
 echo "NINE_LANE_DASHBOARD_SUCCESS 127.0.0.1:8765 pinned_commit=$SHA"
 echo "ALL_EIGHT_BOTS_UNCHANGED_CURRENT_RELEASE=$old_current"
 ok=true
