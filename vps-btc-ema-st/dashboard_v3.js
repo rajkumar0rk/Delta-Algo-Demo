@@ -416,6 +416,7 @@ async function v3LoadCompare(force=false){
  const loading=v3Tag(dst,"tr");const cell=v3Tag(loading,"td","Loading eight separate strategy journals…");cell.colSpan=8;
  try{
   const result=await Promise.all(model.lanes.map(async s=>{
+   if(s.configuration_error)return {lane:s,data:null};
    try{
     const r=await fetch("/api/dashboard/v3/performance?lane="+encodeURIComponent(s.id),{cache:"no-store"});
     if(!r.ok)throw Error("not available");
