@@ -440,12 +440,14 @@ def v3_trades(lane:str,kind:str="trades",
               offset:int=Query(0,ge=0,le=25000),
               start:str|None=None,end:str|None=None,
               side:str="all",outcome:str="all",sort:str="newest",
-              search:str=Query("",max_length=80)):
+              search:str=""):
     """Server-filtered completed trades; page boundaries match user-selected filters."""
     target=_require_lane(lane)
     expected="round_trips" if target.mode=="futures_order" else "trades"
     if kind!=expected:
         raise HTTPException(400,"History category does not match strategy execution")
+    if len(search)>80:
+        raise HTTPException(400,"Search exceeds permitted length")
     _,directory,error=_config(target)
     if error:raise HTTPException(409,"Strategy config invalid")
     try:conn=_readonly_db(directory)
