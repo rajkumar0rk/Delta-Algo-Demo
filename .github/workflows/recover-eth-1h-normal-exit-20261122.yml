@@ -1,0 +1,54 @@
+name: Recover ETH 1H Demo only after verified Supertrend exit
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/recover-eth-1h-normal-exit-20261122.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: delta-algo-demo-eth-1h-recovery
+  cancel-in-progress: false
+
+jobs:
+  verify-and-recover-eth:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate recovery shell syntax and known patched bot source
+        run: |
+          set -Eeuo pipefail
+          bash -n deploy/recover_eth_1h_normal_exit_20261122.sh
+          test "$(git hash-object vps-btc-ema-st/bot.py)" = "a6b8c68ed22e93e76af19a9df35d38919c987e8a"
+      - name: Inspect ETH Demo exchange and safely recover only the known normal exit
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          for v in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS"; do
+            [[ -n "$v" ]] || { echo "VPS_SSH_AUTH_MISSING"; exit 2; }
+          done
+          PORT="${VPS_PORT:-22}"
+          [[ "$PORT" =~ ^[0-9]+$ ]] || exit 2
+          KEY="$RUNNER_TEMP/eth_recovery_key"
+          KNOWN="$RUNNER_TEMP/eth_recovery_hosts"
+          printf '%s\n' "$VPS_SSH_KEY" > "$KEY"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$KNOWN"
+          chmod 600 "$KEY" "$KNOWN"
+          trap 'rm -f "$KEY" "$KNOWN"' EXIT
+          SSHOPTS=(-i "$KEY" -p "$PORT" -o StrictHostKeyChecking=yes
+            -o "UserKnownHostsFile=$KNOWN" -o IdentitiesOnly=yes
+            -o BatchMode=yes -o ConnectTimeout=15)
+          TARGET="$VPS_USER@$VPS_HOST"
+          ssh "${SSHOPTS[@]}" "$TARGET" 'bash -s' \
+            < deploy/recover_eth_1h_normal_exit_20261122.sh
