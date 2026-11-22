@@ -1,0 +1,84 @@
+name: Diagnose BTC and ETH Demo 1H failures read-only
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/diagnose-btc-eth-1h-20261122.yml
+permissions:
+  contents: read
+jobs:
+  read-only-diagnostics:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read service logs, bot journals and Demo exchange position/order counts
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          for v in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS"; do
+            [[ -n "$v" ]] || exit 2
+          done
+          PORT="${VPS_PORT:-22}"
+          [[ "$PORT" =~ ^[0-9]+$ ]] || exit 2
+          KEY="$RUNNER_TEMP/diag_key"
+          KNOWN="$RUNNER_TEMP/diag_hosts"
+          printf '%s\n' "$VPS_SSH_KEY" > "$KEY"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$KNOWN"
+          chmod 600 "$KEY" "$KNOWN"
+          trap 'rm -f "$KEY" "$KNOWN"' EXIT
+          SSHOPTS=(-i "$KEY" -p "$PORT" -o StrictHostKeyChecking=yes
+            -o "UserKnownHostsFile=$KNOWN" -o IdentitiesOnly=yes
+            -o BatchMode=yes -o ConnectTimeout=15)
+          ssh "${SSHOPTS[@]}" "$VPS_USER@$VPS_HOST" 'bash -s' <<'REMOTE'
+          set -Eeuo pipefail
+          ROOT="$HOME/delta-algo-demo"
+          APP="$ROOT/current/vps-btc-ema-st"
+          export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          echo "DIAG_UTC $(date -u +%FT%TZ)"
+          for lane in BTC_futures ETH_futures; do
+            echo "SERVICE_BEGIN $lane"
+            systemctl --user show "delta-algo-demo@$lane.service" -p ActiveState -p SubState -p Result -p ExecMainStatus --no-pager
+            journalctl --user -u "delta-algo-demo@$lane.service" --since "2 hours ago" --no-pager -l -n 180 | grep -E 'ERROR|WARN|Traceback|RuntimeError|Exception|Error|halt|tick_failed|position|Main process exited|Failed with result|[0-9]+, in ' | tail -65 || true
+            echo "SERVICE_END $lane"
+          done
+          PYTHONPATH="$APP" "$APP/.venv/bin/python" - "$ROOT" <<'PY'
+          import json,sqlite3,sys
+          from pathlib import Path
+          from types import SimpleNamespace
+          from dotenv import dotenv_values
+          from delta import Delta
+          from bot import position_size,result_list
+          root=Path(sys.argv[1])
+          for asset in ("BTC","ETH"):
+              p=root/"shared/state/demo"/f"{asset}_futures_exchange/bot.sqlite3"
+              with sqlite3.connect(f"file:{p}?mode=ro",uri=True,timeout=10) as db:
+                  def get(k):
+                      r=db.execute("SELECT value FROM kv WHERE key=?",(k,)).fetchone()
+                      return json.loads(r[0]) if r else None
+                  print("JOURNAL",asset,"halt",repr(get("halted")),
+                        "active",bool(get("active")),"pending",bool(get("pending")),
+                        "exit_pending",bool(get("exit_pending")))
+                  for t,lev,k,d in db.execute("SELECT time_utc,level,kind,data_json FROM events ORDER BY id DESC LIMIT 12"):
+                      obj=json.loads(d)
+                      print("EVENT",asset,t,lev,k,repr(obj.get("reason") or obj.get("error") or ""))
+          cfg=dotenv_values(root/"shared/.env")
+          api=Delta(SimpleNamespace(base_url="https://cdn-ind.testnet.deltaex.org",
+              key=cfg["DELTA_DEMO_API_KEY"],secret=cfg["DELTA_DEMO_API_SECRET"]))
+          for asset in ("BTC","ETH"):
+              product=api.product(asset+"USD")
+              pid=int(product["id"])
+              p=api.position(pid)
+              orders=result_list(api.open_orders(pid))
+              print("EXCHANGE",asset,"size",position_size(p),"orders",len(orders),
+                    "stop_orders",sum(1 for o in orders if o.get("reduce_only") is True))
+          PY
+          REMOTE
