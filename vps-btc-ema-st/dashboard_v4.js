@@ -188,6 +188,11 @@ function v4PopulateAssurance(report,readiness){
   ["Commission source",cost.fill_commissions||"Unknown"],
   ["GST source",cost.gst||"Unknown"],
   ["Funding reconciliation",cost.funding||"Unknown"],
+  ["Wallet transactions observed",v4Val(cost.wallet_transactions_observed,"No exchange wallet data")],
+  ["Last wallet sync",v4FormatSeconds(cost.wallet_data_age_seconds)],
+  ["Funding entries without product",v4Val(cost.unallocated_account_funding_entries)],
+  ["Funding by product / asset",(cost.funding_by_product_currency||[]).map(x=>
+   x.currency+": "+Number(x.signed_amount).toFixed(4)+" ("+x.transactions+" events)").join(" · ")||"No product-linked funding entries"],
   ["Bot-only exact net P&L",cost.exact_bot_net_pnl_verified?"Verified":"Not proven"],
  ],"Matching an ACK by order ID does not prove all activity on a netted contract belongs to the bot. Funding, transfers and real GST must be reconciled against exchange wallet statements.");
 }
