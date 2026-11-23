@@ -57,6 +57,11 @@ jobs:
           ssh "${opts[@]}" "$host" "mkdir -p -m 700 ~/delta-algo-demo/shared/hybrid-public-feed/$GITHUB_SHA/vps-btc-ema-st"
           tar -C vps-btc-ema-st -czf - . | ssh "${opts[@]}" "$host" \
             "tar -C ~/delta-algo-demo/shared/hybrid-public-feed/$GITHUB_SHA/vps-btc-ema-st -xzf -"
+          # Historical comparison regression tests use read-only reference
+          # summaries in the application PARENT directory.
+          ssh "${opts[@]}" "$host" "mkdir -p -m 700 ~/delta-algo-demo/shared/hybrid-public-feed/$GITHUB_SHA/analysis"
+          tar -C analysis -czf - . | ssh "${opts[@]}" "$host" \
+            "tar -C ~/delta-algo-demo/shared/hybrid-public-feed/$GITHUB_SHA/analysis -xzf -"
           ssh "${opts[@]}" "$host" "bash -s -- '$GITHUB_SHA'" \
             < deploy/stage_live_public_feed_20261123.sh
           # Never update the global current symlink. Each lane migrates only
