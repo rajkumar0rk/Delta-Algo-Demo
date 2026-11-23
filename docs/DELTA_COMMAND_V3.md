@@ -1,5 +1,12 @@
 # Delta Command V3 — operations dashboard UX
 
+> **Superseded by [Delta Command V4 assurance](DELTA_COMMAND_V4_ASSURANCE.md).**
+> V3's UI layout, ledger, P&L calendar, comparison and incident center remain.
+> V4 adds authenticated stop-proof freshness, redacted timelines, partial
+> funding-wallet evidence, a read-only watchdog and saved dashboard layouts.
+> V4 is still Demo-only, not a real-money readiness approval.
+
+
 Delta Command V3 extends the existing eight-strategy / nine-service **read-only** dashboard. Trading bots retain their original code, journals, credentials, execution logic and systemd units. This change does not add order placement, cancellation, stop modification or restart controls.
 
 ## Product surfaces
