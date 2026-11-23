@@ -101,9 +101,9 @@ if [[ ! -x "$APP/.venv/bin/python" ]]; then python3 -m venv "$APP/.venv"; fi
 "$APP/.venv/bin/python" -m pip install --disable-pip-version-check -q -r "$APP/requirements.txt"
 (
     cd "$APP"
-    "$APP/.venv/bin/python" -m compileall -q dashboard_v2.py dashboard_v3_data.py
+    "$APP/.venv/bin/python" -m compileall -q dashboard_v2.py dashboard_v3_data.py operational_assurance.py
     MODE=demo TRADING_ENABLED=false DELTA_DEMO_API_KEY='' DELTA_DEMO_API_SECRET='' \
-      "$APP/.venv/bin/python" -m pytest -q tests/test_dashboard_v2.py tests/test_dashboard_v3.py
+      "$APP/.venv/bin/python" -m pytest -q tests/test_dashboard_v2.py tests/test_dashboard_v3.py tests/test_operational_assurance.py
 )
 
 # Test the EXACT new code on loopback port 8766 before touching the existing
