@@ -19,6 +19,7 @@ def prepared(tmp_path):
     db.claim_lane("BTC","futures","demo","futures_order")
     db.set("heartbeat",{"now":now-1,"market_data_status":"healthy",
                         "market_data_source":"india_production_public"})
+    db.set("product",{"id":27,"symbol":"BTCUSD","contract_value":.001})
     db.set("ticker",{"last":60000,"mark":60010,"ts":now-2})
     db.set("execution_ticker",{"mark":60001,"ts":now-2})
     db.set("last_market_bar","2026-11-23T15:00:00+00:00")
@@ -48,7 +49,8 @@ def test_recent_protective_stop_read_is_evidence_not_live_account_call(tmp_path)
     assert "NATIVE_STOP_NOT_VERIFIED" in first["alerts"]
     db.set("native_stop_verification",{
         "status":"verified","verified_at":now-2,
-        "side":"buy","size":10,"stop_price":59900,"product_id":27})
+        "side":"buy","size":10,"stop_price":59900,"stop_id":145,
+        "product_id":27})
     second=lane_assurance(db.db,"futures_order","BTC","1H",now=now)
     assert second["position_protection"]["status"]=="verified_in_recent_bot_poll"
     assert second["position_protection"]["verified_age_seconds"]==2
