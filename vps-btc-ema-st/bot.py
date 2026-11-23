@@ -368,9 +368,22 @@ class Bot:
                       stop_ids=[o.get("id") for o in protected])
         if protected:found=protected[0]
         if found:
-            if abs(float(found.get("stop_price") or 0)-float(active["stop"]))>self.tick/2:
-                # If stop from entry bracket has different price, refuse guessing.
-                self.halt("Exchange stop price disagrees with bot state")
+            if active.get("stop_id") and int(found["id"])!=int(active["stop_id"]):
+                # A DIFFERENT reduce-only stop is not automatically owned by
+                # this strategy, even when its price and size happen to match.
+                self.emergency_close(active,"native_stop_order_identity_changed")
+                return False
+            try:
+                observed=float(found["stop_price"])
+            except (KeyError,ValueError,TypeError):
+                self.emergency_close(active,"native_stop_price_invalid")
+                return False
+            if (not math.isfinite(observed) or observed<=0 or
+                    abs(observed-float(active["stop"]))>self.tick/2):
+                # Do not silently take over a manual/different stop or a
+                # stale unconfirmed amendment.
+                self.emergency_close(active,"native_stop_price_disagrees_with_bot_state")
+                return False
             active["stop_id"]=int(found["id"])
             self.db.set("active",active)
             return True
@@ -528,15 +541,66 @@ class Bot:
         if self.db.get("active") and not self.db.get("exit_pending"):
             self.manage_stop(mark)
 
+    def verified_amendment_status(self,active,old_stop,target_stop):
+        """Observe the Demo position AND exact original native stop after a PUT.
+
+        Only an unambiguous, reduce-only MARK stop of the correct size and ID
+        qualifies. Never infer a fill or protection from an order ACK alone.
+        """
+        size=position_size(self.exchange_position())
+        if size==0:
+            return "flat"
+        if size!=int(active["size"]):
+            return "unsafe"
+        orders=self.matching_orders()
+        if len(orders)!=1:
+            return "unsafe"
+        order=orders[0]
+        try:
+            if (int(order["id"])!=int(active["stop_id"]) or
+                    int(order["product_id"])!=int(self.pid) or
+                    order.get("side")!=("sell" if active["side"]=="buy" else "buy") or
+                    order.get("stop_order_type")!="stop_loss_order" or
+                    order.get("stop_trigger_method")!="mark_price" or
+                    order.get("reduce_only") is not True or
+                    int(order["size"])<abs(int(active["size"]))):
+                return "unsafe"
+            price=float(order["stop_price"])
+        except (ValueError,TypeError,KeyError,OverflowError):
+            return "unsafe"
+        if not math.isfinite(price) or price<=0:
+            return "unsafe"
+        if abs(price-target_stop)<=self.tick/2:
+            return "target"
+        if abs(price-old_stop)<=self.tick/2:
+            return "old"
+        return "unsafe"
+
+    def defer_stop_amendment(self,active,reason,mark,target):
+        """Preserve the verified native stop; avoid hammering invalid PUTs."""
+        now=time.time()
+        active["stop_amendment_backoff_until"]=now+8
+        if now-float(active.get("stop_amendment_last_warning_at",0))>=30:
+            self.emit("WARN","native_stop_edit_deferred",reason=reason,
+                      existing_stop=active["stop"],target_stop=target,mark=mark)
+            active["stop_amendment_last_warning_at"]=now
+        self.db.set("active",active)
+
     def manage_stop(self,mark):
-        """Maintain ONE verified native mark-triggered stop, never loosen it."""
+        """Tighten native stop only while Demo verifies both price and protection.
+
+        Delta may reject a stop update when mark changes between the last
+        observation and PUT. A verified ORIGINAL stop can remain in place for
+        a noncritical trailing update; unverified protection must still
+        emergency-close and halt. No PUT is ever retried.
+        """
         active=self.db.get("active")
         if not active:return
         side=1 if active["side"]=="buy" else -1
         entry=float(active["entry"])
         stop=float(active["stop"])
         desired=stop
-        # Native pre-liquidation stop is based on Delta's *actual position* price.
+        critical_preliq_move=False
         if getattr(self.cfg,"preliq_enabled",True):
             near=active.get("preliq_stop")
             if near is None and getattr(self.cfg,"margin_mode","isolated")!="portfolio":
@@ -549,6 +613,8 @@ class Bot:
                 except ValueError:
                     self.emergency_close(active,"pre_liquidation_stop_invalid_or_near_entry")
                     return
+                critical_preliq_move=(guarded>stop+self.tick/2 if side==1
+                                      else guarded<stop-self.tick/2)
                 desired=max(desired,guarded) if side==1 else min(desired,guarded)
 
         best=float(active["best"])
@@ -562,32 +628,126 @@ class Bot:
         active["best"]=best
         self.db.set("active",active)
 
-        # A stop that is already crossed should never be submitted/edited
-        # as though it will protect the open position.
-        if stop_crossed(active["side"],mark,desired):
-            self.emergency_close(active,"protective_stop_already_crossed_by_mark")
+        if not math.isfinite(desired) or desired<=0:
+            self.emergency_close(active,"invalid_computed_native_stop")
             return
+        # Verify ORIGINAL order before deciding a trail target was touched.
+        # A noncritical trailing target crossed while the prior STOP is still
+        # verified is a normal reduce-only strategy exit, not a permanent halt.
         if not self.protect(active):
+            return
+        if stop_crossed(active["side"],mark,desired):
+            if critical_preliq_move or stop_crossed(active["side"],mark,stop):
+                self.emergency_close(active,"protective_stop_already_crossed_by_mark")
+            else:
+                self.strategy_close(active,"trailing_stop_reached_before_amendment")
             return
 
         should_move=(desired>stop+self.tick/2 if side==1 else desired<stop-self.tick/2)
         if not should_move:return
+        if (not critical_preliq_move and
+                time.time()<float(active.get("stop_amendment_backoff_until",0))):
+            return
+
+        # Check an independent, fresh DEMO mark IMMEDIATELY before PUT, rather
+        # than using the snapshot obtained before position/account GETs.
+        try:
+            _,fresh_mark=self.demo_execution_snapshot()
+        except Exception as exc:
+            self.emit("ERROR","native_stop_mark_unavailable",
+                      error_type=type(exc).__name__)
+            self.emergency_close(active,"cannot_verify_demo_mark_before_native_stop_edit")
+            return
+
+        # If the proposed trailing stop was already touched, the requested
+        # profit-protection exit is due: submit a single reduce-only close,
+        # leaving the previously verified native stop in place until flat.
+        if stop_crossed(active["side"],fresh_mark,desired):
+            if critical_preliq_move or stop_crossed(active["side"],fresh_mark,stop):
+                self.emergency_close(active,"native_stop_guard_crossed_before_edit")
+            else:
+                self.strategy_close(active,"trailing_stop_reached_before_edit")
+            return
+
+        # Extra margin is for network/mark jitter, NOT a new strategy stop
+        # level. Keep the existing verified native stop instead of repeatedly
+        # sending an edit that would trigger immediately.
+        buffer=max(4*self.tick,abs(fresh_mark)*0.00001)
+        gap=(fresh_mark-desired)*side
+        if gap<buffer:
+            if critical_preliq_move:
+                self.emergency_close(active,"native_preliq_stop_too_close_to_demo_mark")
+            else:
+                self.defer_stop_amendment(active,"target_too_close_to_demo_mark",
+                                          fresh_mark,desired)
+            return
+
+        amendment_error=None
         try:
             self.delta.edit_stop(self.pid,active["stop_id"],desired)
-            matching=[o for o in self.matching_orders()
-                      if int(o.get("id",-1))==active["stop_id"]]
-            if len(matching)!=1 or abs(float(matching[0]["stop_price"])-desired)>self.tick/2:
-                raise RuntimeError("Exchange did not confirm stop edit")
         except Exception as exc:
-            self.emit("ERROR","protective_stop_tighten_unverified",
-                      target_stop=desired,reason=str(exc))
-            self.emergency_close(active,"could_not_confirm_pre_liquidation_stop_edit")
+            amendment_error=exc
+
+        state="unverified"
+        # Never repeat an ambiguous PUT. Read exchange order/position state,
+        # with small bounded delays to accommodate an eventual-consistent GET.
+        for check in range(3):
+            try:
+                state=self.verified_amendment_status(active,stop,desired)
+            except Exception:
+                state="unverified"
+            if state in ("target","flat"):
+                break
+            if state=="old" and amendment_error is not None:
+                break
+            if check<2:
+                time.sleep(.3*(check+1))
+
+        if state=="flat":
+            # A native stop might have filled while the amendment was
+            # processing. Reconcile the zero exchange position before deciding
+            # to send ANY close order.
+            self.reconcile(fresh_mark)
             return
-        active["stop"]=desired
-        self.db.set("active",active)
-        self.emit("INFO","stop_tightened",new_stop=desired,
-                  exchange_liquidation_price=active.get("exchange_liquidation_price"),
-                  preliquidation_buffer=active.get("preliq_buffer"),mark=mark)
+        if state=="target":
+            active["stop"]=desired
+            active["stop_last_edit_at"]=time.time()
+            active.pop("stop_amendment_backoff_until",None)
+            self.db.set("active",active)
+            self.emit("INFO","stop_tightened",new_stop=desired,
+                      exchange_liquidation_price=active.get("exchange_liquidation_price"),
+                      preliquidation_buffer=active.get("preliq_buffer"),
+                      mark=fresh_mark)
+            return
+
+        # The server returned a *specific known* immediate-trigger rejection.
+        # Its existing ORIGINAL protective stop was independently verified.
+        if (state=="old" and amendment_error is not None and
+                "immediate_execution_stop_order" in str(amendment_error)):
+            try:
+                _,after_mark=self.demo_execution_snapshot()
+            except Exception as exc:
+                self.emit("ERROR","native_stop_recheck_failed",
+                          error_type=type(exc).__name__)
+                self.emergency_close(active,"cannot_verify_demo_mark_after_stop_rejection")
+                return
+            if critical_preliq_move or stop_crossed(active["side"],after_mark,stop):
+                self.emergency_close(active,"native_stop_rejected_critical_risk")
+            elif stop_crossed(active["side"],after_mark,desired):
+                self.strategy_close(active,"trailing_stop_reached_on_edit_rejection")
+            else:
+                self.defer_stop_amendment(active,"immediate_execution_stop_order",
+                                          after_mark,desired)
+            return
+
+        # Unknown response, missing/unsafe stop, different stop price or
+        # critical exposure: keep previous fail-closed emergency behavior.
+        self.emit("ERROR","protective_stop_tighten_unverified",
+                  target_stop=desired,
+                  reason=str(amendment_error)[:180] if amendment_error else
+                         "exchange_amendment_not_confirmed",
+                  verification_state=state)
+        self.emergency_close(active,"could_not_confirm_pre_liquidation_stop_edit")
 
     def on_bar(self,frame,price,mark):
         bar_ts=int(frame.index[-1].timestamp())
