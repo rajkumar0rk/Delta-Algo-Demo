@@ -22,20 +22,31 @@ class Delta:
             signed=(method+stamp+path+query+payload).encode()
             sig=hmac.new(self.conf.secret.encode(),signed,hashlib.sha256).hexdigest()
             hdr.update({"api-key":self.conf.key,"timestamp":stamp,"signature":sig})
-        # Do not auto-retry a POST/PUT/DELETE: outcome may be unknown after timeout.
-        try:
-            r=self.session.request(method,self.conf.base_url+path+query,
-                 data=payload or None,headers=hdr,timeout=(3,12))
-            if r.status_code>=400:
-                raise DeltaError("HTTP "+str(r.status_code)+" "+r.text[:320])
-            data=r.json()
-            if not isinstance(data,dict):
-                raise DeltaError("Malformed Delta API response (expected object)")
-            if data.get("success") is not True:
-                raise DeltaError("API rejected request: "+str(data.get("error",data))[:320])
-            return data if envelope else data.get("result",data)
-        except requests.RequestException as e:
-            raise DeltaError("Transport outcome unclear: "+str(e)) from e
+        # Read-only GET requests may be repeated on transient HTTP/network
+        # problems. A POST/PUT/DELETE may already have executed: NEVER retry it.
+        attempts=3 if method=="GET" else 1
+        for attempt in range(attempts):
+            try:
+                r=self.session.request(method,self.conf.base_url+path+query,
+                     data=payload or None,headers=hdr,timeout=(3,12))
+                if r.status_code>=400:
+                    if (method=="GET" and r.status_code in (429,500,502,503,504)
+                            and attempt+1<attempts):
+                        time.sleep(.25*(attempt+1))
+                        continue
+                    raise DeltaError("HTTP "+str(r.status_code)+" "+r.text[:320])
+                data=r.json()
+                if not isinstance(data,dict):
+                    raise DeltaError("Malformed Delta API response (expected object)")
+                if data.get("success") is not True:
+                    raise DeltaError("API rejected request: "+str(data.get("error",data))[:320])
+                return data if envelope else data.get("result",data)
+            except requests.RequestException as e:
+                if method=="GET" and attempt+1<attempts:
+                    time.sleep(.25*(attempt+1))
+                    continue
+                raise DeltaError("Transport outcome unclear: "+str(e)) from e
+        raise DeltaError("Read-only API request failed after bounded retries")
     def product(self,symbol="BTCUSD"):
         return self.request("GET","/v2/products/"+symbol)
     def ticker(self,symbol="BTCUSD"):
