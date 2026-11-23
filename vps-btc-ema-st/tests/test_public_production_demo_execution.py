@@ -191,3 +191,48 @@ def test_options_paper_uses_only_public_client(tmp_path):
     assert not hasattr(b.api,"place_order")
     assert b.api.session.headers.get("api-key") is None
     b.db.close()
+
+
+def test_flat_demo_bot_does_not_require_demo_ticker_for_public_poll(tmp_path):
+    cfg=config(tmp_path,trading=True)
+    bot=Bot(cfg)
+    bot.public_snapshot=lambda:(1700,1701)
+    bot.demo_execution_snapshot=lambda:(_ for _ in ()).throw(
+        AssertionError("No DEMO ticker necessary when flat and not entering"))
+    checks=[]
+    bot.reconcile=lambda mark:checks.append(mark)
+    bot.db.set("fills_last_poll",time.time())
+    duration=3600
+    bot.db.set("processed_bar",int((time.time()-10)//duration)*duration-duration)
+    bot.tick_once()
+    assert checks==[1701]
+    hb=bot.db.get("heartbeat")
+    assert hb["market_data_status"]=="healthy"
+    assert hb["market_data_source"]=="india_production_public"
+    assert hb["execution_source"]=="delta_demo"
+    bot.db.close()
+
+
+def test_new_demo_order_requires_exchange_mark_before_entry(tmp_path,monkeypatch):
+    import pandas as pd
+    import bot as bot_module
+    b=Bot(config(tmp_path,trading=True))
+    candle=pd.Timestamp("2026-11-20T10:00:00Z")
+    frame=pd.DataFrame({"open":[1700.0],"high":[1701.0],"low":[1699.0],
+                        "close":[1700.5],"volume":[50.0]},index=[candle])
+    b.db.set("processed_bar",int(candle.timestamp())-3600)
+    monkeypatch.setattr(bot_module,"indicators",lambda x:pd.DataFrame(
+        {"dir":[-1]},index=x.index))
+    monkeypatch.setattr(bot_module,"signal",lambda *a,**kw:{
+        "side":"buy","bar_ts":int(candle.timestamp()),"signal_close":1700.5,
+        "stop_distance_points":10.0,"atr_ratio":1,"volume_ratio":2})
+    checks=[]
+    def require_demo_mark():
+        checks.append(True)
+        raise MarketDataError("TICKER_STALE")
+    b.demo_execution_snapshot=require_demo_mark
+    with pytest.raises(MarketDataError,match="TICKER_STALE"):
+        b.on_bar(frame,1700.5,1700.6)
+    assert checks==[True]
+    assert b.db.get("pending") is None
+    b.db.close()
