@@ -150,9 +150,18 @@ class Bot:
         duration=self.strategy_bar_seconds
         start=int((now-10)//duration)*duration-1000*duration
         # Candle history usually timestamped by bar open; no live/partial bars.
-        raw=self.market_data.candles(start,int(now)+1,symbol=self.cfg.symbol,
-                               resolution="1h" if duration==3600 else "15m")
-        frame=closed_bars(raw,now,bar_seconds=duration)
+        for attempt in range(2):
+            raw=self.market_data.candles(start,int(now)+1,symbol=self.cfg.symbol,
+                                   resolution="1h" if duration==3600 else "15m")
+            try:
+                frame=closed_bars(raw,now,bar_seconds=duration)
+                break
+            except ValueError:
+                if attempt:
+                    raise
+                # A temporarily incomplete public candle response must never
+                # become a partial-bar signal. Re-read once, then fail closed.
+                time.sleep(.35)
         if len(frame)<100:raise ValueError("Insufficient history")
         self.db.set("last_market_bar",str(frame.index[-1]))
         return frame
