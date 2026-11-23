@@ -1,4 +1,4 @@
-name: Stage hybrid public feed candidate (no trading service changes)
+name: Safely stage and activate production-public feed with Demo-only execution
 on:
   push:
     branches: [main]
@@ -28,7 +28,7 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
-          bash -n deploy/stage_live_public_feed_20261123.sh
+          bash -n deploy/stage_live_public_feed_20261123.sh deploy/activate_hybrid_feed_guarded_20261123.sh
           python -m pip install -q -r vps-btc-ema-st/requirements.txt
           python -m compileall -q vps-btc-ema-st
           (cd vps-btc-ema-st && MODE=demo TRADING_ENABLED=false python -m pytest -q tests)
@@ -59,3 +59,7 @@ jobs:
             "tar -C ~/delta-algo-demo/shared/hybrid-public-feed/$GITHUB_SHA/vps-btc-ema-st -xzf -"
           ssh "${opts[@]}" "$host" "bash -s -- '$GITHUB_SHA'" \
             < deploy/stage_live_public_feed_20261123.sh
+          # Never update the global current symlink. Each lane migrates only
+          # under its own journal and exchange preflight; otherwise it skips.
+          ssh "${opts[@]}" "$host" "bash -s -- '$GITHUB_SHA'" \
+            < deploy/activate_hybrid_feed_guarded_20261123.sh
