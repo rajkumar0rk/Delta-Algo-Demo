@@ -583,13 +583,16 @@ def v4_timeline(lane:str,limit:int=Query(80,ge=1,le=250)):
     target=_require_lane(lane)
     _,directory,error=_config(target)
     if error:
-        raise HTTPException(409,"Strategy config invalid")
+        return {"lane":lane,"events":[],"intents":[],"source":"journal",
+                "status":"unavailable","error":"Strategy configuration invalid"}
     try:
         conn=_readonly_db(directory)
     except (sqlite3.Error,OSError):
-        raise HTTPException(503,"Journal unavailable")
+        return {"lane":lane,"events":[],"intents":[],"source":"journal",
+                "status":"unavailable","error":"Journal read unavailable"}
     if conn is None:
-        return {"lane":lane,"events":[],"intents":[],"source":"journal"}
+        return {"lane":lane,"events":[],"intents":[],"source":"journal",
+                "status":"unavailable","error":"Journal not found"}
     try:
         result=order_timeline(conn,limit=limit)
         return {"lane":lane,**result,"source":"journal"}
