@@ -141,6 +141,9 @@ curl -fsS --max-time 3 -D - -o /dev/null http://127.0.0.1:8766/ \
     | grep -iq "content-security-policy:.*script-src 'self';" || {
       echo "Preview CSP does not allow same-origin external scripts"; exit 4;
     }
+curl -fsS --max-time 3 http://127.0.0.1:8766/dashboard-v4.js | "$APP/.venv/bin/python" -c 'import sys;assert "dataset.dashboardV4" in sys.stdin.read()' || { echo "V4 client unavailable in preview"; exit 4; }
+curl -fsS --max-time 3 http://127.0.0.1:8766/dashboard-v4.css | "$APP/.venv/bin/python" -c 'import sys;assert "Delta Command V4" in sys.stdin.read()' || { echo "V4 stylesheet unavailable in preview"; exit 4; }
+curl -fsS --max-time 3 http://127.0.0.1:8766/api/dashboard/v4/assurance | "$APP/.venv/bin/python" -c 'import json,sys;d=json.load(sys.stdin);assert len(d["lanes"])==8 and d["readiness"]["real_money_readiness"]=="NO_GO"' || { echo "V4 assurance API invalid in preview"; exit 4; }
 stop_preview
 trap - EXIT
 echo "PREVIEW_OK: nine services found on loopback without touching orders/bots"
