@@ -252,6 +252,16 @@ async function v4LoadTimeline(force=false){
   const body=await response.json();
   if(lane!==v4State.selected||view!=="assurance")return;
   const root=v4El("v4-timeline");root.replaceChildren();
+  if(body.status==="unavailable"){
+   v4El("v4-timeline-status").textContent="Timeline unavailable: "+(body.error||"No verified journal data");
+   const intents=v4El("v4-intents");intents.replaceChildren();
+   const row=document.createElement("tr"),td=document.createElement("td");
+   td.colSpan=4;td.textContent="Cannot display unverified order intents";row.append(td);intents.append(row);
+   const note=document.createElement("div");note.className="v3-empty";
+   note.textContent="No lifecycle evidence is displayed because the journal is unavailable.";root.append(note);
+   v4State.lastTimelineLane=lane;v4State.lastTimelineAt=Date.now();
+   return;
+  }
   for(const event of body.events||[]){
    const card=document.createElement("div");
    card.className="v4-event "+(event.level==="ERROR"?"error":event.level==="WARN"?"warn":"");
