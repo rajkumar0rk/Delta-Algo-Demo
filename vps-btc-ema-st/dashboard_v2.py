@@ -89,7 +89,8 @@ VISIBLE_TRADE_FIELDS={
     "exit_value_usd","gross_pnl_usd","commissions_usd","gst_usd",
     "net_pnl_usd","reason","option_buy_ask","option_exit_bid",
     "margin_usd","liq_proxy","preliq_stop","assumed_scalper_offer",
-    "signal_bar_ts","entry_fee_usd","entry_gst_usd","entry_spread_pct"
+    "signal_bar_ts","entry_fee_usd","entry_gst_usd","entry_spread_pct",
+    "market_data_source"
 }
 REPORT_LIMIT=100
 
