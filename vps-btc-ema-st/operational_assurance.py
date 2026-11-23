@@ -245,6 +245,36 @@ def lane_assurance(conn,mode,asset,timeframe,now=None):
         attribution=fill_order_links(conn)
     else:
         attribution={"status":"paper_simulated_only","bot_only_pnl_verified":False}
+    wallet_status=_get(conn,"wallet_sync_status") or {}
+    wallet_status=wallet_status if isinstance(wallet_status,dict) else {}
+    wallet_age=None
+    try:wallet_age=round(max(0,now-_stamp(_get(conn,"wallet_synced_at"))),1)
+    except (ValueError,TypeError,OverflowError):pass
+    wallet_funding=[]
+    wallet_total=0
+    unallocated_funding=0
+    if mode=="futures_order":
+        product=_get(conn,"product") or {}
+        product_id=product.get("id") if isinstance(product,dict) else None
+        try:
+            wallet_total=int(conn.execute("SELECT COUNT(*) FROM wallet_transactions").fetchone()[0])
+            unallocated_funding=int(conn.execute(
+                "SELECT COUNT(*) FROM wallet_transactions "
+                "WHERE transaction_type='funding' AND product_id IS NULL").fetchone()[0])
+            if product_id is not None:
+                for row in conn.execute(
+                    "SELECT asset_symbol,COUNT(*) AS n,SUM(amount) AS amount "
+                    "FROM wallet_transactions "
+                    "WHERE transaction_type='funding' AND product_id=? "
+                    "GROUP BY asset_symbol ORDER BY asset_symbol LIMIT 12",
+                    (int(product_id),)):
+                    wallet_funding.append({
+                        "currency":str(row["asset_symbol"])[:22],
+                        "transactions":int(row["n"]),
+                        "signed_amount":round(float(row["amount"]),8),
+                    })
+        except (sqlite3.OperationalError,ValueError,TypeError):
+            wallet_total=0
     return {
       "mode":mode,"asset":asset,"timeframe":timeframe,
       "observed_at_utc":datetime.fromtimestamp(now,timezone.utc).isoformat(),
@@ -276,8 +306,16 @@ def lane_assurance(conn,mode,asset,timeframe,now=None):
       "cost_reconciliation":{
         "fill_commissions":"exchange_reported_per_fill" if mode=="futures_order" else "paper_modeled",
         "gst":"estimated_18_percent" if mode=="futures_order" else "paper_modeled",
-        "funding":"not_reconciled_from_wallet_transactions" if mode=="futures_order" else "paper_not_exchange",
-        "wallet_adjustments":"not_reconciled" if mode=="futures_order" else "paper_only",
+        "funding":("partial_account_wallet_transactions_observed"
+                   if mode=="futures_order" and wallet_status.get("status")=="partial_observed"
+                   else "not_reconciled_from_wallet_transactions")
+                   if mode=="futures_order" else "paper_not_exchange",
+        "wallet_adjustments":"not_fully_reconciled" if mode=="futures_order" else "paper_only",
+        "wallet_transactions_observed":wallet_total if mode=="futures_order" else None,
+        "wallet_data_age_seconds":wallet_age,
+        "funding_by_product_currency":wallet_funding,
+        "unallocated_account_funding_entries":unallocated_funding,
+        "wallet_capture_scope":"since_first_bot_start_with_overlap_only",
         "exact_bot_net_pnl_verified":False,
       },
       "unresolved_order_intents":intents,
