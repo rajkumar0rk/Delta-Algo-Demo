@@ -222,7 +222,7 @@ done
 
 # Verify the browser HTML and current runtime data through localhost.
 curl -fsS --max-time 3 http://127.0.0.1:8765/ \
-    | "$APP/.venv/bin/python" -c 'import sys;assert "<title>Delta Command V3 · Trading Operations</title>" in sys.stdin.read()' || { echo "Unexpected V3 HTML title"; exit 6; }
+    | "$APP/.venv/bin/python" -c 'import sys;assert "<title>Delta Command V4 · Evidence &amp; Trading Operations</title>" in sys.stdin.read()' || { echo "Unexpected V4 HTML title"; exit 6; }
 curl -fsS --max-time 3 http://127.0.0.1:8765/dashboard.js \
     | grep -q 'dashboardJs="ready"' || { echo "Browser script unavailable after deploy"; exit 6; }
 curl -fsS --max-time 3 http://127.0.0.1:8765/dashboard-v3.js | "$APP/.venv/bin/python" -c 'import sys;assert "dataset.dashboardV3" in sys.stdin.read()' || { echo "V3 browser script unavailable"; exit 6; }
