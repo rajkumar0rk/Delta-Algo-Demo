@@ -21,14 +21,14 @@ for lane in BTC_futures ETH_futures BTC_futures_paper15m ETH_futures_paper15m BT
 done
 
 preflight() {
-  PYTHONPATH="$APP" "$APP/.venv/bin/python" - "$ROOT" "$1" <<'PY'
+  PYTHONPATH="$APP" "$APP/.venv/bin/python" - "$ROOT" "$1" "${2:-all}" <<'PY'
 import json,sqlite3,sys,time,math
 from pathlib import Path
 from types import SimpleNamespace
 from dotenv import dotenv_values
 from delta import Delta
 from bot import position_size,result_list
-root=Path(sys.argv[1]);phase=sys.argv[2]
+root=Path(sys.argv[1]);phase=sys.argv[2];scope=sys.argv[3]
 base=dotenv_values(root/"shared/.env")
 def require(cond,reason):
     if not cond:raise SystemExit("RECOVERY_BLOCKED="+reason)
@@ -39,7 +39,7 @@ api=Delta(SimpleNamespace(base_url="https://cdn-ind.testnet.deltaex.org",
     key=base["DELTA_DEMO_API_KEY"],secret=base["DELTA_DEMO_API_SECRET"]))
 identity=api.account_identity()
 require(identity.get("margin_mode")=="portfolio","margin_mode_changed")
-for asset in ("BTC","ETH"):
+for asset in (("BTC","ETH") if scope=="all" else (scope,)):
     lane=dotenv_values(root/"shared/lane-env"/f"{asset}_futures.env")
     require(lane.get("MODE","demo")=="demo","lane_not_demo_"+asset)
     require(lane.get("ASSET")==asset and lane.get("MARKET")=="futures","wrong_lane_"+asset)
@@ -113,7 +113,7 @@ for ASSET in BTC ETH; do
     echo "RECOVERY_BLOCKED=unexpected_running_${ASSET}"; exit 4;
   fi
   # Account and exchange must still be flat, even if another actor traded.
-  preflight during
+  preflight during "$ASSET"
   "$APP/.venv/bin/python" - "$ROOT" "$APP/app.py" "$ASSET" <<'PY'
 import os,subprocess,sys
 from pathlib import Path
