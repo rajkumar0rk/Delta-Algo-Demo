@@ -130,9 +130,12 @@ def test_unverified_native_stop_after_rejection_keeps_emergency_close(tmp_path):
 
 def test_unsafe_wrong_id_and_late_partial_position_never_bypass_emergency(tmp_path):
     b,order=setup_bot(tmp_path)
-    b.delta.edit_stop=lambda *a:(_ for _ in ()).throw(
-        DeltaError("HTTP 400 immediate_execution_stop_order"))
-    order["id"]=99
+    def reject_then_replace(*a):
+        # The FIRST protect() sees ID=455. The post-PUT authenticated read
+        # must refuse an unrelated ID=99 even if stop fields are otherwise same.
+        order["id"]=99
+        raise DeltaError("HTTP 400 immediate_execution_stop_order")
+    b.delta.edit_stop=reject_then_replace
     emergencies=[]
     b.emergency_close=lambda active,reason:emergencies.append(reason)
     b.manage_stop(60100.)
@@ -218,4 +221,16 @@ def test_failed_fresh_demo_ticker_before_edit_is_emergency(tmp_path):
     b.emergency_close=lambda active,reason:emergencies.append(reason)
     b.manage_stop(60100.)
     assert emergencies==["cannot_verify_demo_mark_before_native_stop_edit"]
+    b.db.close()
+
+
+def test_existing_stop_identity_cannot_be_silently_replaced(tmp_path):
+    b,order=setup_bot(tmp_path)
+    order["id"]=99
+    emergencies=[]
+    b.emergency_close=lambda active,reason:emergencies.append(reason)
+    b.delta.edit_stop=lambda *a:pytest.fail("Cannot edit a foreign stop order")
+    b.manage_stop(60100.)
+    assert emergencies==["native_stop_order_identity_changed"]
+    assert b.db.get("active")["stop_id"]==455
     b.db.close()
