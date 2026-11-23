@@ -386,6 +386,14 @@ class Bot:
                 return False
             active["stop_id"]=int(found["id"])
             self.db.set("active",active)
+            # Persist a timestamped authenticated ORDER observation. The
+            # dashboard must age this evidence, never call it live forever.
+            self.db.set("native_stop_verification",{
+                "status":"verified","verified_at":time.time(),
+                "side":active["side"],"size":int(active["size"]),
+                "stop_price":float(active["stop"]),
+                "product_id":int(self.pid),
+            })
             return True
         # If a stop existed earlier, its disappearance is an emergency.
         if active.get("stop_id"):
@@ -497,6 +505,7 @@ class Bot:
             self.emit("INFO","position_flat_detected",was_size=active["size"],
                       entry=active["entry"],initial_stop=active["initial_stop"])
             self.db.set("active",None)
+            self.db.set("native_stop_verification",None)
             self.db.set("exit_pending",None)
             self.db.set("closed_today",self.db.get("closed_today",0)+1)
             # Check no orphan stop order. Do not cancel unrelated orders.
@@ -714,6 +723,11 @@ class Bot:
             active["stop_last_edit_at"]=time.time()
             active.pop("stop_amendment_backoff_until",None)
             self.db.set("active",active)
+            self.db.set("native_stop_verification",{
+                "status":"verified","verified_at":time.time(),
+                "side":active["side"],"size":int(active["size"]),
+                "stop_price":float(desired),"product_id":int(self.pid),
+            })
             self.emit("INFO","stop_tightened",new_stop=desired,
                       exchange_liquidation_price=active.get("exchange_liquidation_price"),
                       preliquidation_buffer=active.get("preliq_buffer"),
