@@ -10,6 +10,7 @@ from delta import Delta,DeltaError
 from public_market import PublicMarket, MarketDataError, validate_underlying, category
 from store import Store
 from audit import sync_fills,summarize_fills
+from wallet_audit import sync_wallet_transactions
 from signals import BAR_SECONDS,closed_bars,signal,indicators,quantize_stop,size_contracts,trailing_points,strategy_seconds,PROFILE_LEGACY
 from preliq import (pre_liq_buffer,pre_liq_stop,effective_stop,
                     reported_liquidation,estimate_liquidation,stop_crossed)
@@ -883,6 +884,21 @@ class Bot:
                 self.db.set("exchange_equity_usd",wallet_equity(self.delta.wallet()))
                 if self.db.get("halted"):
                     raise RuntimeError("Trading halted after exchange liquidation or fill audit")
+        if self.cfg.trading and time.time()-self.db.get("wallet_last_attempt",0)>300:
+            # Funding/commission rebates belong to the account ledger, NOT
+            # automatically to this bot's net P&L. Never halt/retry orders
+            # merely because an optional read-only wallet history GET fails.
+            self.db.set("wallet_last_attempt",time.time())
+            try:
+                imported=sync_wallet_transactions(self.delta,self.db)
+                if imported:
+                    self.emit("INFO","wallet_transactions_synced",count=imported)
+            except Exception as exc:
+                self.db.set("wallet_sync_status",{
+                    "status":"unavailable","error_type":type(exc).__name__,
+                    "at":time.time()})
+                self.emit("WARN","wallet_transaction_sync_degraded",
+                          error_type=type(exc).__name__)
         # Pull candles once per completed 15m bar, not 1m.
         last=self.db.get("processed_bar")
         duration=self.strategy_bar_seconds
