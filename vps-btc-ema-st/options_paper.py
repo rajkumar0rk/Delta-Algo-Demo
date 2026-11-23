@@ -152,9 +152,16 @@ class OptionsPaperBot:
         now=time.time()
         duration=self.signal_bar_seconds
         start=int((now-10)//duration)*duration-1000*duration
-        candles=self.api.candles(start,int(now)+1,symbol=self.cfg.symbol,
-                                 resolution="1h" if duration==3600 else "15m")
-        f=closed_bars(candles,now,bar_seconds=duration)
+        for attempt in range(2):
+            candles=self.api.candles(start,int(now)+1,symbol=self.cfg.symbol,
+                                     resolution="1h" if duration==3600 else "15m")
+            try:
+                f=closed_bars(candles,now,bar_seconds=duration)
+                break
+            except ValueError:
+                if attempt:
+                    raise
+                time.sleep(.35)
         self.db.set("last_market_bar",str(f.index[-1]))
         return f
 
