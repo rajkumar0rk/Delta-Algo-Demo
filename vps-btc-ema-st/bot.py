@@ -393,6 +393,7 @@ class Bot:
                 "status":"verified","verified_at":time.time(),
                 "side":active["side"],"size":int(active["size"]),
                 "stop_price":float(active["stop"]),
+                "stop_id":int(active["stop_id"]),
                 "product_id":int(self.pid),
             })
             return True
@@ -727,7 +728,8 @@ class Bot:
             self.db.set("native_stop_verification",{
                 "status":"verified","verified_at":time.time(),
                 "side":active["side"],"size":int(active["size"]),
-                "stop_price":float(desired),"product_id":int(self.pid),
+                "stop_price":float(desired),"stop_id":int(active["stop_id"]),
+                "product_id":int(self.pid),
             })
             self.emit("INFO","stop_tightened",new_stop=desired,
                       exchange_liquidation_price=active.get("exchange_liquidation_price"),
