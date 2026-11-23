@@ -615,6 +615,11 @@ class Bot:
         if self.db.get("active") or self.db.get("pending") or self.db.get("exit_pending"):
             self.emit("INFO","skip",reason="already_busy")
             return
+        # A new Demo order must be based on a fresh DEMO execution quote/mark,
+        # not the production ticker used to generate this strategy signal.
+        # A stale Demo quote rejects the entry, never silently substitutes
+        # a production mark for a Demo native stop.
+        price,mark=self.demo_execution_snapshot()
         if position_size(self.exchange_position())!=0 or self.matching_orders():
             self.halt("Exchange not flat/clean at new entry candle")
         if getattr(self.cfg,"margin_mode","isolated")=="portfolio":
@@ -685,13 +690,15 @@ class Bot:
     def tick_once(self):
         # Public production observations drive the STRATEGY, not DEMO quotes.
         public_price,public_mark=self.public_snapshot()
+        price,mark=public_price,public_mark
         if self.cfg.trading:
-            # DEMO mark is authoritative for Demo-native stops/position risk,
-            # while candle signals come strictly from production.
-            price,mark=self.demo_execution_snapshot()
+            # DEMO mark is required whenever a bot-owned position/entry/exit is
+            # involved. While flat, reconcile exchange position and open
+            # orders read-only without a needless Demo ticker dependency.
+            # No stop decisions are made for flat bots.
+            if any(self.db.get(k) for k in ("active","pending","exit_pending")):
+                price,mark=self.demo_execution_snapshot()
             self.reconcile(mark)
-        else:
-            price,mark=public_price,public_mark
         if self.cfg.key and self.cfg.secret:
             if time.time()-self.db.get("fills_last_poll",0)>60:
                 # Record exchange liquidations, but no strategy-independent
