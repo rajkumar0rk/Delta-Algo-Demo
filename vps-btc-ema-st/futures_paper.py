@@ -87,6 +87,7 @@ class FuturesPaperBot(Bot):
             "strategy_profile":self.strategy_profile,
             "side":side,"size":sign*contracts,"contracts":contracts,"qty":qty,
             "entry":fill,"notional_usd":notional,"margin_usd":margin,
+            "market_data_source":"india_production_public",
             "entry_fee_gst_usd":fee,"entry_time":time.time(),
             "signal_bar_ts":s["bar_ts"],
             "initial_stop":stop,"strategy_atr_stop":quantize_stop(
@@ -137,7 +138,12 @@ class FuturesPaperBot(Bot):
             "assumed_scalper_offer":eligible,"reason":reason,
             "margin_usd":p["margin_usd"],"liq_proxy":p["liq_proxy"],
             "preliq_stop":p.get("preliq_stop"),"preliq_buffer":p.get("preliq_buffer"),
-            "underlying_exit_mark":mark}
+            "underlying_exit_mark":mark,
+            "market_data_source":(
+                "india_production_public" if p.get("market_data_source")==
+                    "india_production_public" else
+                "mixed_legacy_demo_entry_production_exit"
+            )}
         stats=paper_stats(self.db.paper_trades()+[trade],self.cfg.portfolio)
         # If the entire account was exhausted, wallet loss is capped in this paper ledger.
         self.db.paper_transition(end_cash,None,{
