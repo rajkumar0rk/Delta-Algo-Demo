@@ -1,0 +1,70 @@
+name: Deploy verified Demo native-stop fix when each order bot is flat
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/deploy-verified-native-stop-fix-20261123.yml
+permissions:
+  contents: read
+concurrency:
+  group: delta-demo-native-stop-fix-guarded
+  cancel-in-progress: false
+jobs:
+  unit-and-vps-staging:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: All offline tests and script safety checks
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          bash -n deploy/stage_native_stop_fix_20261123.sh
+          bash -n deploy/activate_native_stop_fix_guarded_20261123.sh
+          python -m pip install -q -r vps-btc-ema-st/requirements.txt
+          python -m compileall -q vps-btc-ema-st
+          (cd vps-btc-ema-st && MODE=demo TRADING_ENABLED=false python -m pytest -q tests)
+          # The production host must remain public-data-only.
+          grep -Fq 'immediate_execution_stop_order' vps-btc-ema-st/bot.py
+          grep -Fq 'verified_amendment_status' vps-btc-ema-st/bot.py
+          grep -Fq 'self.demo_execution_snapshot()' vps-btc-ema-st/bot.py
+      - name: Stage immutable app and guarded BTC/ETH stop-order upgrade
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          for val in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS"; do
+            [[ -n "$val" ]] || { echo "VPS access unavailable"; exit 2; }
+          done
+          port="${VPS_PORT:-22}"
+          [[ "$port" =~ ^[0-9]+$ ]] || exit 2
+          [[ "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ ]] || exit 2
+          key="$RUNNER_TEMP/native_stop_fix_key"
+          known="$RUNNER_TEMP/native_stop_fix_known"
+          printf '%s\n' "$VPS_SSH_KEY" > "$key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$known"
+          chmod 600 "$key" "$known"
+          trap 'rm -f "$key" "$known"' EXIT
+          args=(-i "$key" -p "$port" -o StrictHostKeyChecking=yes
+            -o "UserKnownHostsFile=$known" -o IdentitiesOnly=yes
+            -o BatchMode=yes -o ConnectTimeout=15)
+          host="$VPS_USER@$VPS_HOST"
+          ssh "${args[@]}" "$host" "mkdir -p -m 700 ~/delta-algo-demo/shared/native-stop-fix/$GITHUB_SHA/vps-btc-ema-st"
+          tar -C vps-btc-ema-st -czf - . | ssh "${args[@]}" "$host" \
+            "tar -C ~/delta-algo-demo/shared/native-stop-fix/$GITHUB_SHA/vps-btc-ema-st -xzf -"
+          ssh "${args[@]}" "$host" "mkdir -p -m 700 ~/delta-algo-demo/shared/native-stop-fix/$GITHUB_SHA/analysis"
+          tar -C analysis -czf - . | ssh "${args[@]}" "$host" \
+            "tar -C ~/delta-algo-demo/shared/native-stop-fix/$GITHUB_SHA/analysis -xzf -"
+          ssh "${args[@]}" "$host" "bash -s -- '$GITHUB_SHA'" \
+            < deploy/stage_native_stop_fix_20261123.sh
+          ssh "${args[@]}" "$host" "bash -s -- '$GITHUB_SHA'" \
+            < deploy/activate_native_stop_fix_guarded_20261123.sh
