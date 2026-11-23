@@ -18,11 +18,11 @@ function chip(status){const x=node("span",lower(status),"badge "+String(status||
 function tone(n){return n===null||n===undefined?"":Number(n)<0?"red":Number(n)>0?"green":""}
 function metric(label,value,hint,clazz){const el=node("div",null,"kpi");el.append(node("div",label,"label"),node("div",value,"big "+(clazz||"")),node("div",hint||"","hint"));return el}
 function setView(name){
- if(!["overview","strategies","ledger","performance","health","compare","incidents"].includes(name))return;
+ if(!["overview","strategies","ledger","performance","health","compare","incidents","assurance"].includes(name))return;
  view=name;
  document.querySelectorAll(".view").forEach(s=>s.hidden=s.id!=="view-"+name);
  document.querySelectorAll("[data-nav]").forEach(b=>b.classList.toggle("active",b.dataset.nav===name));
- const titles={overview:["Every strategy. One live view.","Nine independent services · Real Demo orders separated from paper estimates"],strategies:["Individual strategy details","Every setting, position, signal, and fee source"],ledger:["Trades, fills & events","Separate journal history per strategy"],performance:["Performance by strategy","Monthly paper P&L and costs, without double counting"],health:["Operational health & safety","Fresh heartbeats, process state and shared-account risks"],compare:["Compare strategy performance","Closed-trade metrics without mixing Demo exchange and paper accounts"],incidents:["Incident center","Current bot health and historical warning/error timeline"]};
+ const titles={overview:["Every strategy. One live view.","Nine independent services · Real Demo orders separated from paper estimates"],strategies:["Individual strategy details","Every setting, position, signal, and fee source"],ledger:["Trades, fills & events","Separate journal history per strategy"],performance:["Performance by strategy","Monthly paper P&L and costs, without double counting"],health:["Operational health & safety","Fresh heartbeats, process state and shared-account risks"],compare:["Compare strategy performance","Closed-trade metrics without mixing Demo exchange and paper accounts"],incidents:["Incident center","Current bot health and historical warning/error timeline"],assurance:["Execution assurance","Authenticated stop evidence, market quality, order timeline and reconciliation gaps"]};
  $("page-title").textContent=titles[name][0];$("page-subtitle").textContent=titles[name][1];
  if(name==="ledger")configureHistoryKind();
  if(model)render();if(name==="ledger")loadHistory();
