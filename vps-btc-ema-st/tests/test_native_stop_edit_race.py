@@ -234,3 +234,18 @@ def test_existing_stop_identity_cannot_be_silently_replaced(tmp_path):
     assert emergencies==["native_stop_order_identity_changed"]
     assert b.db.get("active")["stop_id"]==455
     b.db.close()
+
+
+def test_delayed_touch_after_deferred_amendment_is_normal_exit(tmp_path):
+    b,_=setup_bot(tmp_path)
+    b.delta.edit_stop=lambda *a:(_ for _ in ()).throw(
+        DeltaError("HTTP 400 immediate_execution_stop_order"))
+    b.manage_stop(60100.)
+    b.demo_execution_snapshot=lambda:(60045.,60045.)
+    exits=[]
+    b.strategy_close=lambda active,reason:exits.append(reason)
+    b.emergency_close=lambda *a:pytest.fail("Original stop protects until normal exit")
+    b.manage_stop(60045.)
+    assert exits==["trailing_stop_reached_before_amendment"]
+    assert b.db.get("halted") is None
+    b.db.close()
