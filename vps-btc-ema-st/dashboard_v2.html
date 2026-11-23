@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="dark">
-<title>Delta Command V3 · Trading Operations</title>
+<title>Delta Command V4 · Evidence &amp; Trading Operations</title>
 <style>
 :root{--bg:#080f1d;--shell:#0b1424;--surface:#101d30;--surface2:#14243a;--raised:#192a41;--line:#23364f;--text:#e9f3ff;--muted:#91a8c3;--soft:#69839f;--teal:#5be0ca;--blue:#75a7ff;--good:#5fe0af;--warn:#f5c47c;--bad:#ff8394;--violet:#a99bff;--shadow:0 14px 50px #0206114d}
 *{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;font:13.5px/1.55 Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--text);background:radial-gradient(70vw 32vw at 73% -10%,#10294a 0%,transparent 85%),var(--bg)}
@@ -26,11 +26,12 @@ a{color:var(--teal);text-decoration:none}a:hover{text-decoration:underline}.layo
 @media(max-width:510px){.lane-grid{grid-template-columns:1fr}.mast h1{font-size:24px}.mast{display:block}.mast-controls{margin-top:14px}.detail-kpis{grid-template-columns:1fr 1fr;gap:8px}.panel{padding:14px}.section-controls select,.filter{min-width:100%;width:100%}.chart-row{grid-template-columns:60px 1fr 75px;gap:7px}}
 </style>
 <link rel="stylesheet" href="/dashboard-v3.css">
+<link rel="stylesheet" href="/dashboard-v4.css">
 </head>
 <body>
 <div class="layout">
 <aside class="sidebar">
- <div class="brand"><div class="brand-logo">◈</div><div><div class="brand-name">Delta Command <span style="color:var(--teal);font-size:10px">V3</span></div><div class="brand-sub">STRATEGY OPERATIONS</div></div></div>
+ <div class="brand"><div class="brand-logo">◈</div><div><div class="brand-name">Delta Command <span style="color:var(--teal);font-size:10px">V4</span></div><div class="brand-sub">STRATEGY OPERATIONS</div></div></div>
  <div class="nav-label">WORKSPACE</div>
  <nav class="nav" aria-label="Dashboard sections">
   <button data-nav="overview" class="active"><span class="nav-icon">▦</span> Overview</button>
@@ -40,6 +41,7 @@ a{color:var(--teal);text-decoration:none}a:hover{text-decoration:underline}.layo
   <button data-nav="health"><span class="nav-icon">◉</span> Health &amp; safety</button>
   <button data-nav="compare"><span class="nav-icon">▥</span> Compare strategies</button>
   <button data-nav="incidents"><span class="nav-icon">⚠</span> Incident center</button>
+  <button data-nav="assurance"><span class="nav-icon">◈</span> Execution assurance</button>
  </nav>
  <div class="sidebar-bottom"><div><i class="tiny-dot"></i>Delta Exchange India</div><div style="margin-top:8px"><b>DEMO</b> · No real money order access</div><div style="margin-top:8px">Dashboard is read-only.<br>Trading services run independently.</div></div>
 </aside>
@@ -53,19 +55,24 @@ a{color:var(--teal);text-decoration:none}a:hover{text-decoration:underline}.layo
  <div class="banner"><b>Execution clarity:</b> BTC and ETH 1H futures can write orders on the shared Delta Demo Portfolio Margin account. The other six trading strategies are independent <b>paper simulations</b>. Shared exchange equity is displayed per symbol but must <b>never be added together</b>.</div>
  <section class="view" id="view-overview">
   <div class="kpis" id="overview-kpis"><div class="kpi">Loading current service health…</div></div>
-  <div class="v3-overview-block" id="v3-overview-alert" aria-live="polite"></div>
-  <div class="v3-surface v3-overview-block">
+  <details class="v4-customizer"><summary>Customize dashboard</summary><div class="v4-toggle-grid">
+    <label><input type="checkbox" id="v4-show-alert" checked> Operational alert banner</label>
+    <label><input type="checkbox" id="v4-show-positions" checked> Position monitor</label>
+    <label><input type="checkbox" id="v4-show-fleet" checked> Strategy fleet</label>
+    <label><input type="checkbox" id="v4-show-notes" checked> Account notes and activity</label></div><p class="v3-subnote">Display settings are saved only in this browser. Hiding a widget never changes any bot or alert.</p></details>
+  <div class="v3-overview-block" id="v3-overview-alert" aria-live="polite" data-v4-panel="alert"></div>
+  <div class="v3-surface v3-overview-block" data-v4-panel="positions">
    <div class="v3-headline"><div><h2>Live position monitor</h2><p>Journal positions and protective levels · never assume a saved stop is exchange-verified</p></div><span class="v3-tag">AUTOMATIC UPDATE · 5S</span></div>
    <div class="v3-positions-grid" id="v3-positions"><div class="v3-empty">Loading positions…</div></div>
   </div>
-  <div class="section-head"><div><h2>Strategy fleet</h2><p>Filter by asset and execution mode; open any card for details</p></div>
+  <div class="section-head" data-v4-panel="fleet-header"><div><h2>Strategy fleet</h2><p>Filter by asset and execution mode; open any card for details</p></div>
    <div class="v3-quick"><label class="v3-compact-label">Asset <select id="v3-asset-filter" aria-label="Filter strategies by asset"><option value="all">BTC + ETH</option><option value="BTC">BTC</option><option value="ETH">ETH</option></select></label>
    <label class="v3-compact-label">Execution <select id="v3-mode-filter" aria-label="Filter strategies by execution"><option value="all">All strategies</option><option value="demo">Demo orders</option><option value="paper">Paper simulation</option></select></label></div></div>
-  <div class="section-head"><div><h2>Exchange-order strategies</h2><p>1-hour futures · Real orders on Demo only</p></div><span class="pill order">2 ORDER-WRITING</span></div>
-  <div class="lane-grid" id="overview-exchange"></div>
-  <div class="section-head"><div><h2>Forward paper strategies</h2><p>15-minute futures, 15-minute options and 1-hour options</p></div><span class="pill paper">6 PAPER LANES</span></div>
-  <div class="lane-grid" id="overview-paper"></div>
-  <div class="split" style="margin-top:18px">
+  <div class="section-head" data-v4-panel="fleet-demo-header"><div><h2>Exchange-order strategies</h2><p>1-hour futures · Real orders on Demo only</p></div><span class="pill order">2 ORDER-WRITING</span></div>
+  <div class="lane-grid" id="overview-exchange" data-v4-panel="fleet-demo"></div>
+  <div class="section-head" data-v4-panel="fleet-paper-header"><div><h2>Forward paper strategies</h2><p>15-minute futures, 15-minute options and 1-hour options</p></div><span class="pill paper">6 PAPER LANES</span></div>
+  <div class="lane-grid" id="overview-paper" data-v4-panel="fleet-paper"></div>
+  <div class="split" data-v4-panel="notes" style="margin-top:18px">
    <div class="panel"><h3>Account and portfolio notes</h3><div id="overview-notes"></div></div>
    <div class="panel"><h3>Latest activity</h3><div id="overview-activity"></div></div>
   </div>
@@ -85,6 +92,7 @@ a{color:var(--teal);text-decoration:none}a:hover{text-decoration:underline}.layo
  <section class="view" id="view-ledger" hidden>
   <div class="section-controls"><div><h2 style="margin:0">Strategy trade ledger</h2><p class="muted" style="font-size:11px;margin:3px 0">Completed Demo exchange trades (estimated profit), raw fills and events; paper trades remain separate</p></div><select id="ledger-select" aria-label="Select ledger strategy lane"></select></div>
   <div class="section-controls"><div class="filters" style="display:flex;align-items:center;gap:9px"><select id="ledger-kind" aria-label="Ledger category"></select></div><div class="muted" style="font-size:11px" id="ledger-count">—</div></div>
+  <details class="v4-customizer" id="v4-column-customizer"><summary>Customize ledger columns</summary><div id="v4-column-options" class="v4-toggle-grid">Select a ledger category to choose visible columns.</div></details>
   <div id="v3-ledger-tools" class="v3-surface" style="margin-bottom:13px">
    <div class="v3-filters">
     <label><span>From (IST)</span><input id="v3-date-start" type="date" aria-label="Start date IST"></label>
@@ -144,6 +152,29 @@ a{color:var(--teal);text-decoration:none}a:hover{text-decoration:underline}.layo
    <select id="v3-incident-severity" aria-label="Incident severity filter"><option value="all">Warnings + errors</option><option value="ERROR">Errors only</option><option value="WARN">Warnings only</option></select></div>
    <small class="muted">Historical events are not necessarily active incidents</small></div><div id="v3-incidents-list" class="v3-incidents"><div class="v3-empty">Loading incidents…</div></div></div>
  </section>
+ <section class="view" id="view-assurance" hidden>
+  <div class="v3-headline"><div><h2>Execution assurance and audit evidence</h2><p>Read-only journal-derived evidence. Green service health is not the same as exchange-verified safety.</p></div><button id="v4-assurance-refresh" class="v3-btn" type="button">⟳ Recheck journal evidence</button></div>
+  <div class="v3-surface" style="margin-top:15px">
+   <div id="v4-readiness" role="status" aria-live="polite">Checking operational and trading evidence…</div>
+   <div class="v4-quick-row"><label class="v3-compact-label">Inspect strategy <select id="v4-assurance-lane" aria-label="Strategy for assurance and trade timeline"></select></label><span id="v4-assurance-age" class="muted"></span></div>
+   <div id="v4-alerts" class="v4-flag-list"></div>
+  </div>
+  <div class="v4-assurance-grid">
+   <section class="v3-surface"><h3>Exchange-native stop evidence</h3><div id="v4-protection"></div></section>
+   <section class="v3-surface"><h3>Market data and feed continuity</h3><div id="v4-market-data"></div></section>
+   <section class="v3-surface"><h3>Portfolio Margin and exposure</h3><div id="v4-margin"></div></section>
+   <section class="v3-surface"><h3>Trade ownership and real costs</h3><div id="v4-cost-proof"></div></section>
+  </div>
+  <section class="v3-surface" style="margin-top:14px"><div class="v3-headline"><div><h2>Order and execution timeline</h2><p>Journaled signals, submitted intents, acknowledgements, stop updates and exits; no fake exchange fills</p></div><button type="button" id="v4-timeline-refresh" class="v3-btn">⟳ Refresh timeline</button></div>
+   <div id="v4-timeline-status" class="v3-subnote">Select a lane above to load recorded events.</div>
+   <div id="v4-timeline" class="v4-timeline" aria-live="polite"></div>
+   <h3>Order intents and unresolved outcomes</h3><div class="tablewrap"><table><thead><tr><th>Submitted (IST)</th><th>Action</th><th>Journal status</th><th>Hashed reference</th></tr></thead><tbody id="v4-intents"><tr><td colspan="4">No data loaded</td></tr></tbody></table></div>
+  </section>
+  <section class="v3-surface" style="margin-top:14px"><h3>Independent monitoring and notifications</h3>
+   <p class="v3-subnote">The scheduled GitHub Actions watchdog performs a read-only VPS health check and fails on halted/stale/degraded services. GitHub notifications depend on your account notification settings; this page does not send messages itself.</p>
+   <p id="v4-monitor-note" class="muted">Historical warnings are separate from current health. Real account liquidation risk, funding completeness, and stop-trigger performance must be reviewed against the exchange.</p>
+  </section>
+ </section>
  <dialog class="v3-dialog" id="v3-trade-dialog" aria-labelledby="v3-trade-dialog-title">
   <div class="v3-dialog-top"><div><div class="eyebrow">TRADE DETAIL · READ ONLY</div><h2 style="margin:0;font-size:19px" id="v3-trade-dialog-title">Completed trade</h2></div><button class="v3-btn" id="v3-trade-close" type="button" aria-label="Close trade details">✕ Close</button></div>
   <div class="v3-dialog-grid" id="v3-trade-detail"></div><div class="v3-muted-disclosure" id="v3-trade-disclosure"></div>
@@ -152,5 +183,6 @@ a{color:var(--teal);text-decoration:none}a:hover{text-decoration:underline}.layo
 </div></div>
 <script src="/dashboard.js" defer></script>
 <script src="/dashboard-v3.js" defer></script>
+<script src="/dashboard-v4.js" defer></script>
 </body>
 </html>

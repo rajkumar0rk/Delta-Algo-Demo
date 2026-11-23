@@ -10,6 +10,7 @@ from delta import Delta,DeltaError
 from public_market import PublicMarket, MarketDataError, validate_underlying, category
 from store import Store
 from audit import sync_fills,summarize_fills
+from wallet_audit import sync_wallet_transactions
 from signals import BAR_SECONDS,closed_bars,signal,indicators,quantize_stop,size_contracts,trailing_points,strategy_seconds,PROFILE_LEGACY
 from preliq import (pre_liq_buffer,pre_liq_stop,effective_stop,
                     reported_liquidation,estimate_liquidation,stop_crossed)
@@ -386,6 +387,15 @@ class Bot:
                 return False
             active["stop_id"]=int(found["id"])
             self.db.set("active",active)
+            # Persist a timestamped authenticated ORDER observation. The
+            # dashboard must age this evidence, never call it live forever.
+            self.db.set("native_stop_verification",{
+                "status":"verified","verified_at":time.time(),
+                "side":active["side"],"size":int(active["size"]),
+                "stop_price":float(active["stop"]),
+                "stop_id":int(active["stop_id"]),
+                "product_id":int(self.pid),
+            })
             return True
         # If a stop existed earlier, its disappearance is an emergency.
         if active.get("stop_id"):
@@ -497,6 +507,7 @@ class Bot:
             self.emit("INFO","position_flat_detected",was_size=active["size"],
                       entry=active["entry"],initial_stop=active["initial_stop"])
             self.db.set("active",None)
+            self.db.set("native_stop_verification",None)
             self.db.set("exit_pending",None)
             self.db.set("closed_today",self.db.get("closed_today",0)+1)
             # Check no orphan stop order. Do not cancel unrelated orders.
@@ -714,6 +725,12 @@ class Bot:
             active["stop_last_edit_at"]=time.time()
             active.pop("stop_amendment_backoff_until",None)
             self.db.set("active",active)
+            self.db.set("native_stop_verification",{
+                "status":"verified","verified_at":time.time(),
+                "side":active["side"],"size":int(active["size"]),
+                "stop_price":float(desired),"stop_id":int(active["stop_id"]),
+                "product_id":int(self.pid),
+            })
             self.emit("INFO","stop_tightened",new_stop=desired,
                       exchange_liquidation_price=active.get("exchange_liquidation_price"),
                       preliquidation_buffer=active.get("preliq_buffer"),
@@ -869,6 +886,21 @@ class Bot:
                 self.db.set("exchange_equity_usd",wallet_equity(self.delta.wallet()))
                 if self.db.get("halted"):
                     raise RuntimeError("Trading halted after exchange liquidation or fill audit")
+        if self.cfg.trading and time.time()-self.db.get("wallet_last_attempt",0)>300:
+            # Funding/commission rebates belong to the account ledger, NOT
+            # automatically to this bot's net P&L. Never halt/retry orders
+            # merely because an optional read-only wallet history GET fails.
+            self.db.set("wallet_last_attempt",time.time())
+            try:
+                imported=sync_wallet_transactions(self.delta,self.db)
+                if imported:
+                    self.emit("INFO","wallet_transactions_synced",count=imported)
+            except Exception as exc:
+                self.db.set("wallet_sync_status",{
+                    "status":"unavailable","error_type":type(exc).__name__,
+                    "at":time.time()})
+                self.emit("WARN","wallet_transaction_sync_degraded",
+                          error_type=type(exc).__name__)
         # Pull candles once per completed 15m bar, not 1m.
         last=self.db.get("processed_bar")
         duration=self.strategy_bar_seconds

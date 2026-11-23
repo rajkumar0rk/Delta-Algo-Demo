@@ -1,5 +1,25 @@
 # Complete Oracle VPS deployment with GitHub Actions
 
+> **Current V4 note (23 November 2026):** This document preserves the
+> original first-install procedure and older four-lane instructions for
+> historical context. The running installation has **eight bot services plus
+> one read-only dashboard**. Two 1H futures bots write Delta **Demo** orders;
+> six bots paper-trade. All strategy/paper market data now comes from
+> credential-free **Delta India production public GET** endpoints, while
+> wallet, positions, order handling, fills and native stop checks use
+> authenticated **Delta Demo** endpoints. See
+> [current README](../README.md), [hybrid routing](HYBRID_MARKET_DATA_DEMO_EXECUTION.md),
+> [native stop handling](DEMO_NATIVE_STOP_AMENDMENT_RACE_20261123.md), and
+> [V4 operational assurance](DELTA_COMMAND_V4_ASSURANCE.md).
+>
+> **Do not follow legacy steps that stop all bots to refresh the
+> dashboard.** The dashboard-only deploy verifies eight bot PIDs
+> unchanged. New BTC/ETH bot versions use independent **flat-only**
+> guarded releases. Never switch global `current` symlink or reset
+> journals with active positions/unknown orders. `MODE=live` disabled.
+> Passing tests does not certify exchange fills or liquidation timing.
+
+
 Project: https://github.com/rajkumar0rk/Delta-Algo-Demo
 
 The workflow is MANUAL ONLY from GitHub Actions and deploys DEMO ONLY code, not real-money trading. No Docker, cloud credentials or Delta API keys are required in GitHub. Trading bots are never automatically started/restarted by deployment.

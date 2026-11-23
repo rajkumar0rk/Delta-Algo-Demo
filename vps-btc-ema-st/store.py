@@ -23,6 +23,16 @@ class Store:
               commission REAL NOT NULL, liquidation_charge REAL NOT NULL,
               fill_type TEXT NOT NULL, raw_json TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS wallet_transactions (
+              transaction_id TEXT PRIMARY KEY,
+              created_at TEXT NOT NULL,
+              transaction_type TEXT NOT NULL,
+              amount REAL NOT NULL,
+              asset_symbol TEXT NOT NULL,
+              product_id INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS wallet_transactions_type_product
+              ON wallet_transactions(transaction_type,product_id,created_at);
             CREATE TABLE IF NOT EXISTS paper_trades (
               id INTEGER PRIMARY KEY AUTOINCREMENT,
               closed_at_utc TEXT NOT NULL,
@@ -117,6 +127,19 @@ class Store:
     def fills(self):
         return [dict(r) for r in self.db.execute(
             "SELECT * FROM exchange_fills ORDER BY created_at,fill_id").fetchall()]
+    def add_wallet_transactions(self,records):
+        """Store only allowlisted account transaction fields, never raw API bodies."""
+        n=0
+        with self.db:
+            for row in records:
+                cur=self.db.execute("""INSERT OR IGNORE INTO wallet_transactions
+                  (transaction_id,created_at,transaction_type,amount,
+                   asset_symbol,product_id) VALUES(?,?,?,?,?,?)""",
+                    (row["transaction_id"],row["created_at"],row["kind"],
+                     row["amount"],row["asset_symbol"],row["product_id"]))
+                n+=int(cur.rowcount>0)
+        return n
+
     def paper_transition(self,wallet,active,event,trade=None,stats=None):
         """Atomic paper cash+inventory+closed-trade update (restart-safe)."""
         with self.db:

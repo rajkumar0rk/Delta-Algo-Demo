@@ -89,6 +89,10 @@ def main():
                 assert page.evaluate("document.documentElement.dataset.theme")=="dark"
                 assert page.locator("#v3-positions").count()==1
                 page.wait_for_function(
+                    "() => document.documentElement.dataset.dashboardV4 === 'ready'",
+                    timeout=10000)
+                assert page.locator("#v4-show-positions").count()==1
+                page.wait_for_function(
                     "() => document.querySelectorAll('#overview-paper .strategy-card').length === 6",
                     timeout=10000)
                 assert page.locator("#overview-exchange .strategy-card").count()==2
@@ -155,8 +159,24 @@ def main():
                 page.locator('[data-nav="incidents"]').click()
                 assert page.locator("#view-incidents").is_visible()
                 page.wait_for_function("() => document.querySelector('#v3-incident-status').textContent.length > 0",timeout=10000)
+                page.locator('[data-nav="assurance"]').click()
+                assert page.locator("#view-assurance").is_visible()
+                assert page.locator("#v4-assurance-lane option").count()==8
+                page.wait_for_function(
+                    "() => document.querySelector('#v4-readiness').textContent.includes('readiness')",
+                    timeout=10000)
+                page.locator("#v4-assurance-lane").select_option("BTC_options")
+                page.wait_for_function(
+                    "() => document.querySelector('#v4-timeline-status').textContent.includes('journal events')",
+                    timeout=10000)
+                assert page.locator("#v4-protection .row").count()>=3
                 page.locator('[data-nav="overview"]').click()
                 assert page.locator("#view-overview").is_visible()
+                page.locator(".v4-customizer summary").first.click()
+                page.locator("#v4-show-positions").uncheck()
+                assert not page.locator("[data-v4-panel='positions']").is_visible()
+                page.locator("#v4-show-positions").check()
+                assert page.locator("[data-v4-panel='positions']").is_visible()
 
                 page.locator("#pause-button").click()
                 assert "Resume" in page.locator("#pause-button").inner_text()

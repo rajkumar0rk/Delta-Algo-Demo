@@ -135,3 +135,10 @@ class Delta:
         params={"product_ids":int(product_id),"start_time":int(start_us),"page_size":50}
         if cursor:params["after"]=cursor
         return self.request("GET","/v2/fills",params=params,auth=True,envelope=True)
+
+    def wallet_transactions_page(self,start_us,cursor=None):
+        """Read-only authenticated DEMO wallet transactions, cursor pagination."""
+        params={"start_time":int(start_us),"page_size":50}
+        if cursor:params["after"]=cursor
+        return self.request("GET","/v2/wallet/transactions",
+                            params=params,auth=True,envelope=True)

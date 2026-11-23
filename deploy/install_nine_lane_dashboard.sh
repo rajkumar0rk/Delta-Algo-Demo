@@ -101,9 +101,9 @@ if [[ ! -x "$APP/.venv/bin/python" ]]; then python3 -m venv "$APP/.venv"; fi
 "$APP/.venv/bin/python" -m pip install --disable-pip-version-check -q -r "$APP/requirements.txt"
 (
     cd "$APP"
-    "$APP/.venv/bin/python" -m compileall -q dashboard_v2.py dashboard_v3_data.py
+    "$APP/.venv/bin/python" -m compileall -q dashboard_v2.py dashboard_v3_data.py operational_assurance.py
     MODE=demo TRADING_ENABLED=false DELTA_DEMO_API_KEY='' DELTA_DEMO_API_SECRET='' \
-      "$APP/.venv/bin/python" -m pytest -q tests/test_dashboard_v2.py tests/test_dashboard_v3.py
+      "$APP/.venv/bin/python" -m pytest -q tests/test_dashboard_v2.py tests/test_dashboard_v3.py tests/test_operational_assurance.py
 )
 
 # Test the EXACT new code on loopback port 8766 before touching the existing
@@ -141,6 +141,9 @@ curl -fsS --max-time 3 -D - -o /dev/null http://127.0.0.1:8766/ \
     | grep -iq "content-security-policy:.*script-src 'self';" || {
       echo "Preview CSP does not allow same-origin external scripts"; exit 4;
     }
+curl -fsS --max-time 3 http://127.0.0.1:8766/dashboard-v4.js | "$APP/.venv/bin/python" -c 'import sys;assert "dataset.dashboardV4" in sys.stdin.read()' || { echo "V4 client unavailable in preview"; exit 4; }
+curl -fsS --max-time 3 http://127.0.0.1:8766/dashboard-v4.css | "$APP/.venv/bin/python" -c 'import sys;assert "Delta Command V4" in sys.stdin.read()' || { echo "V4 stylesheet unavailable in preview"; exit 4; }
+curl -fsS --max-time 3 http://127.0.0.1:8766/api/dashboard/v4/assurance | "$APP/.venv/bin/python" -c 'import json,sys;d=json.load(sys.stdin);assert len(d["lanes"])==8 and d["readiness"]["real_money_readiness"]=="NO_GO"' || { echo "V4 assurance API invalid in preview"; exit 4; }
 stop_preview
 trap - EXIT
 echo "PREVIEW_OK: nine services found on loopback without touching orders/bots"
@@ -222,12 +225,15 @@ done
 
 # Verify the browser HTML and current runtime data through localhost.
 curl -fsS --max-time 3 http://127.0.0.1:8765/ \
-    | "$APP/.venv/bin/python" -c 'import sys;assert "<title>Delta Command V3 · Trading Operations</title>" in sys.stdin.read()' || { echo "Unexpected V3 HTML title"; exit 6; }
+    | "$APP/.venv/bin/python" -c 'import sys;assert "<title>Delta Command V4 · Evidence &amp; Trading Operations</title>" in sys.stdin.read()' || { echo "Unexpected V4 HTML title"; exit 6; }
 curl -fsS --max-time 3 http://127.0.0.1:8765/dashboard.js \
     | grep -q 'dashboardJs="ready"' || { echo "Browser script unavailable after deploy"; exit 6; }
 curl -fsS --max-time 3 http://127.0.0.1:8765/dashboard-v3.js | "$APP/.venv/bin/python" -c 'import sys;assert "dataset.dashboardV3" in sys.stdin.read()' || { echo "V3 browser script unavailable"; exit 6; }
 curl -fsS --max-time 3 http://127.0.0.1:8765/dashboard-v3.css | "$APP/.venv/bin/python" -c 'import sys;assert "Delta Command V3" in sys.stdin.read()' || { echo "V3 browser stylesheet unavailable"; exit 6; }
-echo "DASHBOARD_JS_SERVING_OK localhost=127.0.0.1:8765; V3 assets available"
+curl -fsS --max-time 3 http://127.0.0.1:8765/dashboard-v4.js | "$APP/.venv/bin/python" -c 'import sys;assert "dataset.dashboardV4" in sys.stdin.read()' || { echo "V4 browser script unavailable"; exit 6; }
+curl -fsS --max-time 3 http://127.0.0.1:8765/dashboard-v4.css | "$APP/.venv/bin/python" -c 'import sys;assert "Delta Command V4" in sys.stdin.read()' || { echo "V4 browser stylesheet unavailable"; exit 6; }
+curl -fsS --max-time 3 http://127.0.0.1:8765/api/dashboard/v4/assurance | "$APP/.venv/bin/python" -c 'import json,sys;assert len(json.load(sys.stdin)["lanes"])==8' || { echo "V4 assurance API unavailable"; exit 6; }
+echo "DASHBOARD_JS_SERVING_OK localhost=127.0.0.1:8765; V3/V4 assets available"
 echo "NINE_LANE_DASHBOARD_SUCCESS 127.0.0.1:8765 pinned_commit=$SHA"
 echo "ALL_EIGHT_BOTS_UNCHANGED_CURRENT_RELEASE=$old_current"
 ok=true

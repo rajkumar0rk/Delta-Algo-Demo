@@ -1,48 +1,117 @@
 # Delta-Algo-Demo
 
-Standalone **DEMO ONLY** BTC/ETH EMA20 + Supertrend trading automation, migrated from [BTC-Analysis](https://github.com/rajkumar0rk/BTC-Analysis) branch feature/vps-preliquidation-stops-20261120.
+An independently deployed **DEMO ONLY** BTC/ETH trading operations application,
+based on BTC-Analysis. Eight separate trading bot processes and one read-only
+Delta Command dashboard run on the Oracle VPS.
 
-## Included
+> **Trading safety:** the code rejects `MODE=live`. No real-money order
+> placement is supported. All 1H futures orders are sent to **Delta Demo**;
+> 15M futures/options and 1H options remain simulations. A green heartbeat
+> is **not** proof that an exchange stop was filled, that liquidation can be
+> prevented, or that P&L belongs only to a bot.
 
-- BTCUSD and ETHUSD futures: Delta India DEMO exchange adapter with Portfolio Margin account-mode verification, original ATR / Supertrend / trailing exits, BTC $1 and ETH fixed $0.20 *synthetic account-liquidation proxy* stops. Isolated mode remains optional with actual position liquidation price.
-- No strategy-independent daily loss/trade-count caps, no automatic post-liquidation strategy halt and no unused minimum liquidation-buffer filter. Operational failures, mismatched exchange mode, unexpected exposure and missing protective orders still stop execution.
-- Portfolio Margin is **account-level shared collateral**. Futures order ownership is **per product**: manual BTCUSD and ETHUSD bot trades can coexist, and BTC/ETH runners use separate instrument locks. Any manual/bot position or order in the **same** product blocks new strategy entries, never becoming bot-owned. Portfolio notional sizing is an assumption, not a guarantee of $10 exchange margin.
-- Independent BTC/ETH futures forward paper portfolios and long CALL/PUT option quote-based paper portfolios.
-- Read-only localhost comparison dashboard, persistent SQLite journals and offline tests.
-- Lightweight historic BTC/ETH futures monthly summaries. Full raw market archive and detailed backtest programs remain in BTC-Analysis.
-- GitHub Actions CI and manual SSH deployment to an Oracle VPS with immutable releases.
+## Eight trading strategies
 
-**The source code rejects MODE=live.** It cannot place real-money orders. Option trading is paper only. Futures demo exchange execution still needs end-to-end verification.
+| Bot lane | Market | Period | Execution |
+| --- | --- | --- | --- |
+| `BTC_futures` | BTCUSD futures | 1H | Delta Demo orders |
+| `ETH_futures` | ETHUSD futures | 1H | Delta Demo orders |
+| `BTC_futures_paper15m` | BTCUSD futures | 15M | Forward paper |
+| `ETH_futures_paper15m` | ETHUSD futures | 15M | Forward paper |
+| `BTC_options` | BTC options | 15M | Forward paper |
+| `ETH_options` | ETH options | 15M | Forward paper |
+| `BTC_options_1h` | BTC options | 1H | Forward paper |
+| `ETH_options_1h` | ETH options | 1H | Forward paper |
 
-## Deployment
+The ninth service, `delta-algo-demo-dashboard`, is **read-only**.
 
-**Read [Step-by-step Oracle VPS deployment](docs/VPS_DEPLOYMENT.md).**
+## Market-data routing
 
-Create **Repository Actions secrets** via Settings → Secrets and variables → Actions:
-VPS_HOST, VPS_USER, VPS_SSH_KEY, VPS_KNOWN_HOSTS, and optionally VPS_PORT.
+- **Delta India production public GET:** signal ticker, OHLC candles and
+  paper-trading bid/ask. Never sends API credentials or orders.
+- **Delta Demo authenticated API:** account binding, Portfolio Margin mode,
+  wallet, real Demo positions/orders/fills, and native protective-stop
+  observation. Production product IDs are never reused for Demo execution.
+- GET retries are bounded; order-changing POST/PUT/DELETE calls are **never
+  blindly retried**. Missing/stale/crossed/wide paper quotes are rejected
+  without synthetic fills, and paper bots record degraded feed state.
+- Existing 1H entry and native-stop safety checks remain fail-closed.
 
-Run **Actions → Deploy Delta Algo Demo to Oracle VPS → Run workflow** on main, typing **DEPLOY_DEMO**. The workflow uploads and tests one release, keeps server-only config and trade data intact, and restarts only the read-only dashboard. **It never restarts trading bots automatically.**
+See [hybrid data flow](docs/HYBRID_MARKET_DATA_DEMO_EXECUTION.md) and
+[verified stop-amendment handling](docs/DEMO_NATIVE_STOP_AMENDMENT_RACE_20261123.md).
 
-VPS layout:
+## Operational assurance / Delta Command V4
 
-~~~text
+The dashboard offers a responsive live fleet view, profit calendar, completed
+trade ledger and CSV, strategy comparison, incident timeline, mobile layout and
+light/dark themes. **V4 adds** time-bounded journal evidence for native stop
+verification, order/intent lifecycle timelines with hashed references, market
+freshness and error summaries, shared-account exposure status, and
+exchange-fill order-ID linkage without claiming netted positions are bot-only.
+Widget visibility and ledger columns are saved in the browser.
+
+Wallet history is captured using authenticated **Demo GET only** in the
+1H order writers, at a bounded five-minute cadence. Signed funding
+transactions are kept with their original settlement asset/product and
+labelled **partial account-level observations**, not exact bot P&L.
+Fees remain reported per fill with modelled GST unless independently
+reconciled. Deposit/credit/funding/transfer attribution and historical
+transaction coverage are not assumed.
+
+A quarter-hourly [read-only VPS watchdog](.github/workflows/watch-demo-health-quarterhourly.yml)
+checks all eight bots and flags degraded/stale processes and unverified native
+stop protection in GitHub Actions. GitHub notification delivery depends on your
+account settings; there is no hidden SMS or email gateway.
+
+Read the [V4 verification boundaries](docs/DELTA_COMMAND_V4_ASSURANCE.md).
+
+## Deployment and credentials
+
+See [Oracle VPS runbook](docs/VPS_DEPLOYMENT.md). Persistent state and secrets
+are stored **only on the VPS**, outside git, under:
+
+```text
 ~/delta-algo-demo/
-  current -> releases/<sha>
-  releases/<sha>/vps-btc-ema-st/
-  shared/.env           # private demo API keys
-  shared/lane-env/      # private per-lane settings
-  shared/state/         # persistent SQLite
-~~~
+  current -> releases/<legacy-release-sha>  # NOT switched under running bots
+  shared/.env                                # Demo API credentials
+  shared/lane-env/                           # eight per-lane env files
+  shared/state/demo/<lane>/bot.sqlite3       # durable one-writer journals
+  shared/hybrid-public-feed/<sha>/            # pinned per-lane production-public feed
+  shared/native-stop-fix/<sha>/               # pinned safe stop edit runtime
+```
 
-## Local offline validation
+Release deployment **must not** restart an order-writing bot with an active
+position or unresolved exchange intent. Per-lane upgrades require an
+authenticated Demo flat-position/open-order check both before and after
+stopping. The dashboard installer tests an isolated preview, updates ONLY the
+dashboard service, checks all eight PIDs unchanged, and rolls back on failure.
+Never clear journals to bypass a halt.
 
-~~~bash
-python3 -m venv vps-btc-ema-st/.venv
-vps-btc-ema-st/.venv/bin/python -m pip install -r vps-btc-ema-st/requirements.txt
+## Testing
+
+```sh
 cd vps-btc-ema-st
-.venv/bin/python -m pytest tests/ -q
-~~~
+python -m pytest -q tests
+node --check dashboard_v2.js
+node --check dashboard_v3.js
+node --check dashboard_v4.js
+python tests/browser_smoke_dashboard.py
+```
 
-Never commit API keys, deployment private keys or state files. A stopped futures bot can still leave a live DEMO position and native stop orders; always inspect the exchange before deployment or restart. A stop $1 before isolated liquidation, or $0.20 before a **synthetic portfolio account threshold**, is not a guarantee of execution before liquidation. Demo exchange order path remains unverified end-to-end.
+The browser smoke requires Playwright/Chromium and the test suites use
+synthetic Demo credentials; they never place exchange orders.
 
-**External exposure rule:** When another instrument has an open position/order (or the external state cannot be verified), the bot does **not** use the synthetic BTC $1 / ETH $0.20 Portfolio pre-liquidation threshold, because an account-wide liquidation price cannot be inferred from a single position. The normal native ATR/trailing stops remain; they do not guarantee liquidation prevention. Any same-product manual/strategy overlap still fails closed. True independently margined strategies require separately margined accounts/subaccounts.
+## Remaining real-world evidence requirements
+
+Automated code and VPS health checks are **not** a substitute for a supervised
+real Demo entry → stop placement → amendment → fill/exit → wallet settlement
+test. Delta's **actual** Portfolio Margin risk requirement, liquidation path,
+funding completeness, GST/tax treatment, and bot-only P&L must be independently
+reconciled using authenticated account statements and order/fill evidence.
+The app intentionally reports those facts as **unverified**, not zero or green.
+Same-contract manual orders share a netted account position and must not
+be represented as independently bot-owned. Paper results are hypothetical.
+
+The large 1-minute historical archive remains in
+[BTC-Analysis](https://github.com/rajkumar0rk/BTC-Analysis) and was not
+copied into this lean Demo service repository.

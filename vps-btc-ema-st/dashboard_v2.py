@@ -20,6 +20,7 @@ from fastapi import FastAPI,HTTPException,Query
 from fastapi.responses import HTMLResponse,FileResponse,Response
 from exchange_trades import reconstruct_completed_round_trips
 from dashboard_v3_data import read_completed_trades,filtered_trades,performance_series
+from operational_assurance import lane_assurance,order_timeline,readiness_summary
 
 APP_DIR=Path(__file__).resolve().parent
 STATE_ROOT=(APP_DIR/"state").resolve()/"demo"
@@ -28,6 +29,8 @@ UI_FILE=APP_DIR/"dashboard_v2.html"
 UI_SCRIPT=APP_DIR/"dashboard_v2.js"
 V3_UI_SCRIPT=APP_DIR/"dashboard_v3.js"
 V3_STYLES=APP_DIR/"dashboard_v3.css"
+V4_UI_SCRIPT=APP_DIR/"dashboard_v4.js"
+V4_STYLES=APP_DIR/"dashboard_v4.css"
 
 app=FastAPI(title="Delta Demo · Nine-Strategy Operations",docs_url=None,
             redoc_url=None,openapi_url=None)
@@ -543,6 +546,62 @@ def v3_incidents():
             "note":"Historical warnings do not mean a bot is currently halted. Current state is shown separately."}
 
 
+@app.get("/api/dashboard/v4/assurance")
+def v4_assurance(lane:str|None=None):
+    """Bounded read-only journal evidence; no exchange key or order calls."""
+    targets=(_require_lane(lane),) if lane else LANES
+    reports={}
+    for target in targets:
+        _,directory,error=_config(target)
+        if error:
+            reports[target.id]={"mode":target.mode,"alerts":["CONFIG_INVALID"],
+                                "error":"Strategy config invalid; assurance unavailable"}
+            continue
+        try:
+            conn=_readonly_db(directory)
+        except (sqlite3.Error,OSError):
+            conn=None
+        if conn is None:
+            reports[target.id]={"mode":target.mode,"alerts":["JOURNAL_UNAVAILABLE"],
+                                "error":"Journal unavailable"}
+            continue
+        try:
+            reports[target.id]=lane_assurance(
+                conn,target.mode,target.asset,target.timeframe)
+        except (ValueError,TypeError,KeyError,sqlite3.Error,OverflowError):
+            reports[target.id]={"mode":target.mode,"alerts":["JOURNAL_INVALID"],
+                                "error":"Journal data invalid"}
+        finally:
+            conn.close()
+    return {"lanes":reports,"readiness":readiness_summary(list(reports.values())),
+            "source":"local_read_only_journal",
+            "note":"No external API is contacted. Stop verification expires; funding and shared Portfolio Margin remain unverified until independently reconciled."}
+
+
+@app.get("/api/dashboard/v4/timeline")
+def v4_timeline(lane:str,limit:int=Query(80,ge=1,le=250)):
+    target=_require_lane(lane)
+    _,directory,error=_config(target)
+    if error:
+        return {"lane":lane,"events":[],"intents":[],"source":"journal",
+                "status":"unavailable","error":"Strategy configuration invalid"}
+    try:
+        conn=_readonly_db(directory)
+    except (sqlite3.Error,OSError):
+        return {"lane":lane,"events":[],"intents":[],"source":"journal",
+                "status":"unavailable","error":"Journal read unavailable"}
+    if conn is None:
+        return {"lane":lane,"events":[],"intents":[],"source":"journal",
+                "status":"unavailable","error":"Journal not found"}
+    try:
+        result=order_timeline(conn,limit=limit)
+        return {"lane":lane,**result,"source":"journal"}
+    except (ValueError,TypeError,KeyError,sqlite3.Error,OverflowError):
+        raise HTTPException(409,"Execution journal could not be read")
+    finally:
+        conn.close()
+
+
 @app.get("/api/health")
 def health():
     return {"status":"ok","read_only":True,"service_count":9,"app":"nine-lane-demo-dashboard"}
@@ -572,6 +631,22 @@ def client_v3_script():
 @app.get("/dashboard-v3.css")
 def client_v3_styles():
     return FileResponse(V3_STYLES,media_type="text/css",headers={
+        "Cache-Control":"no-store","X-Content-Type-Options":"nosniff",
+        "Cross-Origin-Resource-Policy":"same-origin",
+    })
+
+
+@app.get("/dashboard-v4.js")
+def client_v4_script():
+    return FileResponse(V4_UI_SCRIPT,media_type="text/javascript",headers={
+        "Cache-Control":"no-store","X-Content-Type-Options":"nosniff",
+        "Cross-Origin-Resource-Policy":"same-origin",
+    })
+
+
+@app.get("/dashboard-v4.css")
+def client_v4_styles():
+    return FileResponse(V4_STYLES,media_type="text/css",headers={
         "Cache-Control":"no-store","X-Content-Type-Options":"nosniff",
         "Cross-Origin-Resource-Policy":"same-origin",
     })
