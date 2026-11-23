@@ -165,7 +165,7 @@ def main():
                 page.wait_for_function(
                     "() => document.querySelector('#v4-readiness').textContent.includes('readiness')",
                     timeout=10000)
-                page.locator("#v4-assurance-lane").select_option("ETH_futures")
+                page.locator("#v4-assurance-lane").select_option("BTC_options")
                 page.wait_for_function(
                     "() => document.querySelector('#v4-timeline-status').textContent.includes('journal events')",
                     timeout=10000)
