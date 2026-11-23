@@ -172,6 +172,7 @@ def main():
                 assert page.locator("#v4-protection .row").count()>=3
                 page.locator('[data-nav="overview"]').click()
                 assert page.locator("#view-overview").is_visible()
+                page.locator(".v4-customizer summary").first.click()
                 page.locator("#v4-show-positions").uncheck()
                 assert not page.locator("[data-v4-panel='positions']").is_visible()
                 page.locator("#v4-show-positions").check()
