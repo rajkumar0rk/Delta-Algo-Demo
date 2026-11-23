@@ -140,7 +140,9 @@ class Bot:
         to construct strategy indicators or historical candles.
         """
         ticker=self.delta.ticker(self.cfg.symbol)
-        close,mark,_=validate_underlying(ticker,self.cfg.symbol,self.cfg.staleness)
+        close,mark,stamp=validate_underlying(ticker,self.cfg.symbol,self.cfg.staleness)
+        self.db.set("execution_ticker",{"last":close,"mark":mark,"ts":stamp,
+                                        "source":"delta_demo_execution"})
         return close,mark
 
     def bar_snapshot(self):
