@@ -1,11 +1,37 @@
-# Trading engine — Delta-Algo-Demo
+# Delta-Algo-Demo — eight-lane trading engine
 
-Migrated from [BTC-Analysis](https://github.com/rajkumar0rk/BTC-Analysis) branch `feature/vps-preliquidation-stops-20261120`. **For installation and secure GitHub Actions VPS deployment, use the [root README](../README.md) and [deployment guide](../docs/VPS_DEPLOYMENT.md).**
+**DEMO ONLY. Real-money trading is disabled.** For current deployment and
+assurance, refer to [root README](../README.md),
+[Delta Command V4 assurance](../docs/DELTA_COMMAND_V4_ASSURANCE.md),
+and [VPS runbook](../docs/VPS_DEPLOYMENT.md).
 
-Engine: BTCUSD/ETHUSD futures on Delta India demo, futures paper simulators, long CALL/PUT quote-based options paper, 15m EMA20+Supertrend signals, original ATR/trailing exits, Portfolio Margin mode confirmed via Delta read-only account APIs, pre-liquidation proxy (BTC $1, ETH fixed $0.20), four SQLite lanes and one exchange writer per futures product, and local-only read-only dashboard.
+The production **public** data client supplies BTC/ETH candles, indicators,
+and paper-futures/options bid/ask. Authenticated **Demo** API handles
+orders, balances, netted positions, native mark-triggered protective
+stops, fills and funding-wallet observations.
 
-The **large 1-minute market archive and replay scripts remain in BTC-Analysis**; this lean deployment contains frozen monthly summaries for dashboard reference. Trading credentials and SQLite state are never committed. This dedicated demo repo rejects MODE=live. Demo exchange order path remains end-to-end unverified.
+Two 1H BTCUSD/ETHUSD runners write Delta Demo futures orders. Six other
+services forward-test 15M futures, 15M options and 1H options using
+independent SQLite paper wallets. Each bot has a separate journal and
+lock. BTC and ETH share a Portfolio Margin account: manual trades in
+the **same netted contract** must not be mistaken for bot-owned trades.
 
-Portfolio uses a synthetic account-equity liquidation-threshold estimate, not a real exchange position liquidation price; it cannot guarantee a stop fills before liquidation. The current margin shock assumption is configurable but has not been verified for the actual Delta Demo account. Manual Demo account verification, supervised fills and funding/slippage comparison are still required. No daily trade/loss caps or automatic post-liquidation strategy halt are imposed; order-state safety failures still halt.
+Native-stop amendments now independently confirm the original protective
+order ID, price, side, size and mark trigger. A rejected amendment is
+deferred only if old protection is still verified; missing/unsafe
+protection triggers emergency-close and persistent halt. Operational
+failures are not suppressed to increase trading frequency.
 
-Manual BTCUSD and ETHUSD bot positions may coexist without order interference: all bot order/cancel/stop/close actions are scoped to the strategy's product ID; BTC and ETH exchange workers have separate locks and SQLite ledgers. Same-product manual trades/multiple strategies remain unsupported in one netted account. When any other product has open positions/orders, the synthetic $1 BTC/$0.20 ETH portfolio liquidation threshold is disabled (ATR/trailing stops remain). Account collateral and liquidation risk remain shared; for true capital isolation use separate accounts/subaccounts.
+V4 writes **age-limited stop-verification evidence** to the existing
+one-writer journal, plus bounded authenticated Demo **read-only**
+wallet transaction observations. Funding amounts retain their original
+currency and product ID; these observations are **not** complete
+bot-specific profit, and GST remains modeled.
+
+Run the full regression suite with
+`python -m pytest -q tests`. The read-only dashboard and 15-minute
+monitoring workflow report gaps as NOT VERIFIED, not as a profit/loss
+number or a real-money readiness approval.
+
+The large minute-level BTC/ETH historical replay datasets remain in
+[BTC-Analysis](https://github.com/rajkumar0rk/BTC-Analysis).
