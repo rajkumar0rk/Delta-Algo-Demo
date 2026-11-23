@@ -118,6 +118,7 @@ def test_exchange_real_liq_stops_are_edited_and_never_loosened(tmp_path):
         order["stop_price"]=str(price)
         return {"id":456}
     b.delta.edit_stop=edit
+    b.demo_execution_snapshot=lambda:(79900.,79900.)
     b.db.set("pending",{"client_id":"tested","side":"buy","contracts":12,
                         "bracket_stop":79400,"stop_distance":1500,
                         "submitted_at":10,"bar_ts":123})
@@ -155,6 +156,7 @@ def test_short_exchange_stop_is_one_point_below_actual_liq(tmp_path):
     b.exchange_position=lambda:ps
     b.matching_orders=lambda:[order]
     b.delta.edit_stop=lambda pid,oid,price:order.update(stop_price=str(price))
+    b.demo_execution_snapshot=lambda:(80000.,80000.)
     b.db.set("pending",{"client_id":"short","side":"sell","contracts":12,
         "bracket_stop":80600,"stop_distance":1500,"submitted_at":1,"bar_ts":100})
     b.reconcile(80000)
