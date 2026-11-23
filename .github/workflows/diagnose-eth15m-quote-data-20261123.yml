@@ -1,0 +1,95 @@
+name: Diagnose ETH futures paper bid ask quote rejection read-only
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/diagnose-eth15m-quote-data-20261123.yml
+permissions:
+  contents: read
+jobs:
+  diagnose-quote:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read ETH paper errors and classify live Demo/public L1 quote fields
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          for v in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS"; do
+            [[ -n "$v" ]] || exit 2
+          done
+          port="${VPS_PORT:-22}"
+          [[ "$port" =~ ^[0-9]+$ ]] || exit 2
+          key="$RUNNER_TEMP/eth_l1_audit_key"
+          known="$RUNNER_TEMP/eth_l1_hosts"
+          printf '%s\n' "$VPS_SSH_KEY" > "$key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$known"
+          chmod 600 "$key" "$known"
+          trap 'rm -f "$key" "$known"' EXIT
+          opts=(-i "$key" -p "$port" -o StrictHostKeyChecking=yes
+            -o "UserKnownHostsFile=$known" -o IdentitiesOnly=yes
+            -o BatchMode=yes -o ConnectTimeout=15)
+          ssh "${opts[@]}" "$VPS_USER@$VPS_HOST" 'bash -s' <<'REMOTE'
+          set -Eeuo pipefail
+          ROOT="$HOME/delta-algo-demo"
+          APP="$ROOT/current/vps-btc-ema-st"
+          PYTHONPATH="$APP" "$APP/.venv/bin/python" - "$ROOT" <<'PY'
+          import json,sqlite3,sys,collections,time,requests,math
+          from pathlib import Path
+          from dotenv import dotenv_values
+          from options_paper import good_quote
+          root=Path(sys.argv[1])
+          dbpath=root/"shared/state/demo/ETH_futures_paper15m/bot.sqlite3"
+          with sqlite3.connect(f"file:{dbpath}?mode=ro",uri=True,timeout=5) as db:
+              db.execute("PRAGMA query_only=ON")
+              errs=db.execute("SELECT time_utc,data_json FROM events WHERE kind='tick_failed' ORDER BY id DESC LIMIT 2000").fetchall()
+              counts=collections.Counter()
+              for t,data in errs:
+                  p=json.loads(data)
+                  error=str(p.get("error") or "")
+                  # Error text is from read-only market-data logic, never exchange credentials.
+                  counts[error[:150]]+=1
+              print("ETH_PAPER_LAST_ERROR_TIMES",errs[0][0] if errs else None,errs[-1][0] if errs else None,flush=True)
+              print("ETH_PAPER_ERROR_GROUPS",json.dumps(counts.most_common(6)),flush=True)
+          lane=dotenv_values(root/"shared/lane-env/ETH_futures_paper15m.env")
+          max_age=int(lane.get("MAX_MARK_STALENESS_SECONDS") or 15)
+          print("PAPER_QUOTE_GATE max_ticker_age_s",max_age,"max_spread_pct",0.3,"bid_ask_min_size",1)
+          bases={"DEMO":"https://cdn-ind.testnet.deltaex.org",
+                 "PRODUCTION":"https://api.india.delta.exchange"}
+          for n in range(3):
+              for env,base in bases.items():
+                  for sym in ("BTCUSD","ETHUSD"):
+                      try:
+                          r=requests.get(base+"/v2/tickers/"+sym,timeout=(3,12))
+                          d=r.json()
+                          t=d["result"]
+                          q=t.get("quotes") or {}
+                          now=time.time()
+                          ts=float(t.get("timestamp") or 0)
+                          if ts>1e14:ts/=1e6
+                          elif ts>1e11:ts/=1e3
+                          b=float(q.get("best_bid") or 0)
+                          a=float(q.get("best_ask") or 0)
+                          spread=round(100*(a-b)/((a+b)/2),4) if a>0 and b>0 else None
+                          accepted=good_quote(t,now,max_age,required_size=1,max_spread_pct=.30) is not None
+                          print("LIVE_L1",json.dumps({
+                              "sample":n+1,"environment":env,"symbol":sym,
+                              "status":r.status_code,"age_s":round(now-ts,2) if ts else None,
+                              "bid_present":b>0,"ask_present":a>0,
+                              "bid_size":q.get("bid_size"),"ask_size":q.get("ask_size"),
+                              "spread_pct":spread,"passes_paper_gate":accepted
+                          }),flush=True)
+                      except Exception as exc:
+                          print("LIVE_L1_ERROR",env,sym,type(exc).__name__,flush=True)
+              if n<2:time.sleep(2)
+          print("ETH_PAPER_QUOTE_AUDIT_COMPLETE")
+          PY
+          REMOTE
