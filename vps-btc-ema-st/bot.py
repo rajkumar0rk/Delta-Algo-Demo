@@ -631,12 +631,16 @@ class Bot:
         if not math.isfinite(desired) or desired<=0:
             self.emergency_close(active,"invalid_computed_native_stop")
             return
-        if stop_crossed(active["side"],mark,desired):
-            self.emergency_close(active,"protective_stop_already_crossed_by_mark")
-            return
-        # Verify ORIGINAL order before relying on any earlier amendment
-        # (including an attached bracket from entry).
+        # Verify ORIGINAL order before deciding a trail target was touched.
+        # A noncritical trailing target crossed while the prior STOP is still
+        # verified is a normal reduce-only strategy exit, not a permanent halt.
         if not self.protect(active):
+            return
+        if stop_crossed(active["side"],mark,desired):
+            if critical_preliq_move or stop_crossed(active["side"],mark,stop):
+                self.emergency_close(active,"protective_stop_already_crossed_by_mark")
+            else:
+                self.strategy_close(active,"trailing_stop_reached_before_amendment")
             return
 
         should_move=(desired>stop+self.tick/2 if side==1 else desired<stop-self.tick/2)
