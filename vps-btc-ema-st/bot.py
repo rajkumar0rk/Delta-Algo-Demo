@@ -368,9 +368,22 @@ class Bot:
                       stop_ids=[o.get("id") for o in protected])
         if protected:found=protected[0]
         if found:
-            if abs(float(found.get("stop_price") or 0)-float(active["stop"]))>self.tick/2:
-                # If stop from entry bracket has different price, refuse guessing.
-                self.halt("Exchange stop price disagrees with bot state")
+            if active.get("stop_id") and int(found["id"])!=int(active["stop_id"]):
+                # A DIFFERENT reduce-only stop is not automatically owned by
+                # this strategy, even when its price and size happen to match.
+                self.emergency_close(active,"native_stop_order_identity_changed")
+                return False
+            try:
+                observed=float(found["stop_price"])
+            except (KeyError,ValueError,TypeError):
+                self.emergency_close(active,"native_stop_price_invalid")
+                return False
+            if (not math.isfinite(observed) or observed<=0 or
+                    abs(observed-float(active["stop"]))>self.tick/2):
+                # Do not silently take over a manual/different stop or a
+                # stale unconfirmed amendment.
+                self.emergency_close(active,"native_stop_price_disagrees_with_bot_state")
+                return False
             active["stop_id"]=int(found["id"])
             self.db.set("active",active)
             return True
