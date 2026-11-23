@@ -221,9 +221,19 @@ function v4RenderCurrent(){
  const report=v4State.assurance?.lanes?.[v4State.selected];
  if(!report)return;
  if(report.error){
-  v4El("v4-readiness").textContent="Assurance unavailable: "+report.error;
-  for(const id of ["v4-protection","v4-market-data","v4-margin","v4-cost-proof"])
-   v4El(id).textContent="No verified evidence";
+  v4El("v4-readiness").textContent="Real-money readiness: NO_GO · Assurance unavailable: "+report.error;
+  v4El("v4-alerts").textContent="Journal / configuration evidence unavailable";
+  v4KpiList("v4-protection",[
+    ["Native stop evidence","Not verified"],
+    ["Exchange account query","Not performed"],
+    ["Journal status",report.error]],"No exchange stop protection is claimed.");
+  v4KpiList("v4-market-data",[
+    ["Feed evidence","Unavailable"],["Candle freshness","Not verified"]],
+    "Missing journal data is not a healthy data-feed signal.");
+  v4KpiList("v4-margin",[["Actual Portfolio Margin","Not verified"]],
+    "Shared margin cannot be inferred from absent journal data.");
+  v4KpiList("v4-cost-proof",[["Exact P&L","Not verified"]],
+    "No commission, GST or funding data is invented.");
   return;
  }
  v4PopulateAssurance(report,v4State.assurance.readiness);
