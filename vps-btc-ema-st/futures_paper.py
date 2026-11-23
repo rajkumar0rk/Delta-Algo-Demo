@@ -8,7 +8,8 @@ import math,time
 from datetime import datetime,timezone
 from bot import Bot
 from signals import BAR_SECONDS,signal,indicators,quantize_stop,size_contracts,trailing_points
-from options_paper import good_quote,paper_stats
+from options_paper import paper_stats
+from public_market import validate_futures_quote
 from preliq import pre_liq_buffer,pre_liq_stop,effective_stop,estimate_liquidation,stop_crossed
 from portfolio_margin import portfolio_synthetic_stop,portfolio_size_contracts
 
@@ -21,16 +22,15 @@ class FuturesPaperBot(Bot):
             self.db.paper_transition(cfg.portfolio,None,{"kind":"paper_futures_initialized"})
 
     def public_snapshot(self):
-        t=self.delta.ticker(self.cfg.symbol)
-        now=time.time()
-        q=good_quote(t,now,self.cfg.staleness,required_size=1,max_spread_pct=0.30)
-        mark=float(t.get("mark_price") or 0)
-        last=float(t.get("close") or 0)
-        if not q or mark<=0 or last<=0:
-            raise ValueError("No valid fresh BTC/ETH futures bid/ask or mark")
+        # Production L1 is used for PAPER fills. Never invent a Demo quote
+        # when bid/ask is wide or unavailable.
+        t=self.market_data.ticker(self.cfg.symbol)
+        last,mark,q=validate_futures_quote(
+            t,self.cfg.symbol,self.cfg.staleness,max_spread_pct=0.30)
         self.quote=q
         self.db.set("ticker",{"mark":mark,"last":last,"ts":q["timestamp"],
-                     "best_bid":q["bid"],"best_ask":q["ask"]})
+                     "best_bid":q["bid"],"best_ask":q["ask"],
+                     "source":"india_production_public"})
         return last,mark
 
     def open_paper(self,s,last,mark):
@@ -87,6 +87,7 @@ class FuturesPaperBot(Bot):
             "strategy_profile":self.strategy_profile,
             "side":side,"size":sign*contracts,"contracts":contracts,"qty":qty,
             "entry":fill,"notional_usd":notional,"margin_usd":margin,
+            "market_data_source":"india_production_public",
             "entry_fee_gst_usd":fee,"entry_time":time.time(),
             "signal_bar_ts":s["bar_ts"],
             "initial_stop":stop,"strategy_atr_stop":quantize_stop(
@@ -137,7 +138,12 @@ class FuturesPaperBot(Bot):
             "assumed_scalper_offer":eligible,"reason":reason,
             "margin_usd":p["margin_usd"],"liq_proxy":p["liq_proxy"],
             "preliq_stop":p.get("preliq_stop"),"preliq_buffer":p.get("preliq_buffer"),
-            "underlying_exit_mark":mark}
+            "underlying_exit_mark":mark,
+            "market_data_source":(
+                "india_production_public" if p.get("market_data_source")==
+                    "india_production_public" else
+                "mixed_legacy_demo_entry_production_exit"
+            )}
         stats=paper_stats(self.db.paper_trades()+[trade],self.cfg.portfolio)
         # If the entire account was exhausted, wallet loss is capped in this paper ledger.
         self.db.paper_transition(end_cash,None,{
@@ -212,4 +218,7 @@ class FuturesPaperBot(Bot):
         self.db.set("heartbeat",{
             "now":time.time(),"mode":self.cfg.mode,"asset":self.cfg.asset,
             "market":"futures","paper":True,"trading_enabled":False,
-            "mark":mark,"last":last,"active":p})
+            "mark":mark,"last":last,"active":p,
+            "market_data_source":"india_production_public",
+            "execution_source":"paper_live_quotes",
+            "market_data_status":"healthy"})

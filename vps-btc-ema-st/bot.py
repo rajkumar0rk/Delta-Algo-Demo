@@ -7,6 +7,7 @@ import fcntl,math,os,time,uuid
 from datetime import datetime,timezone
 from pathlib import Path
 from delta import Delta,DeltaError
+from public_market import PublicMarket, MarketDataError, validate_underlying, category
 from store import Store
 from audit import sync_fills,summarize_fills
 from signals import BAR_SECONDS,closed_bars,signal,indicators,quantize_stop,size_contracts,trailing_points,strategy_seconds,PROFILE_LEGACY
@@ -53,7 +54,8 @@ class Bot:
             execution=("futures_exchange" if config.trading else
                        "futures_paper" if getattr(config,"futures_paper",False) else "futures_signals")
             self.db.claim_lane(config.asset,"futures",config.mode,execution)
-        self.delta=Delta(config)
+        self.delta=Delta(config)  # Account, exchange product IDs, STOP and order APIs: DEMO only.
+        self.market_data=PublicMarket()  # Public uncredentialed production feeds: signals only.
         self.product=None
         self.pid=None
         self.tick=0
@@ -123,28 +125,43 @@ class Bot:
         return bool(self.db.get("halted",""))
 
     def public_snapshot(self):
-        ticker=self.delta.ticker(self.cfg.symbol)
-        price=float(ticker.get("close") or 0)
-        mark=float(ticker.get("mark_price") or 0)
-        stamp=float(ticker.get("timestamp") or 0)
-        if stamp>1e14:stamp/=1e6
-        elif stamp>1e11:stamp/=1e3
-        if price<=0 or mark<=0 or stamp<=0:
-            raise ValueError("Invalid ticker price/mark/timestamp")
-        delay=time.time()-stamp
-        if delay< -8 or delay>self.cfg.staleness:
-            raise ValueError(f"Stale or future ticker: age {delay:.1f}s")
-        self.db.set("ticker",{"last":price,"mark":mark,"ts":stamp})
+        """Signal market inputs from production PUBLIC endpoints; no credentials."""
+        ticker=self.market_data.ticker(self.cfg.symbol)
+        price,mark,stamp=validate_underlying(ticker,self.cfg.symbol,self.cfg.staleness)
+        self.db.set("ticker",{"last":price,"mark":mark,"ts":stamp,
+                              "source":"india_production_public"})
         return price,mark
+
+    def demo_execution_snapshot(self):
+        """Native DEMO stop trigger and order risk use DEMO mark, not live mark.
+
+        A production mark cannot prove whether a Demo stop was hit. Fail
+        closed if the exchange's own ticker is invalid. It is never used
+        to construct strategy indicators or historical candles.
+        """
+        ticker=self.delta.ticker(self.cfg.symbol)
+        close,mark,stamp=validate_underlying(ticker,self.cfg.symbol,self.cfg.staleness)
+        self.db.set("execution_ticker",{"last":close,"mark":mark,"ts":stamp,
+                                        "source":"delta_demo_execution"})
+        return close,mark
 
     def bar_snapshot(self):
         now=time.time()
         duration=self.strategy_bar_seconds
         start=int((now-10)//duration)*duration-1000*duration
         # Candle history usually timestamped by bar open; no live/partial bars.
-        raw=self.delta.candles(start,int(now)+1,symbol=self.cfg.symbol,
-                               resolution="1h" if duration==3600 else "15m")
-        frame=closed_bars(raw,now,bar_seconds=duration)
+        for attempt in range(2):
+            raw=self.market_data.candles(start,int(now)+1,symbol=self.cfg.symbol,
+                                   resolution="1h" if duration==3600 else "15m")
+            try:
+                frame=closed_bars(raw,now,bar_seconds=duration)
+                break
+            except ValueError:
+                if attempt:
+                    raise
+                # A temporarily incomplete public candle response must never
+                # become a partial-bar signal. Re-read once, then fail closed.
+                time.sleep(.35)
         if len(frame)<100:raise ValueError("Insufficient history")
         self.db.set("last_market_bar",str(frame.index[-1]))
         return frame
@@ -270,7 +287,8 @@ class Bot:
         return state["status"]!="single_instrument"
 
     def configure_product(self):
-        p=self.delta.product(self.cfg.symbol)
+        p=(self.delta.product(self.cfg.symbol) if self.cfg.trading
+           else self.market_data.product(self.cfg.symbol))
         if p.get("symbol")!=self.cfg.symbol or p.get("contract_type")!="perpetual_futures":
             raise ValueError("Wrong exchange instrument; expected "+self.cfg.symbol+" perpetual")
         if p.get("state")!="live" or p.get("trading_status")!="operational":
@@ -597,6 +615,11 @@ class Bot:
         if self.db.get("active") or self.db.get("pending") or self.db.get("exit_pending"):
             self.emit("INFO","skip",reason="already_busy")
             return
+        # A new Demo order must be based on a fresh DEMO execution quote/mark,
+        # not the production ticker used to generate this strategy signal.
+        # A stale Demo quote rejects the entry, never silently substitutes
+        # a production mark for a Demo native stop.
+        price,mark=self.demo_execution_snapshot()
         if position_size(self.exchange_position())!=0 or self.matching_orders():
             self.halt("Exchange not flat/clean at new entry candle")
         if getattr(self.cfg,"margin_mode","isolated")=="portfolio":
@@ -665,8 +688,16 @@ class Bot:
                   notional=price*contracts*self.value)
 
     def tick_once(self):
-        price,mark=self.public_snapshot()
+        # Public production observations drive the STRATEGY, not DEMO quotes.
+        public_price,public_mark=self.public_snapshot()
+        price,mark=public_price,public_mark
         if self.cfg.trading:
+            # DEMO mark is required whenever a bot-owned position/entry/exit is
+            # involved. While flat, reconcile exchange position and open
+            # orders read-only without a needless Demo ticker dependency.
+            # No stop decisions are made for flat bots.
+            if any(self.db.get(k) for k in ("active","pending","exit_pending")):
+                price,mark=self.demo_execution_snapshot()
             self.reconcile(mark)
         if self.cfg.key and self.cfg.secret:
             if time.time()-self.db.get("fills_last_poll",0)>60:
@@ -688,6 +719,9 @@ class Bot:
         self.db.set("heartbeat",{"now":time.time(),"mode":self.cfg.mode,
                   "trading_enabled":self.cfg.trading,"halted":self.db.get("halted"),
                   "last":price,"mark":mark,
+                  "market_data_source":"india_production_public",
+                  "execution_source":"delta_demo" if self.cfg.trading else "paper_live_quotes",
+                  "market_data_status":"healthy",
                   "active":self.db.get("active"),"asset":self.cfg.asset,
                   "market":self.cfg.market,"symbol":self.cfg.symbol})
 
@@ -748,9 +782,24 @@ class Bot:
             try:self.tick_once()
             except KeyboardInterrupt:raise
             except Exception as ex:
-                self.emit("ERROR","tick_failed",error=str(ex))
+                kind=category(ex)
                 if self.cfg.trading:
+                    self.emit("ERROR","tick_failed",error=str(ex),category=kind)
                     if not self.db.get("halted"):
                         self.db.set("halted","poll/reconciliation failure; check exchange and restart after inspection")
+                    # Retain exchange fail-closed behavior; never convert a
+                    # private position/stop reconciliation failure into an entry.
                     raise
+                # Paper: continue process/health monitoring, but do NOT mark,
+                # trail, enter or exit on a rejected quote or missing bar.
+                previous=self.db.get("paper_data_warning_ts",0)
+                if time.time()-previous>=60:
+                    self.emit("WARN","paper_market_data_degraded",category=kind)
+                    self.db.set("paper_data_warning_ts",time.time())
+                self.db.set("heartbeat",{"now":time.time(),"mode":self.cfg.mode,
+                    "trading_enabled":False,"market_data_source":"india_production_public",
+                    "market_data_status":"degraded","last_error_category":kind,
+                    "asset":self.cfg.asset,"market":self.cfg.market,
+                    "paper":True,"active":self.db.get("paper_position")})
+                self.db.set("paper_equity_bid_estimate",None)
             time.sleep(self.cfg.poll)

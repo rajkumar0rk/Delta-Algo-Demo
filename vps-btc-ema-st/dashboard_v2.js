@@ -123,8 +123,14 @@ function renderDetails(){
  }
  if(s.configuration_error)appendTextRow(config,"Config warning",s.configuration_error,"red");
  const m=clear("detail-market");
- appendTextRow(m,"Mark price",money(s.ticker?.mark,2));
- appendTextRow(m,"Last trade price",money(s.ticker?.last,2));
+ appendTextRow(m,"Signal mark (production)",money(s.ticker?.mark,2));
+ if(!s.paper)appendTextRow(m,"Execution mark (Demo)",money(s.execution_ticker?.mark,2));
+ appendTextRow(m,"Last signal price (production)",money(s.ticker?.last,2));
+ appendTextRow(m,"Signal data source",s.market_data_source==="india_production_public"?
+   "Delta India production · public GET only":(s.market_data_source||"Unverified / older runtime"));
+ appendTextRow(m,"Feed health",s.market_data_status==="degraded"?
+   "DEGRADED · "+(s.market_data_error||"market feed rejected"):
+   s.market_data_status==="healthy"?"Fresh validated data":"Not recorded",s.market_data_status==="degraded"?"yellow":"");
  appendTextRow(m,"Last completed candle",timefmt(s.last_candle));
  appendTextRow(m,"Latest signal",s.latest_signal?.side?.toUpperCase()||"No signal");
  appendTextRow(m,"Signal close",money(s.latest_signal?.signal_close));

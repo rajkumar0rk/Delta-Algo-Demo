@@ -188,6 +188,9 @@ function v3ShowTradeDetail(record,source,fromLane){
   ["Estimated net P&L",money(record.net_pnl_usd,4)]
  ];
  if(record.reason)values.push(["Exit reason",record.reason]);
+ if(record.market_data_source)values.push(["Market-data provenance",
+   record.market_data_source==="mixed_legacy_demo_entry_production_exit"?
+   "MIXED: legacy Demo entry + production public exit":record.market_data_source]);
  if(record.fill_count)values.push(["Exchange fills grouped",record.fill_count]);
  for(const [label,value] of values){
   const row=v3Tag(grid,"div",null,"row");v3Tag(row,"span",label);v3Tag(row,"b",value,

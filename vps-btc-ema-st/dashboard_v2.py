@@ -89,7 +89,8 @@ VISIBLE_TRADE_FIELDS={
     "exit_value_usd","gross_pnl_usd","commissions_usd","gst_usd",
     "net_pnl_usd","reason","option_buy_ask","option_exit_bid",
     "margin_usd","liq_proxy","preliq_stop","assumed_scalper_offer",
-    "signal_bar_ts","entry_fee_usd","entry_gst_usd","entry_spread_pct"
+    "signal_bar_ts","entry_fee_usd","entry_gst_usd","entry_spread_pct",
+    "market_data_source"
 }
 REPORT_LIMIT=100
 
@@ -205,7 +206,9 @@ def _read_lane(lane,units,now):
         last_heartbeat_utc=None,halted=None,position=None,
         position_source="exchange_journal" if lane.mode=="futures_order" else "paper_journal",
         pending=False,exit_pending=False,latest_signal=None,last_candle=None,
-        ticker=None,paper_cash_usd=None,paper_equity_bid_usd=None,
+        ticker=None,execution_ticker=None,market_data_status=None,
+        market_data_source=None,market_data_error=None,
+        paper_cash_usd=None,paper_equity_bid_usd=None,
         starting_paper_wallet_usd=None,closed_equity_usd=None,
         closed_net_usd=None,net_pnl_type="exchange_fill_estimate_before_funding"
             if lane.mode=="futures_order" else "paper_closed_net_after_modeled_costs",
@@ -234,7 +237,11 @@ def _read_lane(lane,units,now):
         result["halted"]=_clean(_get(conn,"halted"))
         result["latest_signal"]=_only(_get(conn,"latest_signal"),VISIBLE_SIGNAL_FIELDS)
         result["last_candle"]=_clean(_get(conn,"last_market_bar"))
-        result["ticker"]=_only(_get(conn,"ticker"),{"last","mark","best_bid","best_ask","ts"})
+        result["ticker"]=_only(_get(conn,"ticker"),{"last","mark","best_bid","best_ask","ts","source"})
+        result["execution_ticker"]=_only(_get(conn,"execution_ticker"),{"last","mark","ts","source"})
+        result["market_data_status"]=_clean(heart.get("market_data_status")) if isinstance(heart,dict) else None
+        result["market_data_source"]=_clean(heart.get("market_data_source")) if isinstance(heart,dict) else None
+        result["market_data_error"]=_clean(heart.get("last_error_category")) if isinstance(heart,dict) else None
         result["pending"]=bool(_get(conn,"pending"))
         result["exit_pending"]=bool(_get(conn,"exit_pending") or _get(conn,"paper_exit_pending"))
         position=_get(conn,"active") if lane.mode=="futures_order" else _get(conn,"paper_position")
@@ -244,7 +251,7 @@ def _read_lane(lane,units,now):
         result["unrealized_gross_mark_estimate_usd"]=None
         if lane.mode=="futures_order" and isinstance(position,dict):
             contract=(_get(conn,"product") or {}).get("contract_value")
-            tick=_get(conn,"ticker") or {}
+            tick=_get(conn,"execution_ticker") or {}
             try:
                 qty=float(position["size"])
                 entry=float(position.get("entry",position.get("entry_price")))
@@ -324,6 +331,8 @@ def _read_lane(lane,units,now):
             result["state"]="stale"
         elif state=="unknown":
             result["state"]="health_unverified"
+        elif result["market_data_status"]=="degraded":
+            result["state"]="degraded"
         else:
             result["state"]="healthy"
         return result
@@ -343,7 +352,7 @@ def _dashboard():
     else:dash_state=dash["active"]
     active=sum(l["service_state"]=="active" for l in lanes)
     healthy=sum(l["state"]=="healthy" for l in lanes)
-    alerts=sum(l["state"] in ("halted","stale","config_error","journal_error","offline")
+    alerts=sum(l["state"] in ("halted","stale","degraded","config_error","journal_error","offline")
                for l in lanes)
     return dict(
         environment="Delta Exchange India · Demo",

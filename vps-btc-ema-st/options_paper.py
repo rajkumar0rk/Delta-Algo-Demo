@@ -8,7 +8,7 @@ import fcntl,math,re,time
 from datetime import datetime,timedelta,timezone
 from zoneinfo import ZoneInfo
 
-from delta import Delta
+from public_market import PublicMarket, validate_underlying, category
 from store import Store
 from signals import BAR_SECONDS,PROFILE_LEGACY,PROFILE_HOURLY,strategy_seconds,closed_bars,signal,indicators,trailing_points,quantize_stop
 
@@ -125,7 +125,7 @@ class OptionsPaperBot:
             if timeframe=="1h" and self.db.get("paper_position"):
                 raise ValueError("Cannot adopt an existing options paper position into the new 1h strategy")
             self.db.set("options_timeframe",timeframe)
-        self.api=Delta(config)
+        self.api=PublicMarket()  # Pure public production, options remain PAPER ONLY.
         if self.db.get("paper_wallet") is None:
             # Atomic baseline persisted. Never reinitialize a previous wallet.
             self.db.paper_transition(config.portfolio,None,{"kind":"paper_account_initialized"})
@@ -143,22 +143,25 @@ class OptionsPaperBot:
 
     def market(self):
         x=self.api.ticker(self.cfg.symbol)
-        ts=epoch(x.get("timestamp",0))
-        mark=float(x.get("mark_price") or 0)
-        last=float(x.get("close") or 0)
-        now=time.time()
-        if mark<=0 or last<=0 or ts>now+8 or now-ts>self.cfg.staleness:
-            raise ValueError("Underlying ticker invalid or stale; no paper trade")
-        self.db.set("ticker",{"mark":mark,"last":last,"ts":ts})
+        last,mark,ts=validate_underlying(x,self.cfg.symbol,self.cfg.staleness)
+        self.db.set("ticker",{"mark":mark,"last":last,"ts":ts,
+                               "source":"india_production_public"})
         return last,mark
 
     def bars(self):
         now=time.time()
         duration=self.signal_bar_seconds
         start=int((now-10)//duration)*duration-1000*duration
-        candles=self.api.candles(start,int(now)+1,symbol=self.cfg.symbol,
-                                 resolution="1h" if duration==3600 else "15m")
-        f=closed_bars(candles,now,bar_seconds=duration)
+        for attempt in range(2):
+            candles=self.api.candles(start,int(now)+1,symbol=self.cfg.symbol,
+                                     resolution="1h" if duration==3600 else "15m")
+            try:
+                f=closed_bars(candles,now,bar_seconds=duration)
+                break
+            except ValueError:
+                if attempt:
+                    raise
+                time.sleep(.35)
         self.db.set("last_market_bar",str(f.index[-1]))
         return f
 
@@ -383,7 +386,10 @@ class OptionsPaperBot:
             "market":"options","mode":self.cfg.mode,"trading_enabled":False,
             "paper":True,"mark":mark,"last":last,"active":p,
             "options_timeframe":getattr(self.cfg,"options_timeframe","15m"),
-            "signal_profile":self.signal_profile})
+            "signal_profile":self.signal_profile,
+            "market_data_source":"india_production_public",
+            "execution_source":"paper_live_quotes",
+            "market_data_status":"healthy"})
         self.db.set("paper_equity_bid_estimate",estimate)
         self.db.set("paper_wallet_cash",cash)
 
@@ -396,5 +402,18 @@ class OptionsPaperBot:
                 try:self.tick_once()
                 except KeyboardInterrupt:raise
                 except Exception as exc:
-                    self.event("ERROR","paper_poll_error",error=str(exc))
+                    kind=category(exc)
+                    prior=self.db.get("paper_data_warning_ts",0)
+                    if time.time()-prior>=60:
+                        self.event("WARN","paper_market_data_degraded",category=kind)
+                        self.db.set("paper_data_warning_ts",time.time())
+                    # Do not fabricate option exits or P&L on a bad quote;
+                    # retain a fresh diagnostic heartbeat for operations.
+                    self.db.set("heartbeat",{"now":time.time(),"asset":self.cfg.asset,
+                        "market":"options","mode":self.cfg.mode,"trading_enabled":False,
+                        "paper":True,"options_timeframe":self.cfg.options_timeframe,
+                        "market_data_source":"india_production_public",
+                        "market_data_status":"degraded","last_error_category":kind,
+                        "active":self.db.get("paper_position")})
+                    self.db.set("paper_equity_bid_estimate",None)
                 time.sleep(self.cfg.poll)
