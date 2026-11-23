@@ -216,7 +216,13 @@ def lane_assurance(conn,mode,asset,timeframe,now=None):
     elif proof_age>15:
         stop_status="verification_stale"
         flags.append("NATIVE_STOP_VERIFICATION_STALE")
-    elif str(stop_evidence.get("side"))!=str(pos.get("side")) or float(stop_evidence.get("stop_price") or 0)!=float(pos.get("stop") or 0):
+    elif (
+        str(stop_evidence.get("side"))!=str(pos.get("side")) or
+        float(stop_evidence.get("stop_price") or 0)!=float(pos.get("stop") or 0) or
+        float(stop_evidence.get("size") or 0)!=float(pos.get("size") or 0) or
+        str(stop_evidence.get("stop_id"))!=str(pos.get("stop_id")) or
+        str(stop_evidence.get("product_id"))!=str((_get(conn,"product") or {}).get("id"))
+    ):
         stop_status="journal_stop_changed"
         flags.append("NATIVE_STOP_NOT_VERIFIED")
     else:
