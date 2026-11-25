@@ -1,0 +1,91 @@
+name: Read-only Demo wallet schema diagnostic
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/diagnose-wallet-schema-20261125.yml
+permissions:
+  contents: read
+jobs:
+  wallet-schema:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read sanitized wallet validation evidence
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          for v in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS";do
+            [[ -n "$v" ]] || exit 2
+          done
+          key="$RUNNER_TEMP/inspect_eth_key";known="$RUNNER_TEMP/inspect_eth_hosts"
+          printf '%s\n' "$VPS_SSH_KEY" > "$key";printf '%s\n' "$VPS_KNOWN_HOSTS" > "$known"
+          chmod 600 "$key" "$known"
+          trap 'rm -f "$key" "$known"' EXIT
+          ssh -i "$key" -p "${VPS_PORT:-22}" -o StrictHostKeyChecking=yes \
+            -o "UserKnownHostsFile=$known" -o IdentitiesOnly=yes \
+            -o BatchMode=yes -o ConnectTimeout=15 \
+            "$VPS_USER@$VPS_HOST" 'bash -s' <<'REMOTE'
+          set -Eeuo pipefail
+          ROOT="$HOME/delta-algo-demo"
+          APP="$ROOT/current/vps-btc-ema-st"
+          UNIT="delta-algo-demo@ETH_futures.service"
+          ACTIVE_APP="$(systemctl --user show "$UNIT" -p ExecStart --value | grep -oE '/[^ ;]+/shared/operations-v4/[0-9a-f]{40}/vps-btc-ema-st/app[.]py' | head -n1)"
+          [[ -n "$ACTIVE_APP" ]] || exit 3
+          PYTHONPATH="${ACTIVE_APP%/app.py}" "$APP/.venv/bin/python" - "$ROOT" <<'PY'
+          import sys,time,sqlite3,json,collections
+          from pathlib import Path
+          from types import SimpleNamespace
+          from dotenv import dotenv_values
+          from delta import Delta
+          from wallet_audit import _valid_row
+          root=Path(sys.argv[1])
+          cfg=dotenv_values(root/"shared/.env")
+          assert cfg.get("MODE","demo")=="demo"
+          api=Delta(SimpleNamespace(base_url="https://cdn-ind.testnet.deltaex.org",key=cfg["DELTA_DEMO_API_KEY"],secret=cfg["DELTA_DEMO_API_SECRET"]))
+          for asset in ("BTC","ETH"):
+              with sqlite3.connect(f"file:{root/'shared/state/demo'/f'{asset}_futures_exchange'/'bot.sqlite3'}?mode=ro",uri=True) as db:
+                  def get(k):
+                      r=db.execute("SELECT value FROM kv WHERE key=?",(k,)).fetchone()
+                      return json.loads(r[0]) if r else None
+                  prior=get("wallet_last_checked_us")
+                  first=get("first_started_us")
+                  if not prior and not first:
+                      print(asset,"WALLET_DIAG=missing_start"); continue
+                  start=max(0,int(prior or first)-600000000)
+              cursor=None;seen=set();counts=collections.Counter();schemas=collections.Counter()
+              for page in range(40):
+                  try:
+                      envelope=api.wallet_transactions_page(start,cursor=cursor)
+                  except Exception as exc:
+                      print(asset,"WALLET_DIAG_API_ERROR",type(exc).__name__);break
+                  rows=envelope.get("result") if isinstance(envelope,dict) else None
+                  if not isinstance(rows,list):
+                      print(asset,"WALLET_DIAG_BAD_ENVELOPE",type(rows).__name__);break
+                  for row in rows:
+                      try: _valid_row(row);counts["valid"]+=1
+                      except ValueError as exc:
+                          counts[str(exc)]+=1
+                          if isinstance(row,dict):
+                              fields=tuple((k,type(row.get(k)).__name__) for k in ("id","created_at","transaction_type","amount","product_id","asset_symbol","asset_id"))
+                              raw=row.get("created_at")
+                              tzshape="missing" if raw is None else ("Z" if str(raw).endswith("Z") else "offset" if "+" in str(raw)[10:] or "-" in str(raw)[10:] else "no_explicit_offset")
+                              schemas[(fields,tzshape)]+=1
+                  after=(envelope.get("meta") or {}).get("after")
+                  if not after:break
+                  if after in seen:
+                      counts["repeated_cursor"]+=1;break
+                  seen.add(after);cursor=after
+              print(asset,"WALLET_DIAG_COUNTS",json.dumps(dict(counts)), "pages",page+1)
+              for (fields,tzshape),n in schemas.items():
+                  print(asset,"WALLET_DIAG_SCHEMA",json.dumps(dict(fields)),"timestamp_shape",tzshape,"count",n)
+          PY
+          REMOTE
