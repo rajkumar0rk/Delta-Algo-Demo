@@ -29,7 +29,7 @@ jobs:
           python3 - <<'PY'
           from pathlib import Path
           s=Path("deploy/reconcile_eth_flat_unattributed_20261125.sh").read_text()
-          for marker in ("exit_reason","protective_stop_disappeared",
+          for marker in ('ex.get("reason")',"protective_stop_disappeared",
             "Order result ambiguous; reconcile exchange manually",
             "client_order_id_missing_from_closed_order",
             "resolved_flat_unattributed","exchange_btc",
