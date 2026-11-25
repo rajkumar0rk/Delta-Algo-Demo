@@ -110,8 +110,27 @@ for asset in BTC ETH;do
   if ! systemctl --user is-active --quiet "$unit";then
     echo "V4_SKIPPED $lane not_active";continue
   fi
-  if [[ ! -f "$drop" ]] || ! grep -Fq "native-stop-fix/$OLD_SHA/" "$drop";then
+  if [[ ! -f "$drop" ]];then
     echo "V4_SKIPPED $lane previous_runtime_unexpected";continue
+  fi
+  # Permit an upgrade from the original guarded runtime OR a verified V4
+  # release directory. Never restart a flatness-unverified lane.
+  if ! grep -Fq "native-stop-fix/$OLD_SHA/" "$drop";then
+    prior_dir="$(sed -n 's/^WorkingDirectory=//p' "$drop")"
+    case "$prior_dir" in
+      "$ROOT"/shared/operations-v4/*/vps-btc-ema-st) ;;
+      *) echo "V4_SKIPPED $lane previous_runtime_unexpected";continue;;
+    esac
+    prior_sha="${prior_dir#"$ROOT/shared/operations-v4/"}"
+    prior_sha="${prior_sha%/vps-btc-ema-st}"
+    if [[ ! "$prior_sha" =~ ^[a-f0-9]{40}$ ||
+          ! -f "$prior_dir/bot.py" || ! -L "$prior_dir/state" ||
+          ! -L "$prior_dir/.env" ]];then
+      echo "V4_SKIPPED $lane prior_release_unverified";continue
+    fi
+    if [[ "$prior_dir" == "$STAGE" ]];then
+      echo "V4_ALREADY_ACTIVATED $lane";continue
+    fi
   fi
   if ! check_flat "$asset";then
     echo "V4_SKIPPED $lane not_flat_or_failed_auth";continue

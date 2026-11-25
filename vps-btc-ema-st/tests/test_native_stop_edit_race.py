@@ -249,3 +249,37 @@ def test_delayed_touch_after_deferred_amendment_is_normal_exit(tmp_path):
     assert exits==["trailing_stop_reached_before_amendment"]
     assert b.db.get("halted") is None
     b.db.close()
+
+
+def test_disappeared_stop_with_already_flat_position_never_sends_close(tmp_path):
+    b,_=setup_bot(tmp_path)
+    b.matching_orders=lambda:[]
+    b.exchange_position=lambda:{"size":0}
+    b.emergency_close=lambda *a:pytest.fail("Already flat: no duplicate close")
+    assert b.protect(b.db.get("active")) is False
+    assert b.db.get("halted") is None
+    b.reconcile(60000.)
+    assert b.db.get("active") is None
+    assert b.db.get("exit_pending") is None
+    b.db.close()
+
+
+def test_disappeared_stop_with_confirmed_exposure_retains_emergency(tmp_path):
+    b,_=setup_bot(tmp_path)
+    b.matching_orders=lambda:[]
+    reasons=[]
+    b.emergency_close=lambda active,reason:reasons.append(reason)
+    assert b.protect(b.db.get("active")) is False
+    assert reasons==["protective_stop_disappeared"]
+    b.db.close()
+
+
+def test_disappeared_stop_with_changed_position_does_not_close_foreign_size(tmp_path):
+    b,_=setup_bot(tmp_path)
+    b.matching_orders=lambda:[]
+    b.exchange_position=lambda:{"size":11}
+    b.emergency_close=lambda *a:pytest.fail("Changed position must fail closed")
+    with pytest.raises(RuntimeError):
+        b.protect(b.db.get("active"))
+    assert b.db.get("halted")
+    b.db.close()

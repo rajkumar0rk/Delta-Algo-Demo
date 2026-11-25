@@ -337,6 +337,10 @@ class Bot:
             # Not safe to retry place_order. Look up ORIGINAL ID, then stop.
             try:
                 order=self.delta.order_by_client_id(client_id)
+                if (not isinstance(order,dict) or not order.get("id") or
+                        (order.get("client_order_id") is not None and
+                         order["client_order_id"]!=client_id)):
+                    raise ValueError("Unverified order lookup")
                 self.db.intent_status(client_id,"exchange_confirmed")
                 self.emit("WARN","reconciled_order",action=action,client_id=client_id)
                 return order
@@ -403,6 +407,19 @@ class Bot:
                 # Active-orders API can lag after an accepted stop.
                 # Do NOT place a duplicate stop or trail until verified.
                 return False
+            # The native stop may have filled between the position snapshot
+            # and the open-orders read. Verify exposure again before issuing
+            # any market close. A confirmed flat position is reconciled on
+            # this tick's next reconciliation pass; never retry a close.
+            fresh_size=position_size(self.exchange_position())
+            if fresh_size==0:
+                self.db.set("native_stop_verification",None)
+                self.emit("INFO","native_stop_disappeared_position_flat",
+                          stop_id=active["stop_id"])
+                return False
+            if fresh_size!=active["size"]:
+                self.halt("Position changed while verifying missing native stop",
+                          size=fresh_size,expected=active["size"])
             self.emergency_close(active,"protective_stop_disappeared")
             return False
         # Opening order included an attached bracket stop, but if none is visible,
