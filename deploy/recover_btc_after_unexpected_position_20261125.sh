@@ -5,22 +5,31 @@
 set -Eeuo pipefail
 umask 077
 ROOT="$HOME/delta-algo-demo"
-APP="$ROOT/current/vps-btc-ema-st"
-PY="$APP/.venv/bin/python"
 SVC="delta-algo-demo@BTC_futures.service"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+PY="$ROOT/current/vps-btc-ema-st/.venv/bin/python"
 test -x "$PY" || { echo "BTC_RECOVERY_BLOCKED=venv_not_found"; exit 3; }
-test -f "$APP/public_market.py" || { echo "BTC_RECOVERY_BLOCKED=hybrid_public_client_missing"; exit 3; }
 exec 9>"$ROOT/shared/.recover_btc_unexpected_position.lock"
 flock -n 9 || { echo "BTC_RECOVERY_BLOCKED=parallel_recovery"; exit 3; }
 if systemctl --user is-active --quiet "$SVC"; then
   echo "BTC_RECOVERY_BLOCKED=BTC_already_running";exit 3
 fi
+# Read the exact staged runtime from systemd; the historical current release
+# intentionally does NOT include the newer hybrid public-market module.
 unit="$(systemctl --user show "$SVC" -p ExecStart --value)"
-[[ "$unit" == *"/shared/operations-v4/"* && "$unit" == *"/app.py"* ]] || {
+stage_app="$(printf '%s' "$unit" | grep -oE '/[^ ;]+/shared/operations-v4/[0-9a-f]{40}/vps-btc-ema-st/app[.]py' | head -n 1 || true)"
+[[ -n "$stage_app" ]] || {
   echo "BTC_RECOVERY_BLOCKED=unexpected_installed_runtime";exit 3;
 }
+APP="${stage_app%/app.py}"
+[[ "$APP" == "$ROOT"/shared/operations-v4/*/vps-btc-ema-st ]] || {
+  echo "BTC_RECOVERY_BLOCKED=runtime_path_mismatch";exit 3;
+}
+test -f "$APP/public_market.py" && test -f "$APP/delta.py" && test -L "$APP/state" || {
+  echo "BTC_RECOVERY_BLOCKED=staged_hybrid_runtime_incomplete";exit 3;
+}
+echo "BTC_RUNTIME=verified_versioned_operations_v4"
 echo "BTC_RECOVERY_UTC $(date -u +%FT%TZ)"
 for lane in BTC_futures ETH_futures BTC_futures_paper15m ETH_futures_paper15m BTC_options ETH_options BTC_options_1h ETH_options_1h; do
   echo "SERVICE_BEFORE $lane $(systemctl --user is-active "delta-algo-demo@$lane.service" 2>/dev/null || true)"
