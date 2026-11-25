@@ -90,5 +90,37 @@ if exit_pending:
        "fill_type":f.get("fill_type"),"at":f.get("created_at")}
      for f in fills[:30] if isinstance(f,dict)]}),flush=True)
  except Exception as e:print("ETH_RECENT_FILLS_ERROR",type(e).__name__,flush=True)
+# Closed-order history may retain client_order_id even when the single
+# client-ID lookup returns 404 for a filled order.
+try:
+ start_us=max(0,int((float(exit_pending["time"])-4*3600)*1e6)) if exit_pending else int((time.time()-4*3600)*1e6)
+ history=api.request("GET","/v2/orders/history",params={
+     "product_ids":pid,"start_time":start_us,
+     "end_time":int(time.time()*1e6),"page_size":50},
+     auth=True,envelope=True)
+ rows=history.get("result",[]) if isinstance(history,dict) else []
+ if not isinstance(rows,list):rows=[]
+ unresolved_ids={x["client_id"] for x in unresolved}
+ fill_order_ids={str(f.get("order_id")) for f in fills if isinstance(f,dict) and f.get("order_id") is not None} if "fills" in locals() else set()
+ found=[]
+ for row in rows[:50]:
+  if not isinstance(row,dict):continue
+  oid=row.get("id")
+  cid=row.get("client_order_id")
+  if str(oid) in fill_order_ids or (cid is not None and str(cid) in unresolved_ids):
+   found.append({
+     "order_ref":h(oid) if oid is not None else None,
+     "client_ref":h(cid) if cid is not None else None,
+     "intent_client_match":str(cid) in unresolved_ids if cid is not None else False,
+     "recent_fill_order_match":str(oid) in fill_order_ids if oid is not None else False,
+     "state":row.get("state"),"side":row.get("side"),
+     "size":row.get("size"),"unfilled_size":row.get("unfilled_size"),
+     "reduce_only":row.get("reduce_only"),
+     "product_matches":int(row.get("product_id") or 0)==pid,
+   })
+ print("ETH_ORDER_HISTORY",json.dumps({"rows_considered":len(rows),
+     "matching_orders":found,"history_more_pages":bool((history.get("meta") or {}).get("after"))}),flush=True)
+except Exception as e:
+ print("ETH_ORDER_HISTORY_ERROR",type(e).__name__,flush=True)
 print("READONLY_ETH_INSPECTION_COMPLETE")
 PY
