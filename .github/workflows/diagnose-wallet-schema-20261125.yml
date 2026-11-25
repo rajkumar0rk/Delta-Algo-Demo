@@ -61,7 +61,7 @@ jobs:
                   if not prior and not first:
                       print(asset,"WALLET_DIAG=missing_start"); continue
                   start=max(0,int(prior or first)-600000000)
-              cursor=None;seen=set();counts=collections.Counter();schemas=collections.Counter()
+              cursor=None;seen=set();counts=collections.Counter();schemas=collections.Counter();key_shapes=collections.Counter();identities=collections.defaultdict(list);fingerprints=[]
               for page in range(40):
                   try:
                       envelope=api.wallet_transactions_page(start,cursor=cursor)
@@ -71,6 +71,12 @@ jobs:
                   if not isinstance(rows,list):
                       print(asset,"WALLET_DIAG_BAD_ENVELOPE",type(rows).__name__);break
                   for row in rows:
+                      if isinstance(row,dict):
+                          key_shapes[tuple(sorted((k,type(v).__name__) for k,v in row.items()))]+=1
+                          for k in ('transaction_id','wallet_transaction_id','uuid','reference_id','id'):
+                              if row.get(k) is not None:identities[k].append(str(row[k]))
+                          fields=('created_at','transaction_type','amount','balance','product_id','asset_id','asset_symbol')
+                          fingerprints.append(tuple(str(row.get(k)) for k in fields))
                       try: _valid_row(row);counts["valid"]+=1
                       except ValueError as exc:
                           counts[str(exc)]+=1
@@ -85,6 +91,9 @@ jobs:
                       counts["repeated_cursor"]+=1;break
                   seen.add(after);cursor=after
               print(asset,"WALLET_DIAG_COUNTS",json.dumps(dict(counts)), "pages",page+1)
+              print(asset,'WALLET_DIAG_KEYS',json.dumps([(dict(k),v) for k,v in key_shapes.items()]))
+              print(asset,'WALLET_DIAG_IDENTITIES',json.dumps({k:{'present':len(v),'unique':len(set(v))} for k,v in identities.items()}))
+              print(asset,'WALLET_DIAG_FINGERPRINTS',len(fingerprints),len(set(fingerprints)))
               for (fields,tzshape),n in schemas.items():
                   print(asset,"WALLET_DIAG_SCHEMA",json.dumps(dict(fields)),"timestamp_shape",tzshape,"count",n)
           PY
