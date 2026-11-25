@@ -89,6 +89,12 @@ with sqlite3.connect(f"file:{p}?mode=ro",uri=True,timeout=6) as db:
     halted=get("halted")
     print("V4_POSTSTART",asset,f"heartbeat_age_s={age:.1f}",
           f"source={status}",f"halted={bool(halted)}",flush=True)
+    wallet=get("wallet_sync_status") or {}
+    count=db.execute("SELECT COUNT(*) FROM wallet_transactions").fetchone()[0]
+    print("V4_WALLET_POSTSTART",asset,
+          "schema="+str(get("wallet_last_attempt_schema")),
+          "status="+str(wallet.get("status")),
+          "transactions="+str(count),flush=True)
     if age>25 or age < -8 or halted or status!="india_production_public":
         raise SystemExit("V4_POSTSTART_NOT_HEALTHY_"+asset)
 PY

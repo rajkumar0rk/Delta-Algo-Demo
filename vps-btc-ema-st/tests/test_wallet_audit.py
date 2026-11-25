@@ -111,3 +111,38 @@ def test_wallet_checkpoint_does_not_pretend_full_history(tmp_path):
     assert state["status"]=="partial_observed"
     assert state["first_observed_since_us"]==now-25*60*1000000
     store.close()
+
+
+def test_demo_uuid_and_short_page_cursor_are_real_exchange_identity(tmp_path):
+    store,now=env(tmp_path)
+    first={"uuid":"e6a76872-96cb-4c2b-b5b1-2075087898b9","amount":"-0.85",
+           "created_at":"2026-11-23T14:00:00Z","transaction_type":"funding",
+           "product_id":27,"asset_symbol":"USD","user_id":123,"meta_data":{"secret":"no"}}
+    second={**first,"uuid":"e6a76872-96cb-4c2b-b5b1-2075087898ba"}
+    calls=[]
+    class Demo:
+        def wallet_transactions_page(self,start_us,cursor=None):
+            calls.append(cursor)
+            if cursor is None:
+                return {"result":[first],"meta":{"after":"next"}}
+            return {"result":[second],"meta":{}}
+    assert sync_wallet_transactions(Demo(),store,now_us=now)==2
+    assert calls==[None,"next"]
+    assert sync_wallet_transactions(Demo(),store,now_us=now+1000000)==0
+    rows=[dict(r) for r in store.db.execute("SELECT * FROM wallet_transactions")]
+    assert {r["transaction_id"] for r in rows}=={"uuid:"+first["uuid"],"uuid:"+second["uuid"]}
+    assert "user_id" not in rows[0] and "meta_data" not in rows[0]
+    assert store.get("wallet_sync_status")["pages"]==2
+    store.close()
+
+
+def test_wallet_missing_both_id_and_uuid_fails_without_checkpoint(tmp_path):
+    store,now=env(tmp_path)
+    class MissingIdentity:
+        def wallet_transactions_page(self,start_us,cursor=None):
+            return {"result":[{"amount":"1","created_at":"2026-11-23T14:00:00Z",
+                                "transaction_type":"funding","asset_symbol":"USD"}]}
+    with pytest.raises(ValueError,match="UUID"):
+        sync_wallet_transactions(MissingIdentity(),store,now_us=now)
+    assert store.get("wallet_last_checked_us") is None
+    store.close()

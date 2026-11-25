@@ -20,8 +20,22 @@ ALLOWED_TYPES=frozenset((
 
 def _valid_row(row):
     if not isinstance(row,dict):raise ValueError("Invalid wallet item")
-    for key in ("id","created_at","transaction_type","amount"):
+    for key in ("created_at","transaction_type","amount"):
         if row.get(key) is None:raise ValueError("Incomplete wallet transaction")
+    # Demo returns a venue-issued uuid rather than the documented numeric id.
+    # Use the actual identifier, not a guessed fingerprint. Namespace UUIDs
+    # to keep legacy numeric IDs unchanged.
+    identity=row.get("id")
+    if identity is not None:
+        if isinstance(identity,bool) or not isinstance(identity,(int,str)) or not str(identity).strip():
+            raise ValueError("Invalid wallet transaction ID")
+        transaction_id=str(identity)
+    else:
+        identity=row.get("uuid")
+        if (not isinstance(identity,str) or not identity or len(identity)>128
+                or not identity.replace("-","").replace("_","").isalnum()):
+            raise ValueError("Missing or invalid wallet transaction UUID")
+        transaction_id="uuid:"+identity
     try:
         val=float(row["amount"])
         date=datetime.fromisoformat(str(row["created_at"]).replace("Z","+00:00"))
@@ -42,7 +56,7 @@ def _valid_row(row):
     if not currency.replace("_","").isalnum() or len(currency)>22:
         currency="unverified"
     return {
-        "transaction_id":str(row["id"]),
+        "transaction_id":transaction_id,
         "created_at":str(row["created_at"]),
         "kind":name if name in ALLOWED_TYPES else "other",
         "amount":val,
@@ -79,9 +93,12 @@ def sync_wallet_transactions(exchange,store,now_us=None):
         normalized=[_valid_row(item) for item in rows]
         added+=store.add_wallet_transactions(normalized)
         pages+=1
-        if not rows or len(rows)<50:break
-        after=(result.get("meta") or {}).get("after")
+        meta=result.get("meta") or {}
+        if not isinstance(meta,dict):raise ValueError("Malformed wallet pagination metadata")
+        after=meta.get("after")
         if not after:break
+        if not isinstance(after,str):raise ValueError("Invalid wallet pagination cursor")
+        # Cursor presence, not page length, determines whether more rows exist.
         if after in seen:raise ValueError("Wallet history pagination loop")
         seen.add(after);cursor=after
     else:raise ValueError("Wallet transactions exceed 2000 rows per window")

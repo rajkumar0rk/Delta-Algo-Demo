@@ -903,11 +903,13 @@ class Bot:
                 self.db.set("exchange_equity_usd",wallet_equity(self.delta.wallet()))
                 if self.db.get("halted"):
                     raise RuntimeError("Trading halted after exchange liquidation or fill audit")
-        if self.cfg.trading and time.time()-self.db.get("wallet_last_attempt",0)>300:
+        if self.cfg.trading and (self.db.get("wallet_last_attempt_schema")!=2 or
+                time.time()-self.db.get("wallet_last_attempt",0)>300):
             # Funding/commission rebates belong to the account ledger, NOT
             # automatically to this bot's net P&L. Never halt/retry orders
             # merely because an optional read-only wallet history GET fails.
             self.db.set("wallet_last_attempt",time.time())
+            self.db.set("wallet_last_attempt_schema",2)
             try:
                 imported=sync_wallet_transactions(self.delta,self.db)
                 if imported:
