@@ -1,0 +1,71 @@
+name: Guarded ETH Demo restart after flat unattributed close (no order retries)
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/reconcile-eth-flat-ambiguous-exit-20261125.yml
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps
+  cancel-in-progress: false
+jobs:
+  reconcile-and-recover-eth-if-safe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify unattributed flat-only recovery safeguards
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          bash -n deploy/reconcile_eth_flat_unattributed_20261125.sh
+          python3 - <<'PY'
+          from pathlib import Path
+          s=Path("deploy/reconcile_eth_flat_unattributed_20261125.sh").read_text()
+          for marker in ("exit_reason","protective_stop_disappeared",
+            "Order result ambiguous; reconcile exchange manually",
+            "client_order_id_missing_from_closed_order",
+            "resolved_flat_unattributed","exchange_btc",
+            "bot_exit_attribution_verified"):
+            if marker=="exchange_btc":
+              assert marker not in s
+            else:
+              assert marker in s,marker
+          assert s.count('verify_flat("')==3
+          assert "src.backup(dst)" in s and "BEGIN IMMEDIATE" in s
+          assert 'systemctl --user start "$SVC"' in s
+          assert 'systemctl --user stop "$SVC"' not in s
+          assert "ETH_ONLY_RECOVERY_SUCCESS=YES" in s
+          for unsafe in ("api.place_order(","api.edit_stop(","api.cancel_order(",
+             "systemctl --user restart", "MODE=live"):
+              assert unsafe not in s,unsafe
+          print("ETH_RECOVERY_CONTRACT=flat_exchange_history+backup+unattributed_exit")
+          PY
+      - name: Reconcile only the proven-flat ETH position and resume service
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          for v in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS";do
+            [[ -n "$v" ]] || { echo "VPS credentials unavailable";exit 2; }
+          done
+          port="${VPS_PORT:-22}"
+          [[ "$port" =~ ^[0-9]+$ ]] || exit 2
+          key="$RUNNER_TEMP/eth_flat_ambig_key"
+          known="$RUNNER_TEMP/eth_flat_ambig_host"
+          printf '%s\n' "$VPS_SSH_KEY" > "$key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$known"
+          chmod 600 "$key" "$known"
+          trap 'rm -f "$key" "$known"' EXIT
+          ssh -i "$key" -p "$port" -o StrictHostKeyChecking=yes \
+            -o "UserKnownHostsFile=$known" -o IdentitiesOnly=yes \
+            -o BatchMode=yes -o ConnectTimeout=15 \
+            "$VPS_USER@$VPS_HOST" 'bash -s' \
+            < deploy/reconcile_eth_flat_unattributed_20261125.sh
