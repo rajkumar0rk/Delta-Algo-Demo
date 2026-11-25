@@ -125,7 +125,7 @@ closed=[]
 for o in rows:
  if not isinstance(o,dict):continue
  if (o.get("side")=="buy" and int(o.get("size") or 0)==60
-     and int(o.get("unfilled_size") or -1)==0
+     and o.get("unfilled_size") is not None and int(o["unfilled_size"])==0
      and o.get("state")=="closed" and o.get("reduce_only") is True
      and int(o.get("product_id") or 0)==pid):
     closed.append(o)
