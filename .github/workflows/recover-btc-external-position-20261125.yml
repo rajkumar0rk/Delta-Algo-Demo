@@ -1,0 +1,63 @@
+name: Safely reactivate only halted BTC Demo 1H after external-position halt
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/recover-btc-external-position-20261125.yml
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps
+  cancel-in-progress: false
+jobs:
+  guarded-btc-only-recovery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate BTC-only recovery contract
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          bash -n deploy/recover_btc_after_unexpected_position_20261125.sh
+          python3 - <<'PY'
+          from pathlib import Path
+          s=Path("deploy/recover_btc_after_unexpected_position_20261125.sh").read_text()
+          assert 'Unexpected position; bot will not take ownership' in s
+          assert 'check_flat initial' in s and 'check_flat before_reset' in s and 'check_flat after_reset' in s
+          assert 'position_size(api.position(pid))==0' in s
+          assert 'len(orders)==0' in s
+          assert 'unknown_order_intents' in s
+          assert 'systemctl --user start "$SVC"' in s
+          assert 'systemctl --user stop "$SVC"' not in s
+          for action in ("place_order(", "cancel_order(", "edit_stop(", "systemctl --user restart", "MODE=live"):
+              assert action not in s,action
+          print("RECOVERY_SCRIPT_VALIDATED=BTC_ONLY, authenticated flat verification required")
+          PY
+      - name: Inspect BTC exchange and only if flat reset its known halt
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          for v in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS"; do
+            [[ -n "$v" ]] || { echo "VPS connection unavailable"; exit 2; }
+          done
+          port="${VPS_PORT:-22}"
+          [[ "$port" =~ ^[0-9]+$ ]] || exit 2
+          key="$RUNNER_TEMP/btc_external_recovery_key"
+          known="$RUNNER_TEMP/btc_external_recovery_hosts"
+          printf '%s\n' "$VPS_SSH_KEY" > "$key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$known"
+          chmod 600 "$key" "$known"
+          trap 'rm -f "$key" "$known"' EXIT
+          ssh -i "$key" -p "$port" -o StrictHostKeyChecking=yes \
+              -o "UserKnownHostsFile=$known" -o IdentitiesOnly=yes \
+              -o BatchMode=yes -o ConnectTimeout=15 \
+              "$VPS_USER@$VPS_HOST" 'bash -s' \
+              < deploy/recover_btc_after_unexpected_position_20261125.sh
