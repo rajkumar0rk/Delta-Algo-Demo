@@ -4,6 +4,7 @@ on:
     branches: [main]
     paths:
       - .github/workflows/recover-btc-external-position-20261125.yml
+      - deploy/recover_btc_after_unexpected_position_20261125.sh
 permissions:
   contents: read
 concurrency:
