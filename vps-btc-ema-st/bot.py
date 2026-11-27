@@ -536,7 +536,7 @@ class Bot:
                     return
                 self.db.set("active",active)
                 if stop_crossed(pending["side"],mark,desired):
-                    self.emergency_close(active,"pre_liquidation_price_already_crossed_after_fill")
+                    self.handle_atr_or_preliq_cross(active,mark,near,"after_fill")
                     return
             self.emit("INFO","entry_confirmed",size=size,entry=entry,
                       entry_oid=active.get("entry_oid"),side=active["side"],
@@ -590,12 +590,34 @@ class Bot:
                 return
             self.db.set("active",active)
             if stop_crossed(active["side"],mark,desired):
-                self.emergency_close(active,"pre_liquidation_emergency_close")
+                self.handle_atr_or_preliq_cross(active,mark,near,"while_open")
                 return
         elif size and not active and not pending:
             self.halt("Unexpected position; bot will not take ownership",size=size)
         if self.db.get("active") and not self.db.get("exit_pending"):
             self.manage_stop(mark)
+
+    def handle_atr_or_preliq_cross(self,active,mark,near,phase):
+        """Ordinary ATR exits must never be labeled a liquidation emergency."""
+        if near is not None and stop_crossed(active["side"],mark,near):
+            self.emergency_close(active,"pre_liquidation_price_already_crossed_after_fill"
+                                 if phase=="after_fill" else "pre_liquidation_emergency_close")
+            return
+        # The actual liquidation threshold is absent (shared PM) or not crossed.
+        # Verify native protection and current owned size before one normal exit.
+        # protect() still fails closed on missing/unsafe/foreign protection.
+        if not self.protect(active):
+            return
+        size=position_size(self.exchange_position())
+        if size==0:
+            self.reconcile(mark)
+            return
+        if size!=active["size"]:
+            self.halt("Position changed before ATR strategy exit",size=size,expected=active["size"])
+        self.emit("INFO","atr_stop_crossed",mark=mark,
+                  strategy_atr_stop=active.get("strategy_atr_stop"),preliq_stop=near,
+                  phase=phase)
+        self.strategy_close(active,"atr_stop_reached")
 
     def verified_amendment_status(self,active,old_stop,target_stop):
         """Observe the Demo position AND exact original native stop after a PUT.
