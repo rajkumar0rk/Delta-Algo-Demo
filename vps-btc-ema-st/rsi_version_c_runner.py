@@ -6,6 +6,7 @@ No credentials or exchange order methods are used. USD accounting is simulated.
 import argparse
 import copy
 import fcntl
+import heapq
 import json
 import math
 import sqlite3
@@ -108,12 +109,64 @@ class Journal:
         self.db.close();self.lock.close()
 
 
+# Bounded event-time ordering for normal transport reordering.
+REORDER_SECONDS = 2.0
+MAX_TRADE_AGE = 5.0
+MAX_BUFFERED_TRADES = 16384
+
+
+class TradeReorder:
+    def __init__(self, window=REORDER_SECONDS):
+        self.window=window
+        self.heap=[]
+        self.counter=0
+        self.last_emitted=0.
+        self.latest_received=0.
+        self.reordered=0
+        self.late=0
+        self.max_reorder_s=0.
+        self.max_emission_age_s=0.
+
+    def push(self,price,at,now):
+        if not all(math.isfinite(v) for v in (price,at,now)) or price<=0:
+            return "invalid"
+        if at>now or now-at>MAX_TRADE_AGE or at<self.last_emitted:
+            self.late+=1
+            return "late"
+        if len(self.heap)>=MAX_BUFFERED_TRADES:
+            return "overflow"
+        if at<self.latest_received:
+            self.reordered+=1
+            self.max_reorder_s=max(self.max_reorder_s,self.latest_received-at)
+        self.latest_received=max(self.latest_received,at)
+        self.counter+=1
+        heapq.heappush(self.heap,(at,self.counter,price))
+        return "accepted"
+
+    def ready(self,now):
+        while self.heap and self.heap[0][0]<=now-self.window:
+            at,_,price=heapq.heappop(self.heap)
+            if at<self.last_emitted:
+                self.late+=1
+                continue
+            self.last_emitted=at
+            self.max_emission_age_s=max(self.max_emission_age_s,now-at)
+            yield price,at
+
+    def metrics(self):
+        return dict(reorder_window_s=self.window,reordered_trades=self.reordered,
+            late_trades=self.late,max_reorder_s=round(self.max_reorder_s,6),
+            max_emission_age_s=round(self.max_emission_age_s,6),
+            buffered_trades=len(self.heap))
+
+
 class MinuteStream:
     def __init__(self,engine,journal,pool):
         self.engine=engine;self.journal=journal;self.pool=pool
         self.current=None;self.full=False;self.busy=False
         self.ind=None;self.future=None;self.backlog=[]
         self.last_ts=0;self.last_heartbeat=0;self.cutoff=None
+        self.reorder=None;self.last_late_notice=0.
 
     def disconnect(self):
         self.engine.gap()
@@ -123,6 +176,7 @@ class MinuteStream:
         self.journal.save(self.engine,self.heartbeat("degraded"))
 
     def heartbeat(self,status):
+        metrics=self.reorder.metrics() if self.reorder is not None else {}
         return dict(now=time.time(),profile=PROFILE,asset="BTC",symbol="BTCUSD",
                     paper=True,points_only=not self.engine.paper,trading_enabled=False,
                     paper_account=self.engine.paper_snapshot(self.current.c if self.current else None),
@@ -130,7 +184,8 @@ class MinuteStream:
                     execution_transport="websocket",market_data_status=status,
                     position=self.engine.state.get("position"),
                     setup=self.engine.state.get("setup"),
-                    sizing_verified=self.engine.paper,funding_verified=False,liquidation_verified=False)
+                    sizing_verified=self.engine.paper,funding_verified=False,liquidation_verified=False,
+                    **metrics)
 
     def finish_seed(self):
         if self.future is None or not self.future.done():return
@@ -148,16 +203,22 @@ class MinuteStream:
         finally:
             self.future=None;self.backlog=[]
 
+    def handle_late(self,now,at):
+        # Do not retroactively execute a late trade. Invalidate pending setups
+        # and reacquire history while preserving an existing position and stop.
+        if self.ind is not None or self.future is not None or self.full:
+            self.disconnect()
+        if now-self.last_late_notice>=10:
+            self.engine.event("trade_beyond_reorder_window",age_s=round(now-at,6),
+                reorder=self.reorder.metrics() if self.reorder else {})
+            self.last_late_notice=now
+            self.journal.save(self.engine,self.heartbeat("degraded"))
+
     def trade(self,price,at,now=None):
         now=time.time() if now is None else now
-        if not math.isfinite(price) or price<=0 or not 0<=now-at<=5:
+        if not math.isfinite(price) or price<=0 or not 0<=now-at<=MAX_TRADE_AGE:
             return False
         if at<self.last_ts:
-            # The exchange stream exposes no sequence ID. Out-of-order trades
-            # invalidate entry continuity rather than being reordered by guess.
-            self.disconnect()
-            self.engine.event("out_of_order_trade")
-            self.journal.save(self.engine)
             return False
         self.last_ts=at
         minute=int(at//60)*60
@@ -229,12 +290,28 @@ def main():
                     ws=websocket.create_connection(PRODUCTION_WS,timeout=8)
                     ws.send(json.dumps({"type":"subscribe","payload":{"channels":[
                         {"name":"trades","symbols":["BTCUSD"]}]}}))
+                    ws.settimeout(.25)
                     last_trade=time.monotonic()
+                    runner.reorder=TradeReorder()
                     while True:
-                        msg=json.loads(ws.recv())
-                        if msg.get("type")=="trades" and msg.get("sy")=="BTCUSD":
-                            if runner.trade(float(msg["p"]),_timestamp(msg["t"])):
+                        msg=None
+                        try:
+                            msg=json.loads(ws.recv())
+                        except websocket.WebSocketTimeoutException:
+                            pass
+                        now=time.time()
+                        if msg and msg.get("type")=="trades" and msg.get("sy")=="BTCUSD":
+                            at=_timestamp(msg["t"])
+                            result=runner.reorder.push(float(msg["p"]),at,now)
+                            if result=="accepted":
                                 last_trade=time.monotonic();backoff=1
+                            elif result=="late":
+                                runner.handle_late(now,at)
+                            elif result=="overflow":
+                                raise RuntimeError("trade reorder buffer overflow")
+                        for price,at in runner.reorder.ready(now):
+                            if not runner.trade(price,at,time.time()):
+                                runner.handle_late(time.time(),at)
                         if time.monotonic()-last_trade>10:
                             raise RuntimeError("trade feed stale")
                 except (KeyboardInterrupt,SystemExit):raise

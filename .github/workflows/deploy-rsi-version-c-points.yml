@@ -56,7 +56,7 @@ jobs:
             -o BatchMode=yes -o ConnectTimeout=15)
           host="$VPS_USER@$VPS_HOST"
           ssh "${opts[@]}" "$host" "mkdir -p -m 700 ~/delta-algo-demo/shared/rsi-version-c/releases/$GITHUB_SHA"
-          tar -C vps-btc-ema-st -czf - rsi_version_c.py rsi_version_c_runner.py public_market.py paper_quote_feed.py tests/test_rsi_version_c.py tests/test_rsi_version_c_paper.py | ssh "${opts[@]}" "$host" \
+          tar -C vps-btc-ema-st -czf - rsi_version_c.py rsi_version_c_runner.py public_market.py paper_quote_feed.py tests/test_rsi_version_c.py tests/test_rsi_version_c_paper.py tests/test_rsi_version_c_reorder.py | ssh "${opts[@]}" "$host" \
             "tar -C ~/delta-algo-demo/shared/rsi-version-c/releases/$GITHUB_SHA -xzf -"
           ssh "${opts[@]}" "$host" "bash -s -- '$GITHUB_SHA'" \
             < deploy/activate_rsi_version_c_points.sh

@@ -45,7 +45,7 @@ for lane in "${lanes[@]}";do
 done
 "$PY" -m pip install --disable-pip-version-check --no-deps --target "$STAGE" 'websocket-client>=1.8,<2'
 "$PY" -m compileall -q "$STAGE"
-(cd "$STAGE" && "$PY" -m pytest -q tests/test_rsi_version_c.py tests/test_rsi_version_c_paper.py)
+(cd "$STAGE" && "$PY" -m pytest -q tests/test_rsi_version_c.py tests/test_rsi_version_c_paper.py tests/test_rsi_version_c_reorder.py)
 if [[ -f "$unit_path" ]];then
  systemctl --user stop "$UNIT"
  if ! check_flat;then systemctl --user start "$UNIT";exit 3;fi
@@ -103,6 +103,7 @@ try:
         assert hb["trading_enabled"] is False and hb["market_data_status"]=="healthy"
         assert hb["execution_transport"]=="websocket" and 0<=age<=8
         print("RSI_C_HEALTHY fixed_lots=5 leverage=10 isolated=True trading_enabled=False heartbeat_age_s="+str(round(age,3)))
+        print("RSI_C_REORDER_METRICS",{k:hb.get(k) for k in ("reorder_window_s","reordered_trades","late_trades","max_reorder_s","max_emission_age_s","buffered_trades")})
 except (sqlite3.Error,TypeError,KeyError,ValueError,AssertionError):
     raise SystemExit(1)
 PY

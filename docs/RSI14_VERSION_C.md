@@ -60,3 +60,6 @@ in the same event journal; migration requires a flat position. Loss beyond
 reserved margin is capped only as a modeled isolated-collateral approximation.
 Actual funding, mark-based liquidation, executable quote/slippage and full
 margin-aware historical parity are not verified. No exchange order writes.
+
+### Stream ordering correction
+The trades WebSocket can deliver event timestamps out of order. A bounded two-second event-time heap releases trades chronologically, retaining receipt order for ties. This adds approximately two seconds to simulated observation processing; it is not a native real-time stop guarantee. Late trades beyond the watermark, over-age observations, or buffer overflow invalidate unfilled setups and force a fresh candle warmup. Never replay past entries/fills. Reorder counts, late counts and maximum observed age are exposed in the heartbeat. No exchange orders or strategy threshold changes.
