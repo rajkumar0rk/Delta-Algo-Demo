@@ -1,0 +1,88 @@
+name: Diagnose held futures service (read only)
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/diagnose-held-futures-20261127.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+# Serialize with dashboard deployment to preserve dashboard's eight-PID guard.
+concurrency:
+  group: delta-algo-demo-vps
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Inspect all futures units and journal halt evidence
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          for val in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS"; do
+            [[ -n "$val" ]] || { echo "VPS connection unavailable"; exit 2; }
+          done
+          port="${VPS_PORT:-22}"
+          [[ "$port" =~ ^[0-9]+$ ]] || exit 2
+          [[ "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ ]] || exit 2
+          key="$RUNNER_TEMP/v4_demo_upgrade_key"
+          known="$RUNNER_TEMP/v4_demo_upgrade_hosts"
+          printf '%s\n' "$VPS_SSH_KEY" > "$key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$known"
+          chmod 600 "$key" "$known"
+          trap 'rm -f "$key" "$known"' EXIT
+          opts=(-i "$key" -p "$port" -o StrictHostKeyChecking=yes
+            -o "UserKnownHostsFile=$known" -o IdentitiesOnly=yes
+            -o BatchMode=yes -o ConnectTimeout=15)
+          host="$VPS_USER@$VPS_HOST"
+          ssh "${opts[@]}" "$host" 'bash -s' <<'REMOTE'
+          set -Eeuo pipefail
+          export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          ROOT="$HOME/delta-algo-demo"
+          for name in BTC_futures ETH_futures BTC_futures_paper15m ETH_futures_paper15m BTC_options ETH_options BTC_options_1h ETH_options_1h;do
+            unit="delta-algo-demo@$name.service"
+            printf 'UNIT %s ' "$name"
+            systemctl --user show "$unit" -p ActiveState -p SubState -p UnitFileState -p MainPID --value | tr '\n' ' '
+            echo
+          done
+          systemctl --user show delta-algo-demo-rsi14-version-c.service -p ActiveState -p SubState -p MainPID
+          "$ROOT/current/vps-btc-ema-st/.venv/bin/python" - "$ROOT" <<'PY'
+          import json,sys,time,sqlite3,urllib.request
+          from pathlib import Path
+          root=Path(sys.argv[1])
+          with urllib.request.urlopen("http://127.0.0.1:8765/api/dashboard",timeout=10) as response:
+              dashboard=json.load(response)
+          for l in dashboard["lanes"]:
+              print("DASHBOARD_LANE",json.dumps({k:l.get(k) for k in ("id","state","service_state","heartbeat_age_seconds","halted","market_data_error","configuration_error")},default=str))
+          for lane in ("BTC_futures_exchange","ETH_futures_exchange","BTC_futures_paper15m","ETH_futures_paper15m"):
+              p=root/"shared/state/demo"/lane/"bot.sqlite3"
+              with sqlite3.connect(f"file:{p}?mode=ro",uri=True,timeout=5) as db:
+                  def get(k):
+                      row=db.execute("SELECT value FROM kv WHERE key=?",(k,)).fetchone()
+                      return json.loads(row[0]) if row else None
+                  hb=get("heartbeat") or {}
+                  print("JOURNAL_STATUS",lane,json.dumps({"halted":get("halted"),"heartbeat_age_s":round(time.time()-float(hb.get("now",0)),3),"entries_paused":hb.get("entries_paused"),"transport":hb.get("execution_transport"),"market_data_status":hb.get("market_data_status"),"last_error_category":hb.get("last_error_category"),"active":bool(get("active")),"pending":bool(get("pending")),"exit_pending":bool(get("exit_pending")),"paper_position":bool(get("paper_position")),"unresolved_intents":db.execute("SELECT count(*) FROM intents WHERE status='submitted_or_unknown'").fetchone()[0]},default=str))
+                  if get("halted") or hb.get("entries_paused") or hb.get("market_data_status")=="degraded":
+                      for kind,stamp,raw in db.execute("SELECT kind,time_utc,data_json FROM events WHERE level IN ('WARN','ERROR','CRITICAL') ORDER BY id DESC LIMIT 15"):
+                          d=json.loads(raw)
+                          print("RECENT_EVENT",lane,kind,stamp,json.dumps({k:d[k] for k in ("reason","category","error_type","source","status","previous","expected_s","actual_s") if k in d},default=str))
+          p=root/"shared/state/demo/BTC_rsi14_version_c_points/version_c.sqlite3"
+          with sqlite3.connect(f"file:{p}?mode=ro",uri=True,timeout=5) as db:
+              hb=json.loads(db.execute("SELECT payload FROM heartbeat WHERE id=1").fetchone()[0])
+              print("RSI_STATUS",json.dumps({k:hb.get(k) for k in ("market_data_status","trading_enabled","late_trades","reordered_trades","max_emission_age_s")}|{"heartbeat_age_s":round(time.time()-hb["now"],3),"open_position":bool(hb.get("position"))}))
+          print("DIAGNOSIS_COMPLETE")
+          PY
+          REMOTE
