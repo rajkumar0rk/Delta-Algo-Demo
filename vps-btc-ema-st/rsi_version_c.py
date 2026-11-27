@@ -87,13 +87,43 @@ def color_path(bar):
         bar.c==bar.o and bar.o-bar.l<=bar.h-bar.o) else (bar.o,bar.h,bar.l,bar.c)
 
 
+PAPER_CONFIG = dict(starting_capital_usd=100., margin_mode="isolated", leverage=10,
+    contracts=5, contract_value_btc=.001, quantity_btc=.005,
+    auto_margin_topup=False, compounding=False, max_positions=1)
+
+
 class VersionC:
-    def __init__(self,tick,state=None):
+    def __init__(self,tick,state=None,paper=False):
         if not math.isfinite(tick) or tick<=0:raise ValueError("invalid tick size")
         self.tick=tick
         self.state=state if state is not None else dict(setup=None,position=None,
             pending_entry=None,pending_exit=None,last_close=None,last_signal=None)
         self.events=[]
+        self.paper=paper
+        if paper:
+            if "paper_account" not in self.state:
+                if self.state.get("position"):
+                    raise ValueError("Cannot migrate an open points-only position")
+                self.state["paper_account"]=dict(config=dict(PAPER_CONFIG),wallet_usd=100.,
+                    realized_net_usd=0.,trades=0,peak_wallet_usd=100.,max_realized_drawdown_usd=0.)
+                self.event("paper_account_initialized",**PAPER_CONFIG)
+            if self.state["paper_account"]["config"]!=PAPER_CONFIG:
+                raise ValueError("Frozen paper configuration mismatch")
+        elif "paper_account" in self.state:
+            raise ValueError("Refusing to reopen USD paper journal in points-only mode")
+
+    def paper_snapshot(self,price=None):
+        if not self.paper:return None
+        account=self.state["paper_account"]
+        p=self.state.get("position")
+        margin=p.get("initial_margin_usd",0.) if p else 0.
+        wallet=account["wallet_usd"]
+        unrealized=(p["side"]*(price-p["entry"])*PAPER_CONFIG["quantity_btc"]
+                    if p and price is not None else None if p else 0.)
+        return dict(**account,margin_used_usd=margin,available_reserve_usd=wallet-margin,
+            unrealized_pnl_usd=unrealized,
+            equity_usd=wallet+unrealized if unrealized is not None else None,
+            liquidation_verified=False,funding_verified=False)
 
     def event(self,kind,**data):
         self.events.append(dict(kind=kind,**data))
@@ -171,10 +201,33 @@ class VersionC:
     def close(self,price,at,reason):
         p=self.state["position"];gross=p["side"]*(price-p["entry"])
         fees=(price+p["entry"])*FEE
+        accounting={}
+        if self.paper:
+            account=self.state["paper_account"]
+            qty=PAPER_CONFIG["quantity_btc"]
+            gross_usd=gross*qty
+            exit_fee=price*qty*FEE
+            # No top-up from reserves: loss beyond isolated collateral is only
+            # a modeled cap, not a venue liquidation calculation.
+            exit_cash=max(-p["initial_margin_usd"],gross_usd-exit_fee)
+            net=exit_cash-p["entry_fee_gst_usd"]
+            account["wallet_usd"]+=exit_cash
+            account["realized_net_usd"]+=net
+            account["trades"]+=1
+            account["peak_wallet_usd"]=max(account["peak_wallet_usd"],account["wallet_usd"])
+            account["max_realized_drawdown_usd"]=max(account["max_realized_drawdown_usd"],
+                account["peak_wallet_usd"]-account["wallet_usd"])
+            accounting=dict(contracts=PAPER_CONFIG["contracts"],quantity_btc=qty,
+                leverage=PAPER_CONFIG["leverage"],margin_mode="isolated",
+                initial_margin_usd=p["initial_margin_usd"],gross_pnl_usd=gross_usd,
+                entry_fee_gst_usd=p["entry_fee_gst_usd"],exit_fee_gst_usd=exit_fee,
+                net_pnl_usd=net,wallet_usd=account["wallet_usd"],
+                isolated_loss_cap_applied=exit_cash!=gross_usd-exit_fee,
+                funding_verified=False,liquidation_verified=False)
         self.event("trade_closed",entry=p["entry"],exit=price,side=p["side"],
                    entry_at=p["entry_at"],exit_at=at,signal=p["signal"],
                    gross_points=gross,fee_points=fees,net_points=gross-fees,
-                   reason=reason,final_stop=p["stop"],trail_active=p["trail_active"])
+                   reason=reason,final_stop=p["stop"],trail_active=p["trail_active"],**accounting)
         self.state["position"]=None;self.state["pending_exit"]=None
 
     def price(self,price,at,*,minute_open=False,allow_entry=True):
@@ -211,6 +264,23 @@ class VersionC:
             if not allow_entry or not minute_open or int(at//60)*60!=e["open_at"]:
                 self.event("entry_skipped",reason="next_minute_open_not_observed");return
             d=e["side"]
+            accounting={}
+            if self.paper:
+                account=self.state["paper_account"]
+                qty=PAPER_CONFIG["quantity_btc"]
+                notional=price*qty
+                margin=notional/PAPER_CONFIG["leverage"]
+                entry_fee=notional*FEE
+                if account["wallet_usd"]<margin+entry_fee:
+                    self.event("entry_skipped",reason="insufficient_isolated_margin_and_fee",
+                        wallet_usd=account["wallet_usd"],required_usd=margin+entry_fee)
+                    return
+                account["wallet_usd"]-=entry_fee
+                accounting=dict(contracts=PAPER_CONFIG["contracts"],quantity_btc=qty,
+                    initial_margin_usd=margin,entry_fee_gst_usd=entry_fee,
+                    notional_usd=notional,leverage=PAPER_CONFIG["leverage"],
+                    reserve_before_fee_usd=account["wallet_usd"]+entry_fee-margin,
+                    reserve_after_fee_usd=account["wallet_usd"]-margin)
             self.state["position"]=dict(side=d,entry=price,entry_at=at,signal=e["signal"],
-                stop=price-d*INITIAL_SL,best=price,fee_active=False,trail_active=False)
+                stop=price-d*INITIAL_SL,best=price,fee_active=False,trail_active=False,**accounting)
             self.event("entry",**self.state["position"])

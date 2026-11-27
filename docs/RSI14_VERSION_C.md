@@ -46,3 +46,17 @@ results, not a parity test of this implementation. 2026 not optimized.
 Full historical ledger parity, mark versus traded-price sensitivity, feed gaps,
 bid/ask fills, funding, liquidation, size and leverage remain unverified. No
 Demo exchange-order activation until these are explicitly resolved.
+
+## Fixed isolated paper configuration (supersedes points-only runtime sizing)
+
+Starting capital USD 100, five fixed BTCUSD contracts (0.005 BTC), isolated
+10x, no automatic top-up or compounding, one position. Production contract
+value must equal 0.001 BTC before startup. Margin is entry notional / 10;
+at 60000 BTC price that is USD 30 with USD 70 reserve before fees. Entry
+and exit fees each 0.059% of notional. Wallet is debited on entry; reserved
+margin is released on exit. Reject insufficient margin rather than resize.
+The USD ledger is simulated, preserving prior points-only history separately
+in the same event journal; migration requires a flat position. Loss beyond
+reserved margin is capped only as a modeled isolated-collateral approximation.
+Actual funding, mark-based liquidation, executable quote/slippage and full
+margin-aware historical parity are not verified. No exchange order writes.

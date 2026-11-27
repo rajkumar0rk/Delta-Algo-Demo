@@ -1,7 +1,7 @@
-"""Read-only production stream runner for Version C. Points-only forward demo.
+"""Read-only production stream runner for Version C. Fixed-lot isolated paper demo.
 
 Run with python rsi_version_c_runner.py --state-dir /unique/path.
-No credentials, order methods, wallet, leverage, or contract sizing are used.
+No credentials or exchange order methods are used. USD accounting is simulated.
 """
 import argparse
 import copy
@@ -15,7 +15,7 @@ from pathlib import Path
 
 from public_market import PublicMarket, _timestamp
 from paper_quote_feed import PRODUCTION_WS
-from rsi_version_c import Bar, EMA50, WilderRSI, VersionC, aggregate, PROFILE
+from rsi_version_c import Bar, EMA50, WilderRSI, VersionC, aggregate, PROFILE, PAPER_CONFIG
 
 
 def candle_rows(client, cutoff, resolution, seconds, count):
@@ -124,12 +124,13 @@ class MinuteStream:
 
     def heartbeat(self,status):
         return dict(now=time.time(),profile=PROFILE,asset="BTC",symbol="BTCUSD",
-                    paper=True,points_only=True,trading_enabled=False,
+                    paper=True,points_only=not self.engine.paper,trading_enabled=False,
+                    paper_account=self.engine.paper_snapshot(self.current.c if self.current else None),
                     market_data_source="india_production_public_trades",
                     execution_transport="websocket",market_data_status=status,
                     position=self.engine.state.get("position"),
                     setup=self.engine.state.get("setup"),
-                    sizing_verified=False,funding_verified=False,liquidation_verified=False)
+                    sizing_verified=self.engine.paper,funding_verified=False,liquidation_verified=False)
 
     def finish_seed(self):
         if self.future is None or not self.future.done():return
@@ -142,7 +143,8 @@ class MinuteStream:
             self.engine.event("indicator_warmup_completed",cutoff=self.cutoff)
         except Exception as exc:
             self.ind=None
-            self.engine.event("indicator_warmup_failed",error_type=type(exc).__name__)
+            self.engine.event("indicator_warmup_failed",error_type=type(exc).__name__,
+                              detail=str(exc)[:160] if isinstance(exc,ValueError) else "public_history_unavailable")
         finally:
             self.future=None;self.backlog=[]
 
@@ -211,9 +213,11 @@ def main():
         if product.get("symbol")!="BTCUSD" or product.get("contract_type")!="perpetual_futures":
             raise RuntimeError("Wrong market")
         tick=float(product["tick_size"])
+        if not math.isclose(float(product["contract_value"]),PAPER_CONFIG["contract_value_btc"],rel_tol=0,abs_tol=1e-12):
+            raise RuntimeError("BTC contract value mismatch; refuse fixed-lot paper execution")
     finally:client.session.close()
     journal=Journal(args.state_dir)
-    engine=VersionC(tick,copy.deepcopy(journal.saved))
+    engine=VersionC(tick,copy.deepcopy(journal.saved),paper=True)
     with ThreadPoolExecutor(max_workers=1,thread_name_prefix="rsi-warmup") as pool:
         runner=MinuteStream(engine,journal,pool)
         runner.disconnect()  # no setup replay after downtime; retain open position and stop
