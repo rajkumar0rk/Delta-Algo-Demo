@@ -3,7 +3,8 @@
 This is a forward-testing reference app, NOT audited production execution.
 Real exchange fills, funding, latency and mark-based liquidation differ from OHLC replay.
 """
-import fcntl,math,os,time,uuid
+import fcntl,math,os,time,uuid,threading
+from execution_runtime import DemoMarkFeed, ReadJobs, trailing_step
 from datetime import datetime,timezone
 from pathlib import Path
 from delta import Delta,DeltaError,DeltaReadUnavailable
@@ -156,15 +157,24 @@ class Bot:
         close,mark,stamp=validate_underlying(ticker,self.cfg.symbol,self.cfg.staleness)
         self.db.set("execution_ticker",{"last":close,"mark":mark,"ts":stamp,
                                         "source":"delta_demo_execution"})
+        # Optional quote evidence, never fabricate a bid or ask from mark.
+        try:
+            q=ticker["quotes"]
+            bid,ask=float(q["best_bid"]),float(q["best_ask"])
+            if math.isfinite(bid) and math.isfinite(ask) and 0<bid<=ask:
+                self.db.set("execution_quote",{"bid":bid,"ask":ask,"ts":stamp})
+        except (KeyError,TypeError,ValueError):
+            pass
         return close,mark
 
-    def bar_snapshot(self):
+    def bar_snapshot(self, market_data=None, persist=True):
+        market_data = market_data or self.market_data
         now=time.time()
         duration=self.strategy_bar_seconds
         start=int((now-10)//duration)*duration-1000*duration
         # Candle history usually timestamped by bar open; no live/partial bars.
         for attempt in range(2):
-            raw=self.market_data.candles(start,int(now)+1,symbol=self.cfg.symbol,
+            raw=market_data.candles(start,int(now)+1,symbol=self.cfg.symbol,
                                    resolution="1h" if duration==3600 else "15m")
             try:
                 frame=closed_bars(raw,now,bar_seconds=duration)
@@ -176,7 +186,7 @@ class Bot:
                 # become a partial-bar signal. Re-read once, then fail closed.
                 time.sleep(.35)
         if len(frame)<100:raise ValueError("Insufficient history")
-        self.db.set("last_market_bar",str(frame.index[-1]))
+        if persist:self.db.set("last_market_bar",str(frame.index[-1]))
         return frame
 
     def exchange_position(self):
@@ -469,7 +479,10 @@ class Bot:
         self.place("reduce_only_close",payload)
         self.emit("WARN" if emergency else "INFO",
                   "emergency_close_sent" if emergency else "strategy_close_sent",
-                  reason=reason)
+                  reason=reason,entry_oid=active.get("entry_oid"),
+                  client_id=payload["client_order_id"],
+                  observed_execution_ticker=self.db.get("execution_ticker"),
+                  last_observed_demo_quote=self.db.get("execution_quote"))
         if emergency:
             self.db.set("halted",reason)
         # Do not remove native stop until the position is verifiably flat.
@@ -526,6 +539,7 @@ class Bot:
                     self.emergency_close(active,"pre_liquidation_price_already_crossed_after_fill")
                     return
             self.emit("INFO","entry_confirmed",size=size,entry=entry,
+                      entry_oid=active.get("entry_oid"),side=active["side"],
                       bracket_stop=bracket_stop,
                       exchange_liquidation_price=active.get("exchange_liquidation_price"))
             self.protect(active)
@@ -534,7 +548,9 @@ class Bot:
                 self.halt("Entry order status needs reconciliation; position still flat")
         elif active and not size:
             self.emit("INFO","position_flat_detected",was_size=active["size"],
-                      entry=active["entry"],initial_stop=active["initial_stop"])
+                      entry=active["entry"],initial_stop=active["initial_stop"],
+                      entry_oid=active.get("entry_oid"),
+                      exit_reason=(self.db.get("exit_pending") or {}).get("reason"))
             self.db.set("active",None)
             self.db.set("native_stop_verification",None)
             self.db.set("exit_pending",None)
@@ -659,14 +675,51 @@ class Bot:
 
         best=float(active["best"])
         activation,distance=trailing_points(self.cfg.asset,entry,profile=self.strategy_profile)
-        if (mark-entry)*side>=activation:
-            active["trail_active"]=True
-        if active["trail_active"]:
-            best=max(best,mark) if side==1 else min(best,mark)
-            candidate=quantize_stop(best-side*distance,self.tick,active["side"])
-            desired=max(desired,candidate) if side==1 else min(desired,candidate)
+        observations=[]
+        stamp=getattr(self,"_runtime_mark_stamp",None)
+        feed=getattr(self,"_mark_feed",None)
+        if stamp is not None and feed and hasattr(feed,"samples_between"):
+            cursor=max(float(active.get("entry_time",stamp)),
+                       float(active.get("trail_seen_at",0)))
+            observations,lost=feed.samples_between(cursor,stamp)
+            if lost:
+                self.emit("WARN","execution_mark_buffer_gap",entry_oid=active.get("entry_oid"))
+        if not observations or observations[-1][1]!=stamp:
+            observations.append((mark,stamp))
+        historical_trigger=active.get("buffered_trail_trigger")
+        activated=active["trail_active"]
+        activation_event=None
+        old_best=best
+        for observed,observed_at in observations:
+            was_active=activated
+            best,activated,candidate=trailing_step(
+                side,entry,best,activated,observed,activation,distance,self.tick)
+            if activated and not was_active:
+                activation_event={"mark":observed,"observed_at":observed_at}
+            if candidate is not None:
+                desired=max(desired,candidate) if side==1 else min(desired,candidate)
+                # An actually observed intermediate pullback is evidence, not
+                # an OHLC-inferred crossing. Act only after native ownership
+                # verification below, even if the current mark has rebounded.
+                if (observed_at is not None and observed_at!=stamp and
+                        stop_crossed(active["side"],observed,candidate) and
+                        historical_trigger is None):
+                    historical_trigger={"mark":observed,"observed_at":observed_at,
+                                        "target_stop":candidate}
+        active["trail_active"]=activated
         active["best"]=best
+        if historical_trigger:
+            active["buffered_trail_trigger"]=historical_trigger
+        if stamp is not None:
+            active["trail_seen_at"]=max(stamp,float(active.get("trail_seen_at",0)))
         self.db.set("active",active)
+        if activation_event:
+            self.emit("INFO","trailing_activated",entry_oid=active.get("entry_oid"),
+                      entry=entry,activation=activation,distance=distance,
+                      side=active["side"],old_stop=stop,**activation_event)
+        if best!=old_best:
+            self.emit("INFO","trailing_best_updated",entry_oid=active.get("entry_oid"),
+                      previous_best=old_best,best_mark=best,target_stop=desired)
 
         if not math.isfinite(desired) or desired<=0:
             self.emergency_close(active,"invalid_computed_native_stop")
@@ -677,12 +730,19 @@ class Bot:
         if not self.protect(active):
             return
         if stop_crossed(active["side"],mark,desired):
+            self.emit("INFO","stop_trigger_observed",entry_oid=active.get("entry_oid"),
+                      mark=mark,target_stop=desired,native_stop=stop)
             if critical_preliq_move or stop_crossed(active["side"],mark,stop):
                 self.emergency_close(active,"protective_stop_already_crossed_by_mark")
             else:
                 self.strategy_close(active,"trailing_stop_reached_before_amendment")
             return
 
+        if historical_trigger:
+            self.emit("INFO","buffered_trailing_trigger",entry_oid=active.get("entry_oid"),
+                      **historical_trigger)
+            self.strategy_close(active,"observed_trailing_crossing_during_execution_delay")
+            return
         should_move=(desired>stop+self.tick/2 if side==1 else desired<stop-self.tick/2)
         if not should_move:return
         if (not critical_preliq_move and
@@ -760,7 +820,8 @@ class Bot:
                 "stop_price":float(desired),"stop_id":int(active["stop_id"]),
                 "product_id":int(self.pid),
             })
-            self.emit("INFO","stop_tightened",new_stop=desired,
+            self.emit("INFO","stop_tightened",new_stop=desired,old_stop=stop,
+                      best_mark=best,entry_oid=active.get("entry_oid"),
                       exchange_liquidation_price=active.get("exchange_liquidation_price"),
                       preliquidation_buffer=active.get("preliq_buffer"),
                       mark=fresh_mark)
@@ -823,6 +884,9 @@ class Bot:
         if self.db.get("api_read_recovery"):
             self.emit("INFO","skip",reason="api_recovery_entry_guard")
             return
+        if getattr(self,"_runtime_entry_guard",False):
+            self.emit("INFO","skip",reason="async_read_entry_guard")
+            return
         if self.db.get("active") or self.db.get("pending") or self.db.get("exit_pending"):
             self.emit("INFO","skip",reason="already_busy")
             return
@@ -881,6 +945,14 @@ class Bot:
         if (s["side"]=="buy" and mark<=stop) or (s["side"]=="sell" and mark>=stop):
             self.emit("WARN","skip",reason="mark_price_already_crossed_protective_stop",mark=mark,stop=stop)
             return
+        if getattr(self,"_read_jobs",None) is not None:
+            now=time.time()
+            signal_quote=getattr(self,"_runtime_quote",None)
+            execution_quote=self.db.get("execution_ticker") or {}
+            if (not signal_quote or not 0<=now-signal_quote[2]<=self.cfg.staleness or
+                    not 0<=now-float(execution_quote.get("ts",0))<=self.cfg.staleness):
+                self.emit("WARN","skip",reason="quote_aged_during_entry_preflight")
+                return
         client_id=oid("e")
         # Attach exchange-native stop to the initial market order as early as possible.
         payload={"product_id":self.pid,"size":contracts,"side":s["side"],
@@ -970,7 +1042,133 @@ class Bot:
                           count=failures)
             return delay
 
+    def runtime_audit(self):
+        """Dedicated REST session and SQLite connection, no order mutations."""
+        db=Store(self.cfg.state_dir)
+        delta=Delta(self.cfg)
+        try:
+            sync_fills(delta,db,self.pid,False)
+            db.set("fill_attribution",summarize_fills(db.fills(),self.value))
+            db.set("exchange_equity_usd",wallet_equity(delta.wallet()))
+            db.set("fills_last_poll",time.time())
+            if time.time()-db.get("execution_diagnostics_pruned_at",0)>86400:
+                db.prune_execution_diagnostics()
+                db.set("execution_diagnostics_pruned_at",time.time())
+            if (db.get("wallet_last_attempt_schema")!=2 or
+                    time.time()-db.get("wallet_last_attempt",0)>300):
+                db.set("wallet_last_attempt",time.time())
+                db.set("wallet_last_attempt_schema",2)
+                try:
+                    sync_wallet_transactions(delta,db)
+                except Exception as exc:
+                    db.set("wallet_sync_status",{"status":"unavailable",
+                        "error_type":type(exc).__name__,"at":time.time()})
+                    db.event("WARN","wallet_transaction_sync_degraded",
+                             error_type=type(exc).__name__)
+        finally:
+            delta.session.close()
+            db.close()
+
+    def runtime_public_read(self):
+        market=PublicMarket()
+        try:
+            return market.ticker(self.cfg.symbol)
+        finally:
+            market.session.close()
+
+    def runtime_candle_read(self):
+        market=PublicMarket()
+        try:
+            return self.bar_snapshot(market_data=market,persist=False)
+        finally:
+            market.session.close()
+
+    def runtime_tick(self):
+        """Risk first; production and audit reads cannot block its owner."""
+        now=time.time()
+        mark=None
+        self._runtime_mark_stamp=None
+        sample=self._mark_feed.latest()
+        source="websocket" if sample else "rest_fallback"
+        previous=getattr(self,"_runtime_feed_source",None)
+        if previous!=source:
+            self.emit("INFO" if sample else "WARN","execution_feed_transition",
+                      previous=previous,source=source,
+                      previous_duration_s=now-getattr(self,"_runtime_feed_since",now))
+            self._runtime_feed_source=source
+            self._runtime_feed_since=now
+        if any(self.db.get(k) for k in ("active","pending","exit_pending")):
+            if sample:
+                mark,stamp=sample
+                self._runtime_mark_stamp=stamp
+                self.db.set("execution_ticker",{"last":None,"mark":mark,
+                    "ts":stamp,"source":"delta_demo_execution","transport":"websocket"})
+            else:
+                _,mark=self.demo_execution_snapshot()
+                self._runtime_mark_stamp=(self.db.get("execution_ticker") or {}).get("ts")
+        # Flat reconciliation never uses mark for a stop decision.
+        self.reconcile(mark)
+        if self.is_halted():
+            raise RuntimeError("Trading halted during reconciliation")
+
+        jobs=self._read_jobs
+        try:
+            ready,ticker=jobs.take("ticker")
+            if ready:
+                price,public_mark,stamp=validate_underlying(ticker,self.cfg.symbol,self.cfg.staleness)
+                self._runtime_quote=(price,public_mark,stamp)
+                self.db.set("ticker",{"last":price,"mark":public_mark,"ts":stamp,
+                                     "source":"india_production_public"})
+        except Exception as exc:
+            self._runtime_quote=None
+            self.emit("WARN","async_public_read_failed",category=category(exc))
+        jobs.submit("ticker",self.runtime_public_read)
+
+        try:
+            ready,_=jobs.take("audit")
+            if ready:self._runtime_audit_ok=True
+        except Exception as exc:
+            self._runtime_audit_ok=False
+            self.emit("WARN","async_execution_audit_failed",error_type=type(exc).__name__)
+        if self.cfg.key and self.cfg.secret and time.time()-self.db.get("fills_last_poll",0)>60:
+            self._runtime_audit_ok=False
+            jobs.submit("audit",self.runtime_audit)
+
+        last=self.db.get("processed_bar")
+        duration=self.strategy_bar_seconds
+        closed_ts=int((time.time()-10)//duration)*duration-duration
+        if last is None or closed_ts>last:
+            try:
+                ready,frame=jobs.take("candles")
+                if ready:self._runtime_frame=frame
+            except Exception as exc:
+                self._runtime_frame=None
+                self.emit("WARN","async_candle_read_failed",category=category(exc))
+            if getattr(self,"_runtime_frame",None) is None:
+                jobs.submit("candles",self.runtime_candle_read)
+        quote=getattr(self,"_runtime_quote",None)
+        fresh=bool(quote and 0<=time.time()-quote[2]<=self.cfg.staleness)
+        self._runtime_entry_guard=not (fresh and getattr(self,"_runtime_audit_ok",False))
+        frame=getattr(self,"_runtime_frame",None)
+        if fresh and frame is not None:
+            # Never execute a stale queued signal following a long data gap.
+            bar_ts=int(frame.index[-1].timestamp())
+            self._runtime_frame=None
+            if bar_ts==closed_ts:
+                self.db.set("last_market_bar",str(frame.index[-1]))
+                self.on_bar(frame,quote[0],quote[1])
+        self.db.set("heartbeat",{"now":time.time(),"mode":self.cfg.mode,
+            "trading_enabled":self.cfg.trading and not self._runtime_entry_guard,
+            "halted":self.db.get("halted"),"last":quote[0] if fresh else None,
+            "mark":mark,"market_data_source":"india_production_public",
+            "execution_source":"delta_demo","execution_transport":source,
+            "market_data_status":"healthy" if fresh else "degraded",
+            "entries_paused":self._runtime_entry_guard,"active":self.db.get("active"),
+            "asset":self.cfg.asset,"market":self.cfg.market,"symbol":self.cfg.symbol})
+
     def tick_once(self):
+        if getattr(self,"_read_jobs",None) is not None:
+            return self.runtime_tick()
         # Public production observations drive the STRATEGY, not DEMO quotes.
         public_price,public_mark=self.public_snapshot()
         price,mark=public_price,public_mark
@@ -1078,7 +1276,28 @@ class Bot:
             self.db.set("strategy_profile",self.strategy_profile)
             self.db.set("processed_bar",None)
         self.configure_product()
+        if self.cfg.trading and self.cfg.mode=="demo":
+            self._runtime_wake=threading.Event()
+            self._mark_feed=DemoMarkFeed(self.cfg.symbol,self._runtime_wake)
+            self._read_jobs=ReadJobs()
+            self._runtime_audit_ok=False
+            self._mark_feed.start()
+        try:
+            self.run_loop()
+        finally:
+            if getattr(self,"_read_jobs",None) is not None:
+                self._mark_feed.close()
+                self._read_jobs.close()
+
+    def run_loop(self):
+        previous_start=None
         while True:
+            started=time.monotonic()
+            if getattr(self,"_read_jobs",None) is not None and previous_start is not None:
+                elapsed=started-previous_start
+                if elapsed>self.cfg.poll+1:
+                    self.emit("WARN","execution_poll_delay",expected_s=self.cfg.poll,actual_s=elapsed)
+            previous_start=started
             delay=self.cfg.poll
             try:
                 if self.cfg.trading and self.cfg.mode=="demo":
@@ -1107,4 +1326,12 @@ class Bot:
                     "asset":self.cfg.asset,"market":self.cfg.market,
                     "paper":True,"active":self.db.get("paper_position")})
                 self.db.set("paper_equity_bid_estimate",None)
-            time.sleep(delay)
+            if getattr(self,"_read_jobs",None) is not None:
+                remaining=max(0,delay-(time.monotonic()-started))
+                if delay>self.cfg.poll:
+                    time.sleep(remaining)
+                else:
+                    self._runtime_wake.wait(remaining)
+                self._runtime_wake.clear()
+            else:
+                time.sleep(delay)

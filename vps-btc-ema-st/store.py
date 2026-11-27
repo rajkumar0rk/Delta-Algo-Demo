@@ -96,6 +96,17 @@ class Store:
         with self.db:
             self.db.execute("INSERT INTO events(level,kind,data_json) VALUES(?,?,?)",
                             (level,kind,json.dumps(data,separators=(",",":"),default=str)))
+    def prune_execution_diagnostics(self, days=14):
+        """Only prune high-volume transport diagnostics, never trade evidence."""
+        if not isinstance(days,int) or days<1:
+            raise ValueError("Invalid diagnostic retention")
+        with self.db:
+            self.db.execute("""DELETE FROM events WHERE kind IN
+                ('execution_poll_delay','execution_feed_transition',
+                 'async_public_read_failed','async_candle_read_failed',
+                 'async_execution_audit_failed')
+                AND time_utc < strftime('%Y-%m-%dT%H:%M:%fZ','now',?)""",
+                ("-"+str(days)+" days",))
     def intent(self,oid,action,payload):
         with self.db:
             self.db.execute("INSERT INTO intents VALUES (?,?,?,?,?)",
