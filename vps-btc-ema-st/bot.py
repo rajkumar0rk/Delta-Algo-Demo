@@ -672,7 +672,7 @@ class Bot:
                 self.emit("WARN","execution_mark_buffer_gap",entry_oid=active.get("entry_oid"))
         if not observations or observations[-1][1]!=stamp:
             observations.append((mark,stamp))
-        historical_trigger=None
+        historical_trigger=active.get("buffered_trail_trigger")
         activated=active["trail_active"]
         activation_event=None
         old_best=best
@@ -694,6 +694,8 @@ class Bot:
                                         "target_stop":candidate}
         active["trail_active"]=activated
         active["best"]=best
+        if historical_trigger:
+            active["buffered_trail_trigger"]=historical_trigger
         if stamp is not None:
             active["trail_seen_at"]=max(stamp,float(active.get("trail_seen_at",0)))
         self.db.set("active",active)
