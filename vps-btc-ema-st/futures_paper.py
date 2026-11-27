@@ -4,7 +4,10 @@ Never submits orders. Uses same BTC/ETH EMA-ST underlying signals as exchange bo
 Margin 100x isolated $10 per trade, no pre-entry liquidation guard.
 Liquidation based on a 0.25% maintenance proxy, NOT actual venue mark history.
 """
-import math,time
+import math,time,threading
+from execution_runtime import ReadJobs
+from paper_quote_feed import PaperQuoteFeed
+from public_market import category
 from datetime import datetime,timezone
 from bot import Bot
 from signals import BAR_SECONDS,signal,indicators,quantize_stop,size_contracts,trailing_points
@@ -34,9 +37,11 @@ class FuturesPaperBot(Bot):
         return last,mark
 
     def open_paper(self,s,last,mark):
-        if self.db.get("paper_position"):return
+        if self.db.get("paper_position"):
+            self.emit("INFO","skip",reason="paper_already_busy");return
         balance=float(self.db.get("paper_wallet",self.cfg.portfolio))
-        if abs(last-s["signal_close"])/s["signal_close"]>0.002:return
+        if abs(last-s["signal_close"])/s["signal_close"]>0.002:
+            self.emit("INFO","skip",reason="price_moved_since_bar_close");return
         side=s["side"]
         fill=self.quote["ask"] if side=="buy" else self.quote["bid"]
         contracts=(portfolio_size_contracts(fill,self.value,self.cfg.margin,
@@ -44,14 +49,16 @@ class FuturesPaperBot(Bot):
                    if getattr(self.cfg,"margin_mode","isolated")=="portfolio"
                    else size_contracts(fill,self.value,self.cfg.margin,self.cfg.leverage))
         contracts=min(contracts,int(self.quote["bid_size"]),int(self.quote["ask_size"]))
-        if contracts<1:return
+        if contracts<1:
+            self.emit("INFO","skip",reason="less_than_one_contract");return
         qty=contracts*self.value
         notional=qty*fill
         margin=(notional*max(.005,getattr(self.cfg,"portfolio_shock_pct",1.0)/100)
                 if getattr(self.cfg,"margin_mode","isolated")=="portfolio"
                 else notional/self.cfg.leverage)
         fee=notional*.0005*1.18
-        if balance<margin+fee:return
+        if balance<margin+fee:
+            self.emit("INFO","skip",reason="insufficient_paper_balance");return
         sign=1 if side=="buy" else -1
         stop=quantize_stop(fill-sign*s["stop_distance_points"],self.tick,side)
         maint=float(self.product.get("maintenance_margin",.25))/100
@@ -101,7 +108,8 @@ class FuturesPaperBot(Bot):
             "contracts":contracts,"fill_at_ask_or_bid":fill,
             "entry_fee_gst_usd":fee,"margin_usd":margin,
             "liq_proxy":liq,"preliq_stop":pre_stop,
-            "preliq_buffer":buff,"stop":stop})
+            "preliq_buffer":buff,"stop":stop,"mark":mark,
+            "quote":dict(self.quote),"signal_bar_ts":s["bar_ts"]})
 
     def close_paper(self,reason,mark):
         p=self.db.get("paper_position")
@@ -139,6 +147,8 @@ class FuturesPaperBot(Bot):
             "margin_usd":p["margin_usd"],"liq_proxy":p["liq_proxy"],
             "preliq_stop":p.get("preliq_stop"),"preliq_buffer":p.get("preliq_buffer"),
             "underlying_exit_mark":mark,
+            "execution_quote":dict(self.quote),"trigger_stop":p["stop"],
+            "trail_active_at_exit":p["trail_active"],
             "market_data_source":(
                 "india_production_public" if p.get("market_data_source")==
                     "india_production_public" else
@@ -148,7 +158,9 @@ class FuturesPaperBot(Bot):
         # If the entire account was exhausted, wallet loss is capped in this paper ledger.
         self.db.paper_transition(end_cash,None,{
             "kind":"futures_paper_exit","symbol":p["symbol"],
-            "reason":reason,"net_pnl_usd":net,"wallet_usd":end_cash},
+            "reason":reason,"net_pnl_usd":net,"wallet_usd":end_cash,
+            "mark":mark,"fill":fill,"quote":dict(self.quote),
+            "signal_bar_ts":p["signal_bar_ts"],"stop":p["stop"]},
             trade=trade,stats=stats)
 
     def manage_paper(self,mark):
@@ -158,8 +170,14 @@ class FuturesPaperBot(Bot):
         crossed_liq=(p.get("liq_proxy") is not None and
                     (mark<=p["liq_proxy"] if sign==1 else mark>=p["liq_proxy"]))
         if crossed_liq:
+            self.emit("INFO","paper_stop_triggered",reason="liquidation_proxy",
+                      mark=mark,stop=p["liq_proxy"],quote=dict(self.quote),
+                      signal_bar_ts=p.get("signal_bar_ts"))
             self.close_paper("liquidation_proxy",mark)
             return
+        was_active=p["trail_active"]
+        old_stop=p["stop"]
+        old_best=p["best"]
         if (mark-p["entry"])*sign>=p["activation_points"]:
             p["trail_active"]=True
         if p["trail_active"]:
@@ -167,12 +185,22 @@ class FuturesPaperBot(Bot):
             next_stop=p["best"]-sign*p["distance_points"]
             p["stop"]=max(next_stop,p["stop"]) if sign==1 else min(next_stop,p["stop"])
         self.db.set("paper_position",p)
+        if p["trail_active"] and not was_active:
+            self.emit("INFO","paper_trailing_activated",mark=mark,entry=p["entry"],
+                      activation=p["activation_points"],distance=p["distance_points"],
+                      observed_at=self.quote.get("timestamp"),signal_bar_ts=p.get("signal_bar_ts"))
+        if p["stop"]!=old_stop or p["best"]!=old_best:
+            self.emit("INFO","paper_trailing_updated",mark=mark,old_stop=old_stop,
+                      new_stop=p["stop"],previous_best=old_best,best_mark=p["best"],
+                      observed_at=self.quote.get("timestamp"),signal_bar_ts=p.get("signal_bar_ts"))
         if stop_crossed(p["side"],mark,p["stop"]):
             at_preliq=(p.get("preliq_stop") is not None and (
                 p["stop"]<=p["preliq_stop"]+self.tick/2 if sign==1 else
                 p["stop"]>=p["preliq_stop"]-self.tick/2))
             cause=("pre_liquidation_stop" if at_preliq else
                    "underlying_trail" if p["trail_active"] else "underlying_atr")
+            self.emit("INFO","paper_stop_triggered",reason=cause,mark=mark,
+                      stop=p["stop"],quote=dict(self.quote),signal_bar_ts=p.get("signal_bar_ts"))
             self.close_paper(cause,mark)
 
     def on_bar(self,frame,last,mark):
@@ -197,9 +225,14 @@ class FuturesPaperBot(Bot):
         self.db.set("latest_signal",s or {"bar_ts":bar_ts,"side":"none"})
         if s:
             self.emit("INFO","futures_paper_signal",**s)
+            if getattr(self,"_paper_runtime_entry_guard",False):
+                self.emit("INFO","skip",reason="paper_runtime_feed_or_bar_stale")
+                return
             self.open_paper(s,last,mark)
 
     def tick_once(self):
+        if getattr(self,"_paper_jobs",None) is not None:
+            return self.paper_runtime_tick()
         last,mark=self.public_snapshot()
         self.manage_paper(mark)
         duration=self.strategy_bar_seconds
@@ -207,6 +240,9 @@ class FuturesPaperBot(Bot):
         previous=self.db.get("processed_bar")
         if previous is None or previous<closed:
             self.on_bar(self.bar_snapshot(),last,mark)
+        self.paper_heartbeat(last,mark)
+
+    def paper_heartbeat(self,last,mark):
         p=self.db.get("paper_position")
         wallet=float(self.db.get("paper_wallet",self.cfg.portfolio))
         equity=wallet
@@ -221,4 +257,115 @@ class FuturesPaperBot(Bot):
             "mark":mark,"last":last,"active":p,
             "market_data_source":"india_production_public",
             "execution_source":"paper_live_quotes",
+            "execution_transport":self.quote.get("transport","rest"),
             "market_data_status":"healthy"})
+
+
+    def accept_paper_snapshot(self,snapshot):
+        last,mark,q=snapshot
+        self.quote=q
+        self.db.set("ticker",{"mark":mark,"last":last,"ts":q["timestamp"],
+                    "best_bid":q["bid"],"best_ask":q["ask"],
+                    "source":"india_production_public","transport":q.get("transport")})
+        return last,mark
+
+    def paper_rest_read(self):
+        ticker=self.runtime_public_read()
+        last,mark,q=validate_futures_quote(ticker,self.cfg.symbol,self.cfg.staleness)
+        q.update(transport="rest_fallback",observed_at=time.time())
+        return last,mark,q
+
+    def paper_runtime_tick(self):
+        jobs=self._paper_jobs
+        feed=self._paper_feed
+        now=time.time()
+        queued,dropped=feed.drain()
+        if dropped:self.emit("WARN","paper_mark_buffer_gap",dropped=dropped)
+        latest=feed.latest()
+        rest=None
+        try:
+            ready,rest=jobs.take("quote")
+        except Exception as exc:
+            self.emit("WARN","async_public_read_failed",category=category(exc))
+        if latest is None:
+            jobs.submit("quote",self.paper_rest_read)
+        candidate=latest or rest
+        source=candidate[2]["transport"] if candidate else "unavailable"
+        if source!=getattr(self,"_paper_source",None):
+            self.emit("INFO" if candidate else "WARN","execution_feed_transition",
+                      previous=getattr(self,"_paper_source",None),source=source,
+                      previous_duration_s=now-getattr(self,"_paper_source_since",now))
+            self._paper_source=source;self._paper_source_since=now
+        # Each observed mark has its own genuine contemporaneous bid/ask.
+        # Do not replay a stale quote as a simulated fill after an outage.
+        cursor=getattr(self,"_paper_mark_cursor",0)
+        for snapshot in queued+([candidate] if candidate else []):
+            q=snapshot[2];stamp=q["timestamp"]
+            if stamp<=cursor:continue
+            if not 0<=now-stamp<=self.cfg.staleness:
+                self.emit("WARN","paper_mark_observation_expired",observed_at=stamp)
+                continue
+            p=self.db.get("paper_position")
+            if p and stamp>=p["entry_time"]:
+                self.accept_paper_snapshot(snapshot)
+                self.manage_paper(snapshot[1])
+            cursor=stamp
+        self._paper_mark_cursor=cursor
+        # Candle network reads and indicator data acquisition never block stop checks.
+        duration=self.strategy_bar_seconds
+        closed=int((time.time()-10)//duration)*duration-duration
+        try:
+            ready,frame=jobs.take("candles")
+            if ready:self._paper_frame=frame
+        except Exception as exc:
+            self._paper_frame=None
+            self.emit("WARN","async_candle_read_failed",category=category(exc))
+        previous=self.db.get("processed_bar")
+        if (previous is None or previous<closed) and getattr(self,"_paper_frame",None) is None:
+            jobs.submit("candles",self.runtime_candle_read)
+        if candidate is None or not 0<=time.time()-candidate[2]["timestamp"]<=self.cfg.staleness:
+            self.db.set("paper_equity_bid_estimate",None)
+            self.db.set("heartbeat",{"now":time.time(),"mode":self.cfg.mode,
+                "asset":self.cfg.asset,"market":"futures","paper":True,
+                "trading_enabled":False,"active":self.db.get("paper_position"),
+                "market_data_source":"india_production_public","execution_source":"paper_live_quotes",
+                "execution_transport":"unavailable","market_data_status":"degraded",
+                "last_error_category":"PAPER_QUOTE_UNAVAILABLE"})
+            return
+        last,mark=self.accept_paper_snapshot(candidate)
+        frame=getattr(self,"_paper_frame",None)
+        if frame is not None:
+            self._paper_frame=None
+            if int(frame.index[-1].timestamp())==closed:
+                self.db.set("last_market_bar",str(frame.index[-1]))
+                self.on_bar(frame,last,mark)
+            else:
+                self.emit("WARN","skip",reason="paper_candle_not_latest_closed_bar")
+        self.paper_heartbeat(last,mark)
+
+    def run_loop(self):
+        # CLI continuous paper service opts in; one-shot/offline tests keep legacy API.
+        if not getattr(self,"enable_paper_stream",False):
+            return super().run_loop()
+        self._paper_wake=threading.Event()
+        self._paper_feed=PaperQuoteFeed(self.cfg.symbol,self._paper_wake,self.cfg.staleness)
+        self._paper_jobs=ReadJobs()
+        self._paper_feed.start()
+        last_start=None
+        try:
+            while True:
+                started=time.monotonic()
+                if last_start is not None and started-last_start>self.cfg.poll+1:
+                    self.emit("WARN","execution_poll_delay",expected_s=self.cfg.poll,
+                              actual_s=started-last_start)
+                last_start=started
+                self.paper_runtime_tick()
+                if time.time()-self.db.get("execution_diagnostics_pruned_at",0)>86400:
+                    self.db.prune_execution_diagnostics()
+                    self.db.set("execution_diagnostics_pruned_at",time.time())
+                self._paper_wake.wait(max(0,self.cfg.poll-(time.monotonic()-started)))
+                self._paper_wake.clear()
+        finally:
+            self._paper_feed.close()
+            self._paper_jobs.close()
+            self._paper_jobs=None
