@@ -45,17 +45,17 @@ function makeLaneCard(s){
 }
 function renderOverview(){
  const k=clear("overview-kpis");let act=model.active_bot_units;const dashboard=model.dashboard_service.state==="active";
- k.append(metric("Running services",number(act+(dashboard?1:0))+" / 9","systemd-active processes",act===8&&dashboard?"green":"yellow"),
-          metric("Healthy strategy bots",number(model.healthy_bots)+" / 8","Recent heartbeat + no halt",model.healthy_bots===8?"green":"yellow"),
+ k.append(metric("Running services",number(act+(dashboard?1:0))+" / "+model.total_services,"systemd-active processes",act===model.bot_services&&dashboard?"green":"yellow"),
+          metric("Healthy strategy bots",number(model.healthy_bots)+" / "+model.bot_services,"Recent heartbeat + no halt",model.healthy_bots===model.bot_services?"green":"yellow"),
           metric("Operational alerts",number(model.alerts),"Stale, offline or halted lanes",model.alerts?"red":"green"),
-          metric("Execution modes","6 + 2","6 paper · 2 Demo order-writing","teal"));
+          metric("Execution modes",model.paper_services+" + "+model.order_writing_services,model.paper_services+" paper · "+model.order_writing_services+" Demo order-writing","teal"));
  const ord=clear("overview-exchange"),paper=clear("overview-paper");
  model.lanes.forEach(x=>(x.paper?paper:ord).append(makeLaneCard(x)));
  const notes=clear("overview-notes");
  const first=model.lanes.find(x=>x.id==="BTC_futures");
  appendTextRow(notes,"Shared Delta account equity",money(first?.exchange_equity_usd));
  appendTextRow(notes,"Real exchange contracts","BTCUSD / ETHUSD");
- appendTextRow(notes,"Options exchange order access","Disabled (paper only)","green");
+ if(model.lanes.some(x=>x.market==="options"))appendTextRow(notes,"Options exchange order access","Disabled (paper only)","green");
  appendTextRow(notes,"Last API refresh",timefmt(model.fetched_at_utc));
  const activity=clear("overview-activity");
  const entries=model.lanes.filter(x=>x.last_event).map(x=>({label:x.label,event:x.last_event}))
@@ -269,7 +269,7 @@ async function refresh(){
   const response=await fetch("/api/dashboard",{cache:"no-store"});
   if(!response.ok)throw Error("Server returned "+response.status);
   const data=await response.json();
-  if(!Array.isArray(data.lanes)||data.lanes.length!==8)throw Error("Expected eight trading bots");
+  if(!Array.isArray(data.lanes)||data.lanes.length!==data.bot_services||![4,8].includes(data.bot_services))throw Error("Unexpected trading bot count");
   const init=model===null;model=data;
   if(init)initSelectors();
   $("error").classList.remove("visible");

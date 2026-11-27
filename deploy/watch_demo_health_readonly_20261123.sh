@@ -19,7 +19,8 @@ def read(path):
 
 data=read("/api/dashboard")
 lanes=data.get("lanes")
-if not isinstance(lanes,list) or len(lanes)!=8:
+expected={"BTC_futures","ETH_futures","BTC_futures_paper15m","ETH_futures_paper15m"}
+if not isinstance(lanes,list) or {l.get("id") for l in lanes}!=expected:
     raise SystemExit("HEALTH_WATCH_FAILURE=unexpected_strategy_count")
 observed=datetime.fromisoformat(str(data["fetched_at_utc"]).replace("Z","+00:00"))
 if observed.tzinfo is None:
@@ -61,5 +62,5 @@ print("WATCH_CHECKED_UTC",datetime.now(timezone.utc).isoformat(),flush=True)
 if unsafe:
     print("OPERATIONAL_ALERT",json.dumps(unsafe),flush=True)
     raise SystemExit(2)
-print("HEALTH_WATCH_PASS=8/8 healthy with no active journal safety alerts",flush=True)
+print("HEALTH_WATCH_PASS=4/4 healthy with no active journal safety alerts",flush=True)
 PY

@@ -416,7 +416,7 @@ async function v3LoadCompare(force=false){
  if(!force&&Date.now()-v3State.compareAt<45000)return;
  v3State.compareLoading=true;
  const dst=v3Get("v3-compare-body");dst.replaceChildren();
- const loading=v3Tag(dst,"tr");const cell=v3Tag(loading,"td","Loading eight separate strategy journals…");cell.colSpan=8;
+ const loading=v3Tag(dst,"tr");const cell=v3Tag(loading,"td","Loading strategy journals…");cell.colSpan=8;
  try{
   const result=await Promise.all(model.lanes.map(async s=>{
    if(s.configuration_error)return {lane:s,data:null};
@@ -489,11 +489,13 @@ function v3UpdateStatus(){
  if(!model)return;
  const active=model.lanes.filter(s=>s.state==="healthy").length;
  const el=v3Get("v3-data-age");el.replaceChildren();
- v3Tag(el,"span",null,"v3-status-dot"+(active!==8?" warning":""));
- v3Tag(el,"span",active+"/8 bots healthy · "+(paused?"updates paused":"live journal monitoring"));
+ v3Tag(el,"span",null,"v3-status-dot"+(active!==model.lanes.length?" warning":""));
+ v3Tag(el,"span",active+"/"+model.lanes.length+" bots healthy · "+(paused?"updates paused":"live journal monitoring"));
 }
 function v3AfterRender(){
  if(!model)return;
+ const select=v3Get("v3-incident-lane");
+ if(select){for(const option of [...select.options])if(option.value.includes("_options")&&!model.lanes.some(l=>l.id===option.value))option.remove();}
  v3UpdateStatus();
  if(view==="overview"){v3AlertBanner();v3PositionMonitor();v3FilterOverview()}
  if(view==="strategies")v3LogicPanel();

@@ -11,6 +11,7 @@ from datetime import datetime,timezone
 from pathlib import Path
 import json
 import math
+import os
 import sqlite3
 import subprocess
 import time
@@ -55,6 +56,8 @@ LANES=(
     Lane("BTC_options_1h","BTC","options","1H","options_paper","BTC_options_1h","BTC · Options 1H"),
     Lane("ETH_options_1h","ETH","options","1H","options_paper","ETH_options_1h","ETH · Options 1H"),
 )
+if os.environ.get('DELTA_FUTURES_ONLY')=='1':
+    LANES=tuple(l for l in LANES if l.market=='futures')
 BY_ID={l.id:l for l in LANES}
 SAFE_SETTINGS={
     "MODE","ASSET","MARKET","TRADING_ENABLED","FUTURES_PAPER_ENABLED",
@@ -360,7 +363,7 @@ def _dashboard():
     return dict(
         environment="Delta Exchange India · Demo",
         fetched_at_utc=datetime.fromtimestamp(now,tz=timezone.utc).isoformat(),
-        total_services=9,bot_services=8,paper_services=6,order_writing_services=2,
+        total_services=len(LANES)+1,bot_services=len(LANES),paper_services=sum(l.mode!='futures_order' for l in LANES),order_writing_services=2,
         active_bot_units=active,healthy_bots=healthy,alerts=alerts,
         dashboard_service={"unit":service,"state":dash_state},
         lanes=lanes,
@@ -368,7 +371,7 @@ def _dashboard():
             "READ ONLY: this dashboard cannot start, stop, place, edit, or cancel exchange orders.",
             "BTC and ETH 1H Demo futures share Portfolio Margin. Exchange account equity repeats for both; never sum. Strategy-specific isolated liquidation is not guaranteed.",
             "Exchange-fill P&L estimates include reported commissions and modeled GST, but exclude funding, deposits/transfers, and other adjustments.",
-            "Options and 15m futures are hypothetical forward paper trades; historical backtest results are NOT included in forward P&L.",
+            "Paper strategies are hypothetical forward trades; historical backtest results are NOT included in forward P&L.",
             "A running service with stale or missing heartbeats is NOT counted as healthy.",
         ])
 
@@ -604,7 +607,7 @@ def v4_timeline(lane:str,limit:int=Query(80,ge=1,le=250)):
 
 @app.get("/api/health")
 def health():
-    return {"status":"ok","read_only":True,"service_count":9,"app":"nine-lane-demo-dashboard"}
+    return {"status":"ok","read_only":True,"service_count":len(LANES)+1,"app":"nine-lane-demo-dashboard"}
 
 @app.get("/favicon.ico")
 def favicon():

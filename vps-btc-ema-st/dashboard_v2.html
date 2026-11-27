@@ -47,12 +47,12 @@ a{color:var(--teal);text-decoration:none}a:hover{text-decoration:underline}.layo
 </aside>
 <div class="main">
  <header class="mast">
-  <div><div class="eyebrow">TRADING OPERATIONS / DEMO</div><h1 id="page-title">Every strategy. One live view.</h1><p id="page-subtitle">BTCUSD + ETHUSD · Futures and options · All nine services</p></div>
+  <div><div class="eyebrow">TRADING OPERATIONS / DEMO</div><h1 id="page-title">Every strategy. One live view.</h1><p id="page-subtitle">BTCUSD + ETHUSD · Strategy operations</p></div>
   <div><div class="mast-controls"><span class="live-tag"><span class="tiny-dot"></span> DEMO / TESTNET</span><span class="readonly">READ ONLY</span><button class="v3-btn" id="v3-theme-toggle" title="Switch light and dark theme" aria-label="Switch light and dark theme" aria-pressed="false">☀ Theme</button><button class="control" id="refresh-button" title="Refresh now">⟳ Refresh</button><button class="control" id="pause-button" title="Pause automatic refresh">Ⅱ Pause</button></div><div class="time" id="last-updated">Connecting to VPS…</div><div class="time" id="v3-data-age" role="status">Checking journal freshness…</div></div>
  </header>
  <div class="errorbox visible" role="status" id="boot-warning">Dashboard controls have not initialized. If this message remains visible, the browser may be blocking JavaScript. Reload the page or check browser console errors.</div>
  <div class="errorbox" role="status" id="error"></div>
- <div class="banner"><b>Execution clarity:</b> BTC and ETH 1H futures can write orders on the shared Delta Demo Portfolio Margin account. The other six trading strategies are independent <b>paper simulations</b>. Shared exchange equity is displayed per symbol but must <b>never be added together</b>.</div>
+ <div class="banner"><b>Execution clarity:</b> BTC and ETH 1H futures can write orders on the shared Delta Demo Portfolio Margin account. The remaining trading strategies are independent <b>paper simulations</b>. Shared exchange equity is displayed per symbol but must <b>never be added together</b>.</div>
  <section class="view" id="view-overview">
   <div class="kpis" id="overview-kpis"><div class="kpi">Loading current service health…</div></div>
   <details class="v4-customizer"><summary>Customize dashboard</summary><div class="v4-toggle-grid">
@@ -70,7 +70,7 @@ a{color:var(--teal);text-decoration:none}a:hover{text-decoration:underline}.layo
    <label class="v3-compact-label">Execution <select id="v3-mode-filter" aria-label="Filter strategies by execution"><option value="all">All strategies</option><option value="demo">Demo orders</option><option value="paper">Paper simulation</option></select></label></div></div>
   <div class="section-head" data-v4-panel="fleet-demo-header"><div><h2>Exchange-order strategies</h2><p>1-hour futures · Real orders on Demo only</p></div><span class="pill order">2 ORDER-WRITING</span></div>
   <div class="lane-grid" id="overview-exchange" data-v4-panel="fleet-demo"></div>
-  <div class="section-head" data-v4-panel="fleet-paper-header"><div><h2>Forward paper strategies</h2><p>15-minute futures, 15-minute options and 1-hour options</p></div><span class="pill paper">6 PAPER LANES</span></div>
+  <div class="section-head" data-v4-panel="fleet-paper-header"><div><h2>Forward paper strategies</h2><p>Independent forward simulations</p></div><span class="pill paper">PAPER LANES</span></div>
   <div class="lane-grid" id="overview-paper" data-v4-panel="fleet-paper"></div>
   <div class="split" data-v4-panel="notes" style="margin-top:18px">
    <div class="panel"><h3>Account and portfolio notes</h3><div id="overview-notes"></div></div>
@@ -140,7 +140,7 @@ a{color:var(--teal);text-decoration:none}a:hover{text-decoration:underline}.layo
   <div class="panel" style="margin-top:13px"><h3>Data quality disclosures</h3><div id="warning-list"></div></div>
  </section>
  <section class="view" id="view-compare" hidden>
-  <div class="v3-headline"><div><h2>Compare all eight strategies</h2><p>Performance metrics based on completed trades only; exchange estimates and paper simulations are never combined</p></div><button class="v3-btn" id="v3-compare-refresh">⟳ Refresh comparison</button></div>
+  <div class="v3-headline"><div><h2>Compare all strategies</h2><p>Performance metrics based on completed trades only; exchange estimates and paper simulations are never combined</p></div><button class="v3-btn" id="v3-compare-refresh">⟳ Refresh comparison</button></div>
   <div class="v3-surface" style="margin-top:14px"><div class="tablewrap"><table class="v3-compare-table"><thead><tr><th>Strategy</th><th>Execution</th><th>Health</th><th>Completed</th><th>Closed net</th><th>Win rate</th><th>Profit factor</th><th>Max closed DD</th></tr></thead><tbody id="v3-compare-body"><tr><td colspan="8">Loading comparison…</td></tr></tbody></table></div>
   <p class="v3-subnote">Exchange rows may include manual same-symbol trades. Percentage drawdown is not inferred from shared Portfolio Margin equity. Paper strategies use independent simulated journals.</p></div>
  </section>
