@@ -1,0 +1,41 @@
+name: ETH 15m paper historical feed comparison read-only
+on:
+  push:
+    branches: ['audit/eth-15m-nov23-signals-20261127']
+    paths:
+      - .github/workflows/audit-eth15m-nov23-signals.yml
+permissions:
+  contents: read
+jobs:
+  live-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read-only ETH 15m historical signals and feed comparison
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          bash -n deploy/audit_eth15m_nov23_signals.sh
+          for val in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS"; do
+            [[ -n "$val" ]] || { echo "VPS connection unavailable"; exit 2; }
+          done
+          port="${VPS_PORT:-22}"
+          [[ "$port" =~ ^[0-9]+$ ]] || exit 2
+          KEY="$RUNNER_TEMP/delta_audit_key"
+          KNOWN="$RUNNER_TEMP/delta_audit_host"
+          printf '%s\n' "$VPS_SSH_KEY" > "$KEY"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$KNOWN"
+          chmod 600 "$KEY" "$KNOWN"
+          trap 'rm -f "$KEY" "$KNOWN"' EXIT
+          opts=(-i "$KEY" -p "$port" -o StrictHostKeyChecking=yes
+            -o "UserKnownHostsFile=$KNOWN" -o IdentitiesOnly=yes
+            -o BatchMode=yes -o ConnectTimeout=15)
+          ssh "${opts[@]}" "$VPS_USER@$VPS_HOST" 'bash -s' < deploy/audit_eth15m_nov23_signals.sh
