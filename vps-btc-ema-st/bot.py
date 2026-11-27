@@ -157,6 +157,14 @@ class Bot:
         close,mark,stamp=validate_underlying(ticker,self.cfg.symbol,self.cfg.staleness)
         self.db.set("execution_ticker",{"last":close,"mark":mark,"ts":stamp,
                                         "source":"delta_demo_execution"})
+        # Optional quote evidence, never fabricate a bid or ask from mark.
+        try:
+            q=ticker["quotes"]
+            bid,ask=float(q["best_bid"]),float(q["best_ask"])
+            if math.isfinite(bid) and math.isfinite(ask) and 0<bid<=ask:
+                self.db.set("execution_quote",{"bid":bid,"ask":ask,"ts":stamp})
+        except (KeyError,TypeError,ValueError):
+            pass
         return close,mark
 
     def bar_snapshot(self, market_data=None, persist=True):
@@ -471,7 +479,10 @@ class Bot:
         self.place("reduce_only_close",payload)
         self.emit("WARN" if emergency else "INFO",
                   "emergency_close_sent" if emergency else "strategy_close_sent",
-                  reason=reason)
+                  reason=reason,entry_oid=active.get("entry_oid"),
+                  client_id=payload["client_order_id"],
+                  observed_execution_ticker=self.db.get("execution_ticker"),
+                  last_observed_demo_quote=self.db.get("execution_quote"))
         if emergency:
             self.db.set("halted",reason)
         # Do not remove native stop until the position is verifiably flat.
@@ -528,6 +539,7 @@ class Bot:
                     self.emergency_close(active,"pre_liquidation_price_already_crossed_after_fill")
                     return
             self.emit("INFO","entry_confirmed",size=size,entry=entry,
+                      entry_oid=active.get("entry_oid"),side=active["side"],
                       bracket_stop=bracket_stop,
                       exchange_liquidation_price=active.get("exchange_liquidation_price"))
             self.protect(active)
@@ -536,7 +548,9 @@ class Bot:
                 self.halt("Entry order status needs reconciliation; position still flat")
         elif active and not size:
             self.emit("INFO","position_flat_detected",was_size=active["size"],
-                      entry=active["entry"],initial_stop=active["initial_stop"])
+                      entry=active["entry"],initial_stop=active["initial_stop"],
+                      entry_oid=active.get("entry_oid"),
+                      exit_reason=(self.db.get("exit_pending") or {}).get("reason"))
             self.db.set("active",None)
             self.db.set("native_stop_verification",None)
             self.db.set("exit_pending",None)
@@ -931,6 +945,14 @@ class Bot:
         if (s["side"]=="buy" and mark<=stop) or (s["side"]=="sell" and mark>=stop):
             self.emit("WARN","skip",reason="mark_price_already_crossed_protective_stop",mark=mark,stop=stop)
             return
+        if getattr(self,"_read_jobs",None) is not None:
+            now=time.time()
+            signal_quote=getattr(self,"_runtime_quote",None)
+            execution_quote=self.db.get("execution_ticker") or {}
+            if (not signal_quote or not 0<=now-signal_quote[2]<=self.cfg.staleness or
+                    not 0<=now-float(execution_quote.get("ts",0))<=self.cfg.staleness):
+                self.emit("WARN","skip",reason="quote_aged_during_entry_preflight")
+                return
         client_id=oid("e")
         # Attach exchange-native stop to the initial market order as early as possible.
         payload={"product_id":self.pid,"size":contracts,"side":s["side"],
@@ -1029,6 +1051,9 @@ class Bot:
             db.set("fill_attribution",summarize_fills(db.fills(),self.value))
             db.set("exchange_equity_usd",wallet_equity(delta.wallet()))
             db.set("fills_last_poll",time.time())
+            if time.time()-db.get("execution_diagnostics_pruned_at",0)>86400:
+                db.prune_execution_diagnostics()
+                db.set("execution_diagnostics_pruned_at",time.time())
             if (db.get("wallet_last_attempt_schema")!=2 or
                     time.time()-db.get("wallet_last_attempt",0)>300):
                 db.set("wallet_last_attempt",time.time())
