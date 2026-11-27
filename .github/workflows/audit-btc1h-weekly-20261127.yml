@@ -1,0 +1,41 @@
+name: BTC 1h Demo exchange weekly results read-only
+on:
+  push:
+    branches: ['audit/btc-1h-weekly-20261127']
+    paths:
+      - .github/workflows/audit-btc1h-weekly-20261127.yml
+permissions:
+  contents: read
+jobs:
+  live-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read-only BTC 1h Demo exchange ledger totals
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          bash -n deploy/audit_btc1h_weekly_20261127.sh
+          for val in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS"; do
+            [[ -n "$val" ]] || { echo "VPS connection unavailable"; exit 2; }
+          done
+          port="${VPS_PORT:-22}"
+          [[ "$port" =~ ^[0-9]+$ ]] || exit 2
+          KEY="$RUNNER_TEMP/delta_audit_key"
+          KNOWN="$RUNNER_TEMP/delta_audit_host"
+          printf '%s\n' "$VPS_SSH_KEY" > "$KEY"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$KNOWN"
+          chmod 600 "$KEY" "$KNOWN"
+          trap 'rm -f "$KEY" "$KNOWN"' EXIT
+          opts=(-i "$KEY" -p "$port" -o StrictHostKeyChecking=yes
+            -o "UserKnownHostsFile=$KNOWN" -o IdentitiesOnly=yes
+            -o BatchMode=yes -o ConnectTimeout=15)
+          ssh "${opts[@]}" "$VPS_USER@$VPS_HOST" 'bash -s' < deploy/audit_btc1h_weekly_20261127.sh
