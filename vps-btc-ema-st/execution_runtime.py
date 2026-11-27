@@ -7,8 +7,10 @@ import math
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from collections import deque
 
 from public_market import _timestamp, MarketDataError
+from signals import quantize_stop
 
 DEMO_MARK_URL = "wss://socket-ind-pub.testnet.deltaex.org"
 
@@ -23,6 +25,7 @@ class DemoMarkFeed:
         self.lock = threading.Lock()
         self.stopped = threading.Event()
         self.sample = None
+        self.history = deque(maxlen=2048)
         self.thread = None
 
     def accept(self, message, now=None):
@@ -37,9 +40,10 @@ class DemoMarkFeed:
         except (KeyError, TypeError, ValueError, MarketDataError):
             return False
         with self.lock:
-            if self.sample and stamp <= self.sample[1]:
+            if self.history and stamp <= self.history[-1][1]:
                 return False
             self.sample = (mark, stamp)
+            self.history.append(self.sample)
         self.wake.set()
         return True
 
@@ -48,6 +52,12 @@ class DemoMarkFeed:
         with self.lock:
             sample = self.sample
         return sample if sample and 0 <= now-sample[1] <= self.max_age else None
+
+    def samples_between(self, after, through):
+        """Ordered observed marks, never invented gap data or future marks."""
+        with self.lock:
+            lost = len(self.history)==self.history.maxlen and after<self.history[0][1]
+            return [p for p in self.history if after<p[1]<=through],lost
 
     def start(self):
         self.thread = threading.Thread(target=self.run, name="demo-mark-feed", daemon=True)
@@ -107,3 +117,13 @@ class ReadJobs:
 
     def close(self):
         self.pool.shutdown(wait=False, cancel_futures=True)
+
+
+def trailing_step(side, entry, best, active, mark, activation, distance, tick):
+    """Pure strategy formula shared by live observations and offline replay."""
+    active = active or (mark-entry)*side >= activation
+    if not active:
+        return best, False, None
+    best = max(best,mark) if side==1 else min(best,mark)
+    target = quantize_stop(best-side*distance,tick,"buy" if side==1 else "sell")
+    return best, True, target
