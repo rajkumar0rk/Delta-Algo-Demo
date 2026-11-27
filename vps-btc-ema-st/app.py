@@ -160,7 +160,9 @@ def main():
         worker=(OptionsPaperBot(cfg) if cfg.market=="options" else
                 FuturesPaperBot(cfg) if cfg.futures_paper and not cfg.trading else Bot(cfg))
         try:
-            if args.command=="run":worker.loop()
+            if args.command=="run":
+                if isinstance(worker,FuturesPaperBot):worker.enable_paper_stream=True
+                worker.loop()
             else:
                 if cfg.market=="futures":worker.configure_product()
                 worker.tick_once()
