@@ -1,0 +1,104 @@
+name: Verify BTC RSI Version C stop evidence (read only)
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/verify-rsi-version-c-stop-evidence.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+# Serialize with dashboard deployment to preserve dashboard's eight-PID guard.
+concurrency:
+  group: delta-algo-demo-vps
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Inspect active paper journal and run isolated stop timing probe
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          for val in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS"; do
+            [[ -n "$val" ]] || { echo "VPS connection unavailable"; exit 2; }
+          done
+          port="${VPS_PORT:-22}"
+          [[ "$port" =~ ^[0-9]+$ ]] || exit 2
+          [[ "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ ]] || exit 2
+          key="$RUNNER_TEMP/v4_demo_upgrade_key"
+          known="$RUNNER_TEMP/v4_demo_upgrade_hosts"
+          printf '%s\n' "$VPS_SSH_KEY" > "$key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$known"
+          chmod 600 "$key" "$known"
+          trap 'rm -f "$key" "$known"' EXIT
+          opts=(-i "$key" -p "$port" -o StrictHostKeyChecking=yes
+            -o "UserKnownHostsFile=$known" -o IdentitiesOnly=yes
+            -o BatchMode=yes -o ConnectTimeout=15)
+          host="$VPS_USER@$VPS_HOST"
+          ssh "${opts[@]}" "$host" 'bash -s' <<'REMOTE'
+          set -Eeuo pipefail
+          export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          UNIT=delta-algo-demo-rsi14-version-c.service
+          systemctl --user is-active "$UNIT"
+          STAGE="$(systemctl --user show "$UNIT" -p WorkingDirectory --value)"
+          ROOT="$HOME/delta-algo-demo"
+          [[ "$STAGE" == "$ROOT/shared/rsi-version-c/releases/"* ]]
+          PY="$ROOT/current/vps-btc-ema-st/.venv/bin/python"
+          cd "$STAGE"
+          "$PY" - "$ROOT/shared/state/demo/BTC_rsi14_version_c_points/version_c.sqlite3" <<'PY'
+          import json,sqlite3,sys,time,statistics
+          from pathlib import Path
+          from rsi_version_c import VersionC
+          from rsi_version_c_runner import TradeReorder
+          path=Path(sys.argv[1])
+          with sqlite3.connect(f"file:{path}?mode=ro",uri=True,timeout=5) as db:
+              hb=json.loads(db.execute("SELECT payload FROM heartbeat WHERE id=1").fetchone()[0])
+              account=hb.get("paper_account") or {}
+              print("CURRENT_HEARTBEAT",json.dumps({k:hb.get(k) for k in ("market_data_status","trading_enabled","reorder_window_s","reordered_trades","late_trades","max_reorder_s","max_emission_age_s")}))
+              print("CURRENT_HEARTBEAT_AGE_S",round(time.time()-hb["now"],3))
+              print("PAPER_ACCOUNT",json.dumps({"wallet_usd":account.get("wallet_usd"),"config":account.get("config"),"open_position":bool(hb.get("position"))}))
+              trades=[(observed,json.loads(raw)) for observed,raw in db.execute("SELECT observed_at,payload FROM events WHERE kind='trade_closed' ORDER BY id")]
+              fixed=[(t,d) for t,d in trades if "net_pnl_usd" in d]
+              entries=sum("initial_margin_usd" in json.loads(raw) for (raw,) in db.execute("SELECT payload FROM events WHERE kind='entry'"))
+              stops=[(t,d) for t,d in fixed if d.get("reason") in ("initial_sl","fee_protection","trailing_sl")]
+              ages=[t-float(d["exit_at"]) for t,d in stops]
+              print("ACTUAL_PAPER_LEDGER",json.dumps({"entries":entries,"closed_trades":len(fixed),"stop_exits":len(stops),"stop_event_latency_s":ages[-20:],"median_s":statistics.median(ages) if ages else None,"max_s":max(ages) if ages else None}))
+              for t,d in stops[-5:]:
+                  print("ACTUAL_STOP",json.dumps({k:d.get(k) for k in ("reason","side","entry","exit","final_stop","net_pnl_usd")}|{"event_delay_s":round(t-d["exit_at"],6)}))
+          # Separate in-memory synthetic positions. No journal writes or service changes.
+          for reason,advance,trigger in (("initial_sl",None,59000),("fee_protection",60750,60000),("trailing_sl",63500,62499)):
+              e=VersionC(.5,paper=True)
+              base=time.time()
+              e.state["pending_entry"]=dict(side=1,signal=int(base)-60,open_at=int(base//60)*60)
+              e.price(60000,base,minute_open=True)
+              if advance is not None:e.price(advance,base+.01)
+              assert e.state["position"] is not None
+              stop=e.state["position"]["stop"]
+              q=TradeReorder()
+              at=time.time()
+              assert q.push(trigger,at,at)=="accepted"
+              deadline=time.monotonic()+5
+              while time.monotonic()<deadline and e.state["position"] is not None:
+                  for price,stamp in q.ready(time.time()):
+                      e.price(price,stamp)
+                  if e.state["position"] is not None:time.sleep(.01)
+              assert e.state["position"] is None
+              closed=e.events[-1]
+              assert closed["kind"]=="trade_closed" and closed["reason"]==reason
+              print("CONTROLLED_STOP_PROBE",json.dumps({"reason":reason,"stop":stop,"trigger":trigger,"simulated_exit":closed["exit"],"delay_s":round(time.time()-at,6),"synthetic":True}))
+          print("READ_ONLY_VERIFICATION_COMPLETE")
+          PY
+          REMOTE
