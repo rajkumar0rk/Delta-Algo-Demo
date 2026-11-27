@@ -6,7 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from execution_runtime import DemoMarkFeed, ReadJobs
+from execution_runtime import DemoMarkFeed, ReadJobs, trailing_step
 from bot import Bot
 
 
@@ -67,3 +67,30 @@ def test_runtime_reconciles_demo_mark_before_pending_production_read(tmp_path):
     assert marks==[1720.,1722.]
     assert b.db.get("heartbeat")["execution_transport"]=="rest_fallback"
     b.db.close()
+
+
+def test_buffer_preserves_intracycle_activation_and_reversal():
+    feed=DemoMarkFeed("BTCUSD",threading.Event())
+    now=time.time()
+    for i,mark in enumerate((80100,80150,80090)):
+        at=now+i/10
+        assert feed.accept({"type":"mark_price","sy":"MARK:BTCUSD",
+            "p":str(mark),"ts":int(at*1e6)},at+0.01)
+    samples,lost=feed.samples_between(now-1,now+1)
+    assert not lost
+    assert [p[0] for p in samples]==[80100,80150,80090]
+    best=80000
+    active=False
+    targets=[]
+    for mark,_ in samples:
+        best,active,target=trailing_step(1,80000,best,active,mark,100,50,.5)
+        targets.append(target)
+    assert active and best==80150
+    assert targets==[80050,80100,80100]
+    assert samples[-1][0]<targets[-1]
+
+
+def test_short_replay_uses_low_water_and_same_distance():
+    best,active,target=trailing_step(-1,80000,80000,False,79900,100,50,.5)
+    assert (best,active,target)==(79900,True,79950)
+    assert trailing_step(-1,80000,best,active,79970,100,50,.5)==(79900,True,79950)
