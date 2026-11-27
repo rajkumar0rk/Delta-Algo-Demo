@@ -94,3 +94,42 @@ def test_short_replay_uses_low_water_and_same_distance():
     best,active,target=trailing_step(-1,80000,80000,False,79900,100,50,.5)
     assert (best,active,target)==(79900,True,79950)
     assert trailing_step(-1,80000,best,active,79970,100,50,.5)==(79900,True,79950)
+
+
+def test_buffered_crossing_persists_until_protection_verified(tmp_path):
+    cfg=SimpleNamespace(asset="BTC",symbol="BTCUSD",market="futures",
+        state_dir=tmp_path,mode="demo",trading=True,key="",secret="",
+        futures_paper=False,poll=3,staleness=15,preliq_enabled=False,
+        futures_strategy_profile="ema20_st_1h_100_50")
+    b=Bot(cfg)
+    b.tick=.5
+    now=time.time()
+    b.db.set("active",{"side":"buy","size":1,"entry":80000.,
+        "entry_time":now-10,"entry_oid":"test","stop":79900.,
+        "initial_stop":79900.,"best":80000.,"trail_active":False})
+    b._runtime_mark_stamp=now
+    b._mark_feed=SimpleNamespace(samples_between=lambda *args:
+        ([(80150.,now-3),(80090.,now-2),(80160.,now)],False))
+    b.protect=lambda active:False
+    b.manage_stop(80160.)
+    assert b.db.get("active")["buffered_trail_trigger"]["mark"]==80090.
+    b._runtime_mark_stamp=now+1
+    b._mark_feed.samples_between=lambda *args:([],False)
+    b.protect=lambda active:True
+    closed=[]
+    b.strategy_close=lambda active,reason:closed.append(reason)
+    b.manage_stop(80160.)
+    assert closed==["observed_trailing_crossing_during_execution_delay"]
+    b.db.close()
+
+
+def test_retention_preserves_trade_evidence(tmp_path):
+    from store import Store
+    db=Store(tmp_path)
+    db.event("INFO","execution_poll_delay")
+    db.event("INFO","trailing_activated")
+    with db.db:
+        db.db.execute("UPDATE events SET time_utc='2020-01-01T00:00:00.000Z'")
+    db.prune_execution_diagnostics()
+    assert [e["kind"] for e in db.latest_events()]==["trailing_activated"]
+    db.close()
