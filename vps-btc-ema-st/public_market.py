@@ -156,7 +156,7 @@ class PublicMarket:
 
     def candles(self,start,end,symbol="BTCUSD",resolution="15m"):
         _symbol(symbol)
-        if resolution not in ("15m","1h"):
+        if resolution not in ("1m","15m","1h"):
             raise ValueError("Unsupported candle resolution")
         start=int(start);end=int(end)
         if start<=0 or end<=start or end-start>4_000_000:

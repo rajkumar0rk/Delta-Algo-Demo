@@ -1,0 +1,249 @@
+"""Read-only production stream runner for Version C. Points-only forward demo.
+
+Run with python rsi_version_c_runner.py --state-dir /unique/path.
+No credentials, order methods, wallet, leverage, or contract sizing are used.
+"""
+import argparse
+import copy
+import fcntl
+import json
+import math
+import sqlite3
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from public_market import PublicMarket, _timestamp
+from paper_quote_feed import PRODUCTION_WS
+from rsi_version_c import Bar, EMA50, WilderRSI, VersionC, aggregate, PROFILE
+
+
+def candle_rows(client, cutoff, resolution, seconds, count):
+    start=(cutoff//seconds)*seconds-count*seconds
+    end=cutoff//seconds*seconds
+    raw=client.candles(start,end,symbol="BTCUSD",resolution=resolution)
+    rows={}
+    for row in raw:
+        ts=int(_timestamp(row["time"]))
+        if start<=ts<end:
+            if ts in rows:raise ValueError("duplicate history candle")
+            rows[ts]=Bar(ts,*(float(row[k]) for k in ("open","high","low","close")))
+    if sorted(rows)!=list(range(start,end,seconds)):
+        raise ValueError("history gap or incomplete candle warmup")
+    return [rows[k] for k in sorted(rows)]
+
+
+class Indicators:
+    def __init__(self, history15, history60, partial):
+        self.rsi=WilderRSI();self.ema=EMA50();self.rsi_value=None
+        for b in history15:self.rsi_value=self.rsi.update(b.c)
+        self.ema_value=None
+        for b in history60:self.ema_value=self.ema.update(b.c)
+        self.previous15=history15[-1]
+        self.minutes=list(partial)
+
+    def close(self,bar):
+        if self.minutes and bar.ts!=self.minutes[-1].ts+60:
+            raise ValueError("non-contiguous streamed minutes")
+        self.minutes.append(bar)
+        end=bar.ts+60
+        b15=None;prev_rsi=self.rsi_value;prev15=self.previous15
+        if end%3600==0:
+            self.ema_value=self.ema.update(aggregate(self.minutes[-60:],3600).c)
+        if end%900==0:
+            b15=aggregate(self.minutes[-15:],900)
+            self.rsi_value=self.rsi.update(b15.c)
+            self.previous15=b15
+        self.minutes=self.minutes[-60:]
+        return dict(bar15=b15,rsi=self.rsi_value,previous_rsi=prev_rsi,
+                    previous15=prev15,ema=self.ema_value)
+
+
+def seed(cutoff):
+    client=PublicMarket()
+    try:
+        h15=candle_rows(client,cutoff,"15m",900,256)
+        h60=candle_rows(client,cutoff,"1h",3600,256)
+        count=(cutoff%3600)//60
+        part=candle_rows(client,cutoff,"1m",60,count) if count else []
+        return Indicators(h15,h60,part)
+    finally:client.session.close()
+
+
+class Journal:
+    """Atomic state and event writes; points are deliberately not USD ledger rows."""
+    def __init__(self,path):
+        path=Path(path);path.mkdir(mode=0o700,parents=True,exist_ok=True)
+        self.lock=open(path/"runner.lock","a")
+        fcntl.flock(self.lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        self.db=sqlite3.connect(path/"version_c.sqlite3",timeout=10)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS state(id INTEGER PRIMARY KEY CHECK(id=1),
+                payload TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT,
+                observed_at REAL NOT NULL,kind TEXT NOT NULL,payload TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS heartbeat(id INTEGER PRIMARY KEY CHECK(id=1),
+                payload TEXT NOT NULL);
+        """)
+        self.db.commit()
+        row=self.db.execute("SELECT payload FROM state WHERE id=1").fetchone()
+        self.saved=json.loads(row[0]) if row else None
+
+    def save(self,engine,heartbeat=None):
+        if self.saved==engine.state and not engine.events and heartbeat is None:return
+        with self.db:
+            if self.saved!=engine.state:
+                self.db.execute("INSERT INTO state VALUES(1,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",
+                                (json.dumps(engine.state,allow_nan=False),))
+            for e in engine.events:
+                self.db.execute("INSERT INTO events(observed_at,kind,payload) VALUES(?,?,?)",
+                                (time.time(),e["kind"],json.dumps(e,allow_nan=False)))
+            if heartbeat is not None:
+                self.db.execute("INSERT INTO heartbeat VALUES(1,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",
+                                (json.dumps(heartbeat,allow_nan=False),))
+        self.saved=copy.deepcopy(engine.state);engine.events.clear()
+
+    def close(self):
+        self.db.close();self.lock.close()
+
+
+class MinuteStream:
+    def __init__(self,engine,journal,pool):
+        self.engine=engine;self.journal=journal;self.pool=pool
+        self.current=None;self.full=False;self.busy=False
+        self.ind=None;self.future=None;self.backlog=[]
+        self.last_ts=0;self.last_heartbeat=0;self.cutoff=None
+
+    def disconnect(self):
+        self.engine.gap()
+        self.current=None;self.full=False;self.ind=None;self.backlog=[]
+        if self.future is not None:self.future.cancel()
+        self.future=None;self.cutoff=None
+        self.journal.save(self.engine,self.heartbeat("degraded"))
+
+    def heartbeat(self,status):
+        return dict(now=time.time(),profile=PROFILE,asset="BTC",symbol="BTCUSD",
+                    paper=True,points_only=True,trading_enabled=False,
+                    market_data_source="india_production_public_trades",
+                    execution_transport="websocket",market_data_status=status,
+                    position=self.engine.state.get("position"),
+                    setup=self.engine.state.get("setup"),
+                    sizing_verified=False,funding_verified=False,liquidation_verified=False)
+
+    def finish_seed(self):
+        if self.future is None or not self.future.done():return
+        try:
+            self.ind=self.future.result()
+            for bar in self.backlog:
+                # Catch-up updates indicators only. No retroactive signals, fills or exits.
+                self.ind.close(bar)
+                self.engine.state["last_close"]=bar.ts+60
+            self.engine.event("indicator_warmup_completed",cutoff=self.cutoff)
+        except Exception as exc:
+            self.ind=None
+            self.engine.event("indicator_warmup_failed",error_type=type(exc).__name__)
+        finally:
+            self.future=None;self.backlog=[]
+
+    def trade(self,price,at,now=None):
+        now=time.time() if now is None else now
+        if not math.isfinite(price) or price<=0 or not 0<=now-at<=5:
+            return False
+        if at<self.last_ts:
+            # The exchange stream exposes no sequence ID. Out-of-order trades
+            # invalidate entry continuity rather than being reordered by guess.
+            self.disconnect()
+            self.engine.event("out_of_order_trade")
+            self.journal.save(self.engine)
+            return False
+        self.last_ts=at
+        minute=int(at//60)*60
+        self.finish_seed()
+        first=self.current is None or minute!=self.current.ts
+        if first:
+            old=self.current
+            if old is not None and minute!=old.ts+60:
+                self.disconnect();old=None
+            if old is not None and self.full:
+                if self.ind is not None:
+                    try:
+                        values=self.ind.close(old)
+                        self.engine.completed_minute(old,busy=self.busy,**values)
+                    except ValueError:
+                        self.disconnect();old=None
+                elif self.future is not None:
+                    self.backlog.append(old)
+                    if len(self.backlog)>120:
+                        self.disconnect();old=None
+            # Initial partial minute is discarded. Start first complete minute
+            # at the next actual boundary; warmup is independent of risk checks.
+            self.full=old is not None
+            if self.full and self.ind is None and self.future is None:
+                self.cutoff=minute
+                self.future=self.pool.submit(seed,minute)
+                self.backlog=[]
+            self.current=Bar(minute,price,price,price,price)
+            self.busy=self.engine.state.get("position") is not None
+            self.engine.price(price,at,minute_open=self.full,
+                              allow_entry=self.ind is not None and self.full)
+        else:
+            b=self.current
+            self.current=Bar(minute,b.o,max(b.h,price),min(b.l,price),price)
+            self.engine.price(price,at)
+        self.busy=self.busy or self.engine.state.get("position") is not None
+        hb=None
+        if now-self.last_heartbeat>=2:
+            hb=self.heartbeat("healthy" if self.ind is not None else "warming")
+            self.last_heartbeat=now
+        self.journal.save(self.engine,hb)
+        return True
+
+
+def main():
+    import websocket
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--state-dir",required=True,type=Path)
+    args=p.parse_args()
+    client=PublicMarket()
+    try:
+        product=client.product("BTCUSD")
+        if product.get("symbol")!="BTCUSD" or product.get("contract_type")!="perpetual_futures":
+            raise RuntimeError("Wrong market")
+        tick=float(product["tick_size"])
+    finally:client.session.close()
+    journal=Journal(args.state_dir)
+    engine=VersionC(tick,copy.deepcopy(journal.saved))
+    with ThreadPoolExecutor(max_workers=1,thread_name_prefix="rsi-warmup") as pool:
+        runner=MinuteStream(engine,journal,pool)
+        runner.disconnect()  # no setup replay after downtime; retain open position and stop
+        backoff=1
+        try:
+            while True:
+                ws=None
+                try:
+                    ws=websocket.create_connection(PRODUCTION_WS,timeout=8)
+                    ws.send(json.dumps({"type":"subscribe","payload":{"channels":[
+                        {"name":"trades","symbols":["BTCUSD"]}]}}))
+                    last_trade=time.monotonic()
+                    while True:
+                        msg=json.loads(ws.recv())
+                        if msg.get("type")=="trades" and msg.get("sy")=="BTCUSD":
+                            if runner.trade(float(msg["p"]),_timestamp(msg["t"])):
+                                last_trade=time.monotonic();backoff=1
+                        if time.monotonic()-last_trade>10:
+                            raise RuntimeError("trade feed stale")
+                except (KeyboardInterrupt,SystemExit):raise
+                except Exception as exc:
+                    engine.event("feed_interrupted",error_type=type(exc).__name__)
+                    runner.disconnect()
+                    time.sleep(backoff);backoff=min(30,backoff*2)
+                finally:
+                    if ws:
+                        try:ws.close(timeout=1)
+                        except Exception:pass
+        finally:journal.close()
+
+
+if __name__=="__main__":
+    main()
