@@ -148,6 +148,7 @@ class FuturesPaperBot(Bot):
             "preliq_stop":p.get("preliq_stop"),"preliq_buffer":p.get("preliq_buffer"),
             "underlying_exit_mark":mark,
             "execution_quote":dict(self.quote),"trigger_stop":p["stop"],
+            "mark_observation_to_simulated_fill_s":max(0,time.time()-float(self.quote["timestamp"])),
             "trail_active_at_exit":p["trail_active"],
             "market_data_source":(
                 "india_production_public" if p.get("market_data_source")==
@@ -160,7 +161,8 @@ class FuturesPaperBot(Bot):
             "kind":"futures_paper_exit","symbol":p["symbol"],
             "reason":reason,"net_pnl_usd":net,"wallet_usd":end_cash,
             "mark":mark,"fill":fill,"quote":dict(self.quote),
-            "signal_bar_ts":p["signal_bar_ts"],"stop":p["stop"]},
+            "signal_bar_ts":p["signal_bar_ts"],"stop":p["stop"],
+            "mark_observation_to_simulated_fill_s":trade["mark_observation_to_simulated_fill_s"]},
             trade=trade,stats=stats)
 
     def manage_paper(self,mark):
@@ -225,9 +227,6 @@ class FuturesPaperBot(Bot):
         self.db.set("latest_signal",s or {"bar_ts":bar_ts,"side":"none"})
         if s:
             self.emit("INFO","futures_paper_signal",**s)
-            if getattr(self,"_paper_runtime_entry_guard",False):
-                self.emit("INFO","skip",reason="paper_runtime_feed_or_bar_stale")
-                return
             self.open_paper(s,last,mark)
 
     def tick_once(self):
@@ -290,6 +289,8 @@ class FuturesPaperBot(Bot):
         if latest is None:
             jobs.submit("quote",self.paper_rest_read)
         candidate=latest or rest
+        if candidate and not 0<=time.time()-candidate[2]["timestamp"]<=self.cfg.staleness:
+            candidate=None
         source=candidate[2]["transport"] if candidate else "unavailable"
         if source!=getattr(self,"_paper_source",None):
             self.emit("INFO" if candidate else "WARN","execution_feed_transition",
@@ -302,7 +303,7 @@ class FuturesPaperBot(Bot):
         for snapshot in queued+([candidate] if candidate else []):
             q=snapshot[2];stamp=q["timestamp"]
             if stamp<=cursor:continue
-            if not 0<=now-stamp<=self.cfg.staleness:
+            if not 0<=time.time()-stamp<=self.cfg.staleness:
                 self.emit("WARN","paper_mark_observation_expired",observed_at=stamp)
                 continue
             p=self.db.get("paper_position")
