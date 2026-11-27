@@ -20,7 +20,7 @@ from public_market import (
     validate_underlying,validate_futures_quote,
 )
 from bot import Bot
-from delta import Delta,DeltaError
+from delta import Delta,DeltaError,DeltaReadUnavailable
 from futures_paper import FuturesPaperBot
 from options_paper import OptionsPaperBot
 
@@ -235,4 +235,122 @@ def test_new_demo_order_requires_exchange_mark_before_entry(tmp_path,monkeypatch
         b.on_bar(frame,1700.5,1700.6)
     assert checks==[True]
     assert b.db.get("pending") is None
+    b.db.close()
+
+
+def test_exhausted_http_502_is_typed_read_only_not_write(monkeypatch):
+    api=Delta(config(None,trading=True));calls=[]
+    monkeypatch.setattr("delta.time.sleep",lambda _:None)
+    def fail(method,url,**kwargs):
+        calls.append(method)
+        return SimpleNamespace(status_code=502,text="temporary gateway")
+    api.session.request=fail
+    with pytest.raises(DeltaReadUnavailable,match="HTTP_502"):
+        api.position(1)
+    assert calls==["GET"]*3
+    with pytest.raises(DeltaError) as err:
+        api.place_order({"size":1})
+    assert not isinstance(err.value,DeltaReadUnavailable)
+    assert calls[-1]=="POST" and calls.count("POST")==1
+    api.session.request=lambda *a,**k:SimpleNamespace(status_code=401,text="denied")
+    with pytest.raises(DeltaError) as err:
+        api.position(1)
+    assert not isinstance(err.value,DeltaReadUnavailable)
+
+
+def test_demo_502_backoff_and_verified_automatic_resume(tmp_path):
+    b=Bot(config(tmp_path,trading=True));calls=[]
+    def offline():
+        calls.append("tick")
+        raise DeltaReadUnavailable("HTTP_502")
+    b.tick_once=offline
+    b.verify_api_recovery=lambda:None
+    assert [b.recoverable_poll() for _ in range(5)]==[3,6,12,24,24]
+    assert b.db.get("halted") is None
+    assert b.db.get("heartbeat")["entries_paused"] is True
+    assert b.db.get("heartbeat")["market_data_status"]=="degraded"
+    assert b.db.get("api_read_recovery")["failures"]==5
+    def verified():
+        calls.append("preflight")
+    def healthy():
+        calls.append("healthy")
+        assert b.db.get("api_read_recovery")
+    b.verify_api_recovery=verified
+    b.tick_once=healthy
+    assert b.recoverable_poll()==3
+    assert calls[-2:]==["preflight","healthy"]
+    assert b.db.get("api_read_recovery") is None
+    assert b.db.get("halted") is None
+    b.db.close()
+
+
+@pytest.mark.parametrize("key",["pending","exit_pending","halted"])
+def test_outage_with_unresolved_execution_is_not_auto_recovered(tmp_path,key):
+    b=Bot(config(tmp_path,trading=True))
+    b.db.set(key,{"unsafe":True})
+    b.tick_once=lambda:(_ for _ in ()).throw(DeltaReadUnavailable("HTTP_502"))
+    with pytest.raises(DeltaReadUnavailable):
+        b.recoverable_poll()
+    assert b.db.get("api_read_recovery") is None
+    b.db.close()
+
+
+def test_nontransient_or_unknown_write_never_auto_recovers(tmp_path):
+    b=Bot(config(tmp_path,trading=True))
+    for err in (DeltaError("HTTP 502 unknown POST result"),
+                DeltaError("HTTP 401 denied"), ValueError("malformed position")):
+        def fail():raise err
+        b.tick_once=fail
+        with pytest.raises(type(err)):
+            b.recoverable_poll()
+        assert b.db.get("api_read_recovery") is None
+    b.db.close()
+
+
+def recovery_bot(tmp_path):
+    b=Bot(config(tmp_path,trading=True))
+    b.pid=27;b.tick=.05
+    b.verify_dedicated_account=lambda:None
+    b.public_snapshot=lambda:(1700,1700)
+    b.demo_execution_snapshot=lambda:(1700,1700)
+    b.wallet_check=lambda:100
+    b.exchange_position=lambda:{"size":0}
+    b.matching_orders=lambda:[]
+    return b
+
+
+def test_recovery_preflight_flat_and_native_stop_exact_match(tmp_path):
+    b=recovery_bot(tmp_path)
+    b.verify_api_recovery()
+    assert b.db.get("fills_last_poll")==0
+    active={"size":-10,"side":"sell","stop":1710.,"stop_id":22}
+    b.db.set("active",active)
+    b.exchange_position=lambda:{"size":-10}
+    b.matching_orders=lambda:[dict(id=22,product_id=27,side="buy",
+        size=10,stop_order_type="stop_loss_order",stop_trigger_method="mark_price",
+        reduce_only=True,stop_price="1710")]
+    b.verify_api_recovery()
+    assert b.db.get("active")==active
+    assert b.db.get("halted") is None
+    b.db.close()
+
+
+@pytest.mark.parametrize("case",["foreign","orphan","missing_stop","wrong_stop"])
+def test_recovery_preflight_unsafe_state_still_halts(tmp_path,case):
+    b=recovery_bot(tmp_path)
+    if case=="foreign":
+        b.exchange_position=lambda:{"size":3}
+    elif case=="orphan":
+        b.matching_orders=lambda:[{"id":123}]
+    else:
+        b.db.set("active",{"size":-10,"side":"sell","stop":1710.,"stop_id":22})
+        b.exchange_position=lambda:{"size":-10}
+        if case=="wrong_stop":
+            b.matching_orders=lambda:[dict(id=23,product_id=27,side="buy",
+                size=10,stop_order_type="stop_loss_order",stop_trigger_method="mark_price",
+                reduce_only=True,stop_price="1710")]
+    b.delta.place_order=lambda *_:pytest.fail("Recovery preflight cannot write orders")
+    with pytest.raises(RuntimeError,match="BOT HALTED"):
+        b.verify_api_recovery()
+    assert b.db.get("halted")
     b.db.close()

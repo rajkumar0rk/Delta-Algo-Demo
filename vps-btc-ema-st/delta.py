@@ -5,6 +5,16 @@ import requests
 
 class DeltaError(RuntimeError):pass
 
+
+class DeltaReadUnavailable(DeltaError):
+    """Only a known transient failure from a read-only GET, never a write."""
+    def __init__(self,reason):
+        self.reason=reason
+        super().__init__(reason)
+
+
+TRANSIENT_READ_CODES=frozenset((429,500,502,503,504))
+
 class Delta:
     def __init__(self,config):
         self.conf=config
@@ -15,25 +25,27 @@ class Delta:
         payload=json.dumps(body,ensure_ascii=False,separators=(",",":")) if body is not None else ""
         hdr={}
         if body is not None:hdr["Content-Type"]="application/json"
-        if auth:
-            if not (self.conf.key and self.conf.secret):
-                raise DeltaError("API credentials not configured")
-            stamp=str(int(time.time()))
-            signed=(method+stamp+path+query+payload).encode()
-            sig=hmac.new(self.conf.secret.encode(),signed,hashlib.sha256).hexdigest()
-            hdr.update({"api-key":self.conf.key,"timestamp":stamp,"signature":sig})
+        if auth and not (self.conf.key and self.conf.secret):
+            raise DeltaError("API credentials not configured")
         # Read-only GET requests may be repeated on transient HTTP/network
         # problems. A POST/PUT/DELETE may already have executed: NEVER retry it.
         attempts=3 if method=="GET" else 1
         for attempt in range(attempts):
+            # Sign each retry at its actual send time.
+            if auth:
+                stamp=str(int(time.time()))
+                signed=(method+stamp+path+query+payload).encode()
+                sig=hmac.new(self.conf.secret.encode(),signed,hashlib.sha256).hexdigest()
+                hdr.update({"api-key":self.conf.key,"timestamp":stamp,"signature":sig})
             try:
                 r=self.session.request(method,self.conf.base_url+path+query,
                      data=payload or None,headers=hdr,timeout=(3,12))
                 if r.status_code>=400:
-                    if (method=="GET" and r.status_code in (429,500,502,503,504)
-                            and attempt+1<attempts):
-                        time.sleep(.25*(attempt+1))
-                        continue
+                    if method=="GET" and r.status_code in TRANSIENT_READ_CODES:
+                        if attempt+1<attempts:
+                            time.sleep(.25*2**attempt)
+                            continue
+                        raise DeltaReadUnavailable("HTTP_"+str(r.status_code))
                     raise DeltaError("HTTP "+str(r.status_code)+" "+r.text[:320])
                 data=r.json()
                 if not isinstance(data,dict):
@@ -41,10 +53,15 @@ class Delta:
                 if data.get("success") is not True:
                     raise DeltaError("API rejected request: "+str(data.get("error",data))[:320])
                 return data if envelope else data.get("result",data)
+            except (requests.Timeout,requests.ConnectionError) as e:
+                # TLS/certificate errors are not an ordinary network outage.
+                if method=="GET" and not isinstance(e,requests.exceptions.SSLError):
+                    if attempt+1<attempts:
+                        time.sleep(.25*2**attempt)
+                        continue
+                    raise DeltaReadUnavailable("DEMO_READ_TIMEOUT_OR_NETWORK") from e
+                raise DeltaError("Transport outcome unclear: "+str(e)) from e
             except requests.RequestException as e:
-                if method=="GET" and attempt+1<attempts:
-                    time.sleep(.25*(attempt+1))
-                    continue
                 raise DeltaError("Transport outcome unclear: "+str(e)) from e
         raise DeltaError("Read-only API request failed after bounded retries")
     def product(self,symbol="BTCUSD"):

@@ -6,7 +6,7 @@ Real exchange fills, funding, latency and mark-based liquidation differ from OHL
 import fcntl,math,os,time,uuid
 from datetime import datetime,timezone
 from pathlib import Path
-from delta import Delta,DeltaError
+from delta import Delta,DeltaError,DeltaReadUnavailable
 from public_market import PublicMarket, MarketDataError, validate_underlying, category
 from store import Store
 from audit import sync_fills,summarize_fills
@@ -37,6 +37,18 @@ def position_size(payload):
         if len(payload)==1 and isinstance(payload[0],dict):
             return position_size(payload[0])
     raise ValueError("Unexpected position schema")
+
+def transient_read_reason(exc):
+    """Strict allowlist: no string matching of write errors or logic failures."""
+    if isinstance(exc,DeltaReadUnavailable):
+        return exc.reason
+    if isinstance(exc,MarketDataError) and exc.reason in (
+            "PUBLIC_HTTP_429","PUBLIC_HTTP_500","PUBLIC_HTTP_502",
+            "PUBLIC_HTTP_503","PUBLIC_HTTP_504","PUBLIC_TIMEOUT_OR_NETWORK",
+            "TICKER_STALE","CANDLE_MISSING"):
+        return exc.reason
+    return None
+
 
 def wallet_equity(payload):
     # Check reported USD wallet balance, not hypothetical P&L.
@@ -806,6 +818,11 @@ class Bot:
         self.db.set("latest_signal",s or {"bar_ts":bar_ts,"side":"none"})
         if s:self.emit("INFO","signal",**s)
         if not s or not self.cfg.trading or self.is_halted():return
+        # Do not catch up missed entry signals during the recovery tick.
+        # Existing-position exits above remain eligible after verification.
+        if self.db.get("api_read_recovery"):
+            self.emit("INFO","skip",reason="api_recovery_entry_guard")
+            return
         if self.db.get("active") or self.db.get("pending") or self.db.get("exit_pending"):
             self.emit("INFO","skip",reason="already_busy")
             return
@@ -880,6 +897,78 @@ class Bot:
                   stop=stop,atr_stop=strategy_atr_stop,
                   preliq_enabled=getattr(self.cfg,"preliq_enabled",True),
                   notional=price*contracts*self.value)
+
+    def verify_api_recovery(self):
+        """Read-only preflight before the first post-outage trading tick.
+
+        Refuse foreign exposure, pending intents and unverified native stops.
+        A stop may have filled while offline; a flat clean exchange is safe
+        to reconcile without attributing the exit to an unobserved order.
+        """
+        if self.is_halted() or self.db.unresolved() or any(
+                self.db.get(k) for k in ("pending","exit_pending")):
+            self.halt("API recovery blocked by unresolved execution state")
+        self.verify_dedicated_account()
+        self.public_snapshot()
+        self.demo_execution_snapshot()
+        active=self.db.get("active")
+        size=position_size(self.exchange_position())
+        orders=self.matching_orders()
+        if size==0:
+            if orders:
+                self.halt("API recovery found orders on flat instrument")
+        else:
+            if not active or size!=active["size"] or not active.get("stop_id"):
+                self.halt("API recovery found unverified position ownership")
+            if len(orders)!=1 or self.verified_amendment_status(
+                    active,float(active["stop"]),float(active["stop"]))!="target":
+                self.halt("API recovery cannot verify original native stop")
+        self.wallet_check()
+        # Require successful authenticated fill/equity reads on recovery,
+        # not only a fresh public quote. No historical entry replay.
+        self.db.set("fills_last_poll",0)
+
+    def recoverable_poll(self):
+        """One Demo tick, with bounded backoff on known read outages only."""
+        recovering=bool(self.db.get("api_read_recovery"))
+        try:
+            if recovering:
+                self.verify_api_recovery()
+            self.tick_once()
+            if self.is_halted():
+                raise RuntimeError("Trading halted during poll")
+            if recovering:
+                self.db.set("api_read_recovery",None)
+                self.emit("INFO","api_read_recovered")
+            return self.cfg.poll
+        except Exception as exc:
+            reason=transient_read_reason(exc)
+            # An uncertain write or pending entry/exit is NOT a read outage.
+            # Only the explicitly authorized Demo bots may auto-recover.
+            if (self.cfg.mode!="demo" or not reason or self.is_halted() or
+                    self.db.unresolved() or any(self.db.get(k) for k in
+                                                ("pending","exit_pending"))):
+                raise
+            prior=self.db.get("api_read_recovery") or {}
+            failures=int(prior.get("failures",0))+1
+            delay=min(24,max(3,float(self.cfg.poll))*2**min(failures-1,3))
+            now=time.time()
+            self.db.set("api_read_recovery",{
+                "since":prior.get("since",now),"last_failure":now,
+                "reason":reason,"failures":failures,"retry_delay_s":delay})
+            # Retain native stops, never pretend stale proof is fresh, and
+            # do not perform any order mutation in this exception path.
+            self.db.set("heartbeat",{"now":now,"mode":self.cfg.mode,
+                "trading_enabled":False,"halted":None,
+                "market_data_source":"india_production_public",
+                "execution_source":"delta_demo","market_data_status":"degraded",
+                "last_error_category":reason,"entries_paused":True,
+                "active":self.db.get("active"),"asset":self.cfg.asset,
+                "market":self.cfg.market,"symbol":self.cfg.symbol})
+            if not prior or failures in (2,4,8) or failures%16==0:
+                self.emit("WARN","api_read_degraded",category=reason,
+                          count=failures)
+            return delay
 
     def tick_once(self):
         # Public production observations drive the STRATEGY, not DEMO quotes.
@@ -990,7 +1079,12 @@ class Bot:
             self.db.set("processed_bar",None)
         self.configure_product()
         while True:
-            try:self.tick_once()
+            delay=self.cfg.poll
+            try:
+                if self.cfg.trading and self.cfg.mode=="demo":
+                    delay=self.recoverable_poll()
+                else:
+                    self.tick_once()
             except KeyboardInterrupt:raise
             except Exception as ex:
                 kind=category(ex)
@@ -1013,4 +1107,4 @@ class Bot:
                     "asset":self.cfg.asset,"market":self.cfg.market,
                     "paper":True,"active":self.db.get("paper_position")})
                 self.db.set("paper_equity_bid_estimate",None)
-            time.sleep(self.cfg.poll)
+            time.sleep(delay)

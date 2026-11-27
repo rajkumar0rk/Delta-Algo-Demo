@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Controlled BTC and ETH Demo 1H ONLY runtime upgrade for V4 journal assurance.
+# Controlled BTC and ETH Demo 1H ONLY runtime upgrade for V4 journal assurance and transient read recovery.
 # No restart with open position, native stop, order or unresolved intent.
 # Trading is still Demo only. Never touch six paper bots or shared current.
 set -Eeuo pipefail
