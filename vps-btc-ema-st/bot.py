@@ -4,7 +4,7 @@ This is a forward-testing reference app, NOT audited production execution.
 Real exchange fills, funding, latency and mark-based liquidation differ from OHLC replay.
 """
 import fcntl,math,os,time,uuid,threading
-from execution_runtime import DemoMarkFeed, ReadJobs
+from execution_runtime import DemoMarkFeed, ReadJobs, trailing_step
 from datetime import datetime,timezone
 from pathlib import Path
 from delta import Delta,DeltaError,DeltaReadUnavailable
@@ -661,17 +661,49 @@ class Bot:
 
         best=float(active["best"])
         activation,distance=trailing_points(self.cfg.asset,entry,profile=self.strategy_profile)
-        if (mark-entry)*side>=activation and not active["trail_active"]:
-            active["trail_active"]=True
-            self.emit("INFO","trailing_activated",entry_oid=active.get("entry_oid"),
-                      mark=mark,entry=entry,activation=activation,distance=distance,
-                      side=active["side"],old_stop=stop)
-        if active["trail_active"]:
-            best=max(best,mark) if side==1 else min(best,mark)
-            candidate=quantize_stop(best-side*distance,self.tick,active["side"])
-            desired=max(desired,candidate) if side==1 else min(desired,candidate)
+        observations=[]
+        stamp=getattr(self,"_runtime_mark_stamp",None)
+        feed=getattr(self,"_mark_feed",None)
+        if stamp is not None and feed and hasattr(feed,"samples_between"):
+            cursor=max(float(active.get("entry_time",stamp)),
+                       float(active.get("trail_seen_at",0)))
+            observations,lost=feed.samples_between(cursor,stamp)
+            if lost:
+                self.emit("WARN","execution_mark_buffer_gap",entry_oid=active.get("entry_oid"))
+        if not observations or observations[-1][1]!=stamp:
+            observations.append((mark,stamp))
+        historical_trigger=None
+        activated=active["trail_active"]
+        activation_event=None
+        old_best=best
+        for observed,observed_at in observations:
+            was_active=activated
+            best,activated,candidate=trailing_step(
+                side,entry,best,activated,observed,activation,distance,self.tick)
+            if activated and not was_active:
+                activation_event={"mark":observed,"observed_at":observed_at}
+            if candidate is not None:
+                desired=max(desired,candidate) if side==1 else min(desired,candidate)
+                # An actually observed intermediate pullback is evidence, not
+                # an OHLC-inferred crossing. Act only after native ownership
+                # verification below, even if the current mark has rebounded.
+                if (observed_at is not None and observed_at!=stamp and
+                        stop_crossed(active["side"],observed,candidate) and
+                        historical_trigger is None):
+                    historical_trigger={"mark":observed,"observed_at":observed_at,
+                                        "target_stop":candidate}
+        active["trail_active"]=activated
         active["best"]=best
+        if stamp is not None:
+            active["trail_seen_at"]=max(stamp,float(active.get("trail_seen_at",0)))
         self.db.set("active",active)
+        if activation_event:
+            self.emit("INFO","trailing_activated",entry_oid=active.get("entry_oid"),
+                      entry=entry,activation=activation,distance=distance,
+                      side=active["side"],old_stop=stop,**activation_event)
+        if best!=old_best:
+            self.emit("INFO","trailing_best_updated",entry_oid=active.get("entry_oid"),
+                      previous_best=old_best,best_mark=best,target_stop=desired)
 
         if not math.isfinite(desired) or desired<=0:
             self.emergency_close(active,"invalid_computed_native_stop")
@@ -690,6 +722,11 @@ class Bot:
                 self.strategy_close(active,"trailing_stop_reached_before_amendment")
             return
 
+        if historical_trigger:
+            self.emit("INFO","buffered_trailing_trigger",entry_oid=active.get("entry_oid"),
+                      **historical_trigger)
+            self.strategy_close(active,"observed_trailing_crossing_during_execution_delay")
+            return
         should_move=(desired>stop+self.tick/2 if side==1 else desired<stop-self.tick/2)
         if not should_move:return
         if (not critical_preliq_move and
@@ -1023,6 +1060,7 @@ class Bot:
         """Risk first; production and audit reads cannot block its owner."""
         now=time.time()
         mark=None
+        self._runtime_mark_stamp=None
         sample=self._mark_feed.latest()
         source="websocket" if sample else "rest_fallback"
         previous=getattr(self,"_runtime_feed_source",None)
@@ -1035,10 +1073,12 @@ class Bot:
         if any(self.db.get(k) for k in ("active","pending","exit_pending")):
             if sample:
                 mark,stamp=sample
+                self._runtime_mark_stamp=stamp
                 self.db.set("execution_ticker",{"last":None,"mark":mark,
                     "ts":stamp,"source":"delta_demo_execution","transport":"websocket"})
             else:
                 _,mark=self.demo_execution_snapshot()
+                self._runtime_mark_stamp=(self.db.get("execution_ticker") or {}).get("ts")
         # Flat reconciliation never uses mark for a stop decision.
         self.reconcile(mark)
         if self.is_halted():
