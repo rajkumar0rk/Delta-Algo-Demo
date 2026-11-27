@@ -1,7 +1,7 @@
 name: BTC 1h Demo exchange weekly results read-only
 on:
   push:
-    branches: ['audit/btc-1h-weekly-20261127']
+    branches: ['audit/btc-1h-weekly-fixed-20261127']
     paths:
       - .github/workflows/audit-btc1h-weekly-20261127.yml
 permissions:
@@ -24,6 +24,8 @@ jobs:
           set -Eeuo pipefail
           umask 077
           bash -n deploy/audit_btc1h_weekly_20261127.sh
+          sed -n "/^python3 - <<\x27PY\x27$/,/^PY$/p" deploy/audit_btc1h_weekly_20261127.sh | sed '1d;$d' > "$RUNNER_TEMP/audit_check.py"
+          python3 -m py_compile "$RUNNER_TEMP/audit_check.py"
           for val in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS"; do
             [[ -n "$val" ]] || { echo "VPS connection unavailable"; exit 2; }
           done
