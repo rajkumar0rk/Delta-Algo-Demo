@@ -1,0 +1,102 @@
+name: ETH emergency close exchange evidence (read only)
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/verify-eth-emergency-exit.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+# Serialize with dashboard deployment to preserve dashboard's eight-PID guard.
+concurrency:
+  group: delta-algo-demo-vps
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify exact ETH order and position via authenticated Demo GETs
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          for val in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS"; do
+            [[ -n "$val" ]] || { echo "VPS connection unavailable"; exit 2; }
+          done
+          port="${VPS_PORT:-22}"
+          [[ "$port" =~ ^[0-9]+$ ]] || exit 2
+          [[ "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ ]] || exit 2
+          key="$RUNNER_TEMP/v4_demo_upgrade_key"
+          known="$RUNNER_TEMP/v4_demo_upgrade_hosts"
+          printf '%s\n' "$VPS_SSH_KEY" > "$key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$known"
+          chmod 600 "$key" "$known"
+          trap 'rm -f "$key" "$known"' EXIT
+          opts=(-i "$key" -p "$port" -o StrictHostKeyChecking=yes
+            -o "UserKnownHostsFile=$known" -o IdentitiesOnly=yes
+            -o BatchMode=yes -o ConnectTimeout=15)
+          host="$VPS_USER@$VPS_HOST"
+          ssh "${opts[@]}" "$host" 'bash -s' <<'REMOTE'
+          set -Eeuo pipefail
+          export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          ROOT="$HOME/delta-algo-demo"
+          UNIT=delta-algo-demo@ETH_futures.service
+          STAGE="$(systemctl --user show "$UNIT" -p WorkingDirectory --value)"
+          [[ "$STAGE" == "$ROOT/shared/operations-v4/"* ]]
+          cd "$STAGE"
+          "$ROOT/current/vps-btc-ema-st/.venv/bin/python" - "$ROOT" <<'PY'
+          import sqlite3,json,sys,time
+          from pathlib import Path
+          from dotenv import dotenv_values
+          from delta import Delta
+          from bot import position_size,result_list
+          from types import SimpleNamespace
+          root=Path(sys.argv[1]);env=dotenv_values(root/"shared/.env")
+          lane=dotenv_values(root/"shared/lane-env/ETH_futures.env")
+          assert lane["MODE"]=="demo" and lane["ASSET"]=="ETH"
+          p=root/"shared/state/demo/ETH_futures_exchange/bot.sqlite3"
+          with sqlite3.connect(f"file:{p}?mode=ro",uri=True,timeout=5) as db:
+              def get(k):
+                  x=db.execute("SELECT value FROM kv WHERE key=?",(k,)).fetchone()
+                  return json.loads(x[0]) if x else None
+              active=get("active");ex=get("exit_pending");halt=get("halted");bound=get("strategy_exchange_account_id")
+              print("ETH_HALT",halt)
+              print("ETH_ACTIVE",json.dumps({k:active.get(k) for k in ("side","size","entry","stop","initial_stop","strategy_atr_stop","preliq_stop","modeled_account_threshold","entry_time","stop_id","trail_active")} if active else None))
+              print("ETH_EXIT_PENDING",json.dumps(ex))
+              print("ETH_RISK",json.dumps(get("liquidation_risk")))
+              print("ETH_EXECUTION_TICKER",json.dumps(get("execution_ticker")))
+              recent=db.execute("SELECT client_id,status,payload_json FROM intents WHERE action='reduce_only_close' ORDER BY created_at DESC LIMIT 1").fetchone()
+              assert recent,"missing closing intent"
+              cid,status,payload=recent
+              print("ETH_EXIT_INTENT",status,json.dumps({k:v for k,v in json.loads(payload).items() if k in ("product_id","side","size","reduce_only","order_type")}))
+          api=Delta(SimpleNamespace(base_url="https://cdn-ind.testnet.deltaex.org",key=env["DELTA_DEMO_API_KEY"],secret=env["DELTA_DEMO_API_SECRET"]))
+          ident=api.account_identity();assert str(ident["user_id"])==str(bound) and ident["margin_mode"]=="portfolio"
+          product=api.product("ETHUSD");assert product["symbol"]=="ETHUSD"
+          pid=int(product["id"]);pos=api.position(pid);orders=result_list(api.open_orders(pid))
+          print("ETH_EXCHANGE_POSITION",position_size(pos))
+          print("ETH_OPEN_ORDERS",len(orders))
+          print("ETH_CONTRACT_VALUE",product.get("contract_value"))
+          order=api.order_by_client_id(cid)
+          print("ETH_CLOSE_ORDER",json.dumps({k:order.get(k) for k in ("id","state","side","size","unfilled_size","average_fill_price","product_id","reduce_only","order_type")}))
+          begin=int((ex["time"]-120)*1e6)
+          page=api.fills_page(pid,begin)
+          rows=page.get("result")
+          assert isinstance(rows,list)
+          matched=[x for x in rows if str(x.get("order_id"))==str(order.get("id"))]
+          print("ETH_FILL_EVIDENCE",json.dumps([ {k:x.get(k) for k in ("order_id","size","side","price","fill_type","created_at","product_id")} for x in matched]))
+          print("ETH_RECENT_FILL_TYPES",json.dumps([x.get("fill_type") for x in rows]))
+          print("ETH_EXCHANGE_READONLY_COMPLETE")
+          PY
+          REMOTE
