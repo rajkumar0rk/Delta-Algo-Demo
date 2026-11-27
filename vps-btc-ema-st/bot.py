@@ -828,8 +828,11 @@ class Bot:
         if not s or not self.cfg.trading or self.is_halted():return
         # Do not catch up missed entry signals during the recovery tick.
         # Existing-position exits above remain eligible after verification.
-        if self.db.get("api_read_recovery") or getattr(self,"_runtime_entry_guard",False):
-            self.emit("INFO","skip",reason="api_recovery_or_async_read_entry_guard")
+        if self.db.get("api_read_recovery"):
+            self.emit("INFO","skip",reason="api_recovery_entry_guard")
+            return
+        if getattr(self,"_runtime_entry_guard",False):
+            self.emit("INFO","skip",reason="async_read_entry_guard")
             return
         if self.db.get("active") or self.db.get("pending") or self.db.get("exit_pending"):
             self.emit("INFO","skip",reason="already_busy")
@@ -1212,7 +1215,6 @@ class Bot:
             self._read_jobs=ReadJobs()
             self._runtime_audit_ok=False
             self._mark_feed.start()
-        previous_start=None
         try:
             self.run_loop()
         finally:
