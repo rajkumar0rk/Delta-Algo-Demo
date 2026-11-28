@@ -63,9 +63,14 @@ ETH_RSI_LANES=(
     Lane("eth_rsi14_chandelier","ETH","futures","15M","futures_paper","eth_rsi14_chandelier","ETH · RSI14 B · Chandelier"),
     Lane("eth_rsi14_continuation","ETH","futures","15M","futures_paper","eth_rsi14_continuation","ETH · RSI14 C · Continuation"),
 )
-RSI_LANES=(RSI_LANE,)+ETH_RSI_LANES
+BTC_RSI_LANES=(
+    Lane("btc_rsi14_fixed_trailing","BTC","futures","15M","futures_paper","btc_rsi14_fixed_trailing","BTC · RSI14 A · Fixed trailing"),
+    Lane("btc_rsi14_chandelier","BTC","futures","15M","futures_paper","btc_rsi14_chandelier","BTC · RSI14 B · Chandelier"),
+)
+RSI_LANES=(RSI_LANE,)+BTC_RSI_LANES+ETH_RSI_LANES
 RSI_BY_STATE={l.state_name:l for l in RSI_LANES}
 ETH_VARIANTS={l.id:v for l,v in zip(ETH_RSI_LANES,"ABC")}
+BTC_VARIANTS={l.id:v for l,v in zip(BTC_RSI_LANES,"AB")}
 if os.environ.get('DELTA_FUTURES_ONLY')=='1':
     LANES=tuple(l for l in LANES if l.market=='futures')+RSI_LANES
 BY_ID={l.id:l for l in LANES}
@@ -143,7 +148,7 @@ def _rsi_readonly_db(directory):
     lane=RSI_BY_STATE[directory.name]
     asset=lane.asset
     eth=asset=="ETH"
-    variant=ETH_VARIANTS.get(lane.id)
+    variant=ETH_VARIANTS.get(lane.id) or BTC_VARIANTS.get(lane.id)
     quantity_key="quantity_eth" if eth else "quantity_btc"
     path=directory/"version_c.sqlite3"
     if not path.is_file():return None
@@ -164,6 +169,8 @@ def _rsi_readonly_db(directory):
             raise ValueError("Version C paper account settings mismatch")
         if eth and account and (state.get("eth_variant")!=variant or cfg.get("variant")!=variant or cfg.get("asset")!="ETH"):
             raise ValueError("ETH strategy journal identity mismatch")
+        if lane in BTC_RSI_LANES and account and (state.get("btc_variant")!=variant or cfg.get("variant")!=variant or cfg.get("asset")!="BTC"):
+            raise ValueError("BTC strategy journal identity mismatch")
         def stamp(t):
             return datetime.fromtimestamp(float(t),timezone.utc).isoformat() if t is not None else None
         pos=state.get("position")
@@ -172,7 +179,7 @@ def _rsi_readonly_db(directory):
                      entry_time=pos.get("entry_at"),initial_stop=pos["entry"]-pos["side"]*pos.get("initial_distance",1000),
                      margin_usd=pos.get("initial_margin_usd"),trail_active=pos.get("trail_active"),
                      activation_points=pos.get("trail_activation",3000),trailing_distance_points=(3*state["current_atr"] if variant=="B" and state.get("current_atr") else pos.get("trail_distance",1000)),
-                     strategy_profile=lane.id if eth else "rsi14_momentum_retest_c")
+                     strategy_profile=lane.id if lane!=RSI_LANE else "rsi14_momentum_retest_c")
         setup=state.get("setup") or state.get("pending_entry")
         signal=dict(side="buy" if setup["side"]==1 else "sell",bar_ts=setup["signal"],
                     reason=setup.get("phase"),signal_close=setup.get("level")) if setup else None
@@ -266,7 +273,7 @@ def _config(lane):
     if lane in RSI_LANES:
         eth=lane.asset=="ETH"
         return {"MODE":"demo","ASSET":lane.asset,"MARKET":"futures","TRADING_ENABLED":False,
-                "FUTURES_PAPER_ENABLED":True,"FUTURES_STRATEGY_PROFILE":lane.id if eth else "rsi14_momentum_retest_c",
+                "FUTURES_PAPER_ENABLED":True,"FUTURES_STRATEGY_PROFILE":lane.id if lane!=RSI_LANE else "rsi14_momentum_retest_c",
                 "MARGIN_MODE":"isolated","PORTFOLIO_BUDGET_USD":100,"LEVERAGE":10,
                 "FIXED_LOTS":5,("QUANTITY_ETH" if eth else "QUANTITY_BTC"):(.05 if eth else .005),"AUTO_MARGIN_TOPUP":False,
                 "COMPOUNDING":False},STATE_ROOT/lane.state_name,None
@@ -314,7 +321,7 @@ def _config(lane):
 
 def _read_lane(lane,units,now):
     cfg,directory,config_error=_config(lane)
-    service="delta-algo-demo-rsi14-version-c.service" if lane.id==RSI_LANE.id else ("delta-algo-demo-"+lane.id+".service" if lane in ETH_RSI_LANES else "delta-algo-demo@"+lane.id+".service")
+    service="delta-algo-demo-rsi14-version-c.service" if lane.id==RSI_LANE.id else ("delta-algo-demo-"+lane.id+".service" if lane in ETH_RSI_LANES+BTC_RSI_LANES else "delta-algo-demo@"+lane.id+".service")
     sysd=units.get(service)
     state=sysd["active"] if sysd else "unknown"
     result=dict(

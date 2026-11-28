@@ -119,9 +119,9 @@ function v3LogicPanel(){
  if(s.profile?.startsWith("eth_rsi14_")){
   v3Tag(left,"p","Completed 15M RSI14 crosses 80/20; first opposite candle with depth ≥25%. Completed 1M breakout and first reclaim retest, both on correct side of completed 1H EMA50. RSI remains on favorable side of 50; next 1M open.");
   v3Tag(right,"p","4 entry ATR SL; fee protection at 3 entry ATR; trailing activation at 12 entry ATR. "+(s.profile==="eth_rsi14_chandelier"?"3 current ATR distance, never loosens.":"4 entry ATR distance.")+(s.profile==="eth_rsi14_continuation"?" Continuation failure exit after trailing activation.":"")+" Fixed five lots, 10× isolated, paper only.");
- }else if(s.profile==="rsi14_momentum_retest_c"){
+ }else if(s.profile==="rsi14_momentum_retest_c"||s.profile?.startsWith("btc_rsi14_")){
   v3Tag(left,"p","Completed 15M RSI14 crosses 80/20; first opposite candle with depth ≥25%. Completed 1M breakout and first reclaim retest, both on correct side of completed 1H EMA50. RSI remains on favorable side of 50; next 1M open.");
-  v3Tag(right,"p","1,000-point SL; fee protection at 750; trailing 3,000/1,000. After activation, continuation exit on completed 15M close beyond prior candle extreme. Fixed five lots, 10× isolated, paper only.");
+  v3Tag(right,"p","1,000-point SL; fee protection at 750; trailing activation at 3,000; "+(s.profile==="btc_rsi14_chandelier"?"3 × current completed 15M Wilder ATR distance, never loosens.":"1,000-point distance.")+(s.profile==="rsi14_momentum_retest_c"?" After activation, continuation exit on completed 15M close beyond prior candle extreme.":" No continuation exit.")+" Fixed five lots, 10× isolated, paper only.");
  }else if(s.mode==="futures_order"||s.execution==="futures_order"){
   v3Tag(left,"p","1H EMA20 pullback in the direction of Supertrend (ATR 10, multiplier 3).");
   v3Tag(left,"p","Long: bullish Supertrend (current and prior candle); EMA20 touched; candle closes above EMA20.");
