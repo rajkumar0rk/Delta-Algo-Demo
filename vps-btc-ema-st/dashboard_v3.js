@@ -116,7 +116,10 @@ function v3LogicPanel(){
  const left=v3Tag(grid,"div"),right=v3Tag(grid,"div");
  v3Tag(left,"h4","Entry conditions / profile");
  v3Tag(right,"h4","Exit and current journal");
- if(s.mode==="futures_order"||s.execution==="futures_order"){
+ if(s.profile==="rsi14_momentum_retest_c"){
+  v3Tag(left,"p","Completed 15M RSI14 crosses 80/20; first opposite candle with depth ≥25%. Completed 1M breakout and first reclaim retest, both on correct side of completed 1H EMA50. RSI remains on favorable side of 50; next 1M open.");
+  v3Tag(right,"p","1,000-point SL; fee protection at 750; trailing 3,000/1,000. After activation, continuation exit on completed 15M close beyond prior candle extreme. Fixed five lots, 10× isolated, paper only.");
+ }else if(s.mode==="futures_order"||s.execution==="futures_order"){
   v3Tag(left,"p","1H EMA20 pullback in the direction of Supertrend (ATR 10, multiplier 3).");
   v3Tag(left,"p","Long: bullish Supertrend (current and prior candle); EMA20 touched; candle closes above EMA20.");
   v3Tag(left,"p","Short: bearish Supertrend (current and prior candle); EMA20 touched; candle closes below EMA20.");
@@ -495,7 +498,12 @@ function v3UpdateStatus(){
 function v3AfterRender(){
  if(!model)return;
  const select=v3Get("v3-incident-lane");
- if(select){for(const option of [...select.options])if(option.value.includes("_options")&&!model.lanes.some(l=>l.id===option.value))option.remove();}
+ if(select){
+  for(const option of [...select.options])if(option.value!=="all"&&option.value!==""&&!model.lanes.some(l=>l.id===option.value))option.remove();
+  for(const l of model.lanes)if(![...select.options].some(o=>o.value===l.id)){
+   const o=document.createElement("option");o.value=l.id;o.textContent=l.label;select.append(o);
+  }
+ }
  v3UpdateStatus();
  if(view==="overview"){v3AlertBanner();v3PositionMonitor();v3FilterOverview()}
  if(view==="strategies")v3LogicPanel();

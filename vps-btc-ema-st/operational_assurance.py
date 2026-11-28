@@ -89,7 +89,7 @@ def order_timeline(conn,limit=100):
             "signal","entry_confirmed","order_ack","reconciled_order",
             "strategy_close_sent","position_flat_detected","stop_tightened",
             "orphan_stop_cancelled","paper_futures_entry","paper_futures_exit",
-            "paper_option_buy","paper_option_sell",
+            "paper_option_buy","paper_option_sell","fee_protection_activated","stop_updated","retest_confirmed","continuation_signal","rsi_signal","trade_beyond_reorder_window",
             "exit_confirmed","entry_submitted","stop_verified",
         )):
             continue

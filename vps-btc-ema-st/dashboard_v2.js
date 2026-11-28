@@ -22,7 +22,7 @@ function setView(name){
  view=name;
  document.querySelectorAll(".view").forEach(s=>s.hidden=s.id!=="view-"+name);
  document.querySelectorAll("[data-nav]").forEach(b=>b.classList.toggle("active",b.dataset.nav===name));
- const titles={overview:["Every strategy. One live view.","Nine independent services · Real Demo orders separated from paper estimates"],strategies:["Individual strategy details","Every setting, position, signal, and fee source"],ledger:["Trades, fills & events","Separate journal history per strategy"],performance:["Performance by strategy","Monthly paper P&L and costs, without double counting"],health:["Operational health & safety","Fresh heartbeats, process state and shared-account risks"],compare:["Compare strategy performance","Closed-trade metrics without mixing Demo exchange and paper accounts"],incidents:["Incident center","Current bot health and historical warning/error timeline"],assurance:["Execution assurance","Authenticated stop evidence, market quality, order timeline and reconciliation gaps"]};
+ const titles={overview:["Every strategy. One live view.","Independent futures services · Demo orders separated from paper estimates"],strategies:["Individual strategy details","Every setting, position, signal, and fee source"],ledger:["Trades, fills & events","Separate journal history per strategy"],performance:["Performance by strategy","Monthly paper P&L and costs, without double counting"],health:["Operational health & safety","Fresh heartbeats, process state and shared-account risks"],compare:["Compare strategy performance","Closed-trade metrics without mixing Demo exchange and paper accounts"],incidents:["Incident center","Current bot health and historical warning/error timeline"],assurance:["Execution assurance","Authenticated stop evidence, market quality, order timeline and reconciliation gaps"]};
  $("page-title").textContent=titles[name][0];$("page-subtitle").textContent=titles[name][1];
  if(name==="ledger")configureHistoryKind();
  if(model)render();if(name==="ledger")loadHistory();
@@ -106,7 +106,20 @@ function renderDetails(){
  const config=clear("detail-config");
  appendTextRow(config,"Instrument",s.asset+"USD");
  appendTextRow(config,"Strategy timeframe",s.timeframe+" · closed candles only");
- appendTextRow(config,"Execution",s.paper?"Quote-based PAPER":"Delta DEMO exchange orders");
+ appendTextRow(config,"Execution",s.profile==="rsi14_momentum_retest_c"?"Trade-stream PAPER":s.paper?"Quote-based PAPER":"Delta DEMO exchange orders");
+ if(s.profile==="rsi14_momentum_retest_c"){
+  appendTextRow(config,"Signal logic","RSI14 80/20 · first 25% pullback · 1M breakout/retest · completed 1H EMA50");
+  appendTextRow(config,"Initial stop","1,000 points");
+  appendTextRow(config,"Fee protection","750 points · fee-inclusive breakeven");
+  appendTextRow(config,"Trailing","3,000 activation · 1,000 distance");
+  appendTextRow(config,"Continuation exit","After trail activation · next 1M open");
+  appendTextRow(config,"Sizing","5 fixed lots (0.005 BTC) · 10× isolated");
+  appendTextRow(config,"Starting capital",money(s.config.PORTFOLIO_BUDGET_USD));
+  appendTextRow(config,"Reserved margin",money(s.paper_margin_used_usd));
+  appendTextRow(config,"Available reserve",money(s.paper_available_reserve_usd));
+  appendTextRow(config,"Top-up / compounding","Disabled / Disabled");
+  appendTextRow(config,"Trading days / TP","All days / none");
+ }else{
  appendTextRow(config,"Signal logic","EMA20 pullback · Supertrend (10,3)");
  appendTextRow(config,"Initial protective stop","2 × ATR(14)");
  appendTextRow(config,"Trailing (BTC)",s.timeframe==="1H"?"Activate 100 · distance 50":"Activate 150 · distance 50");
@@ -120,6 +133,7 @@ function renderDetails(){
   appendTextRow(config,"Target notional multiplier",number(s.config.LEVERAGE??100)+"× (not isolated guarantee)");
   appendTextRow(config,"Margin per trade input",money(s.config.MARGIN_PER_TRADE_USD??10));
   appendTextRow(config,"Preliq feature",s.config.PRELIQ_STOP_ENABLED===false?"Off":"On (exchange dependent)");
+ }
  }
  if(s.configuration_error)appendTextRow(config,"Config warning",s.configuration_error,"red");
  const m=clear("detail-market");
@@ -145,7 +159,7 @@ function renderDetails(){
  appendTextRow(costs,"GST",money(s.gst_usd,4));
  appendTextRow(costs,"Profit factor",s.paper?number(s.profit_factor,2):"Not derivable from fill count");
  appendTextRow(costs,"Drawdown",s.paper?percent(s.drawdown_pct):"Not available");
- appendTextRow(costs,"Open equity marked to bid",s.paper?money(s.paper_equity_bid_usd):"—");
+ appendTextRow(costs,s.profile==="rsi14_momentum_retest_c"?"Trade-price estimated equity":"Open equity marked to bid",s.paper?money(s.paper_equity_bid_usd):"—");
  appendTextRow(costs,"Last fill sync",timefmt(s.last_fill_synced_at));
  $("detail-note").textContent=s.stats_note||"This dashboard never sends trading commands.";
 }
@@ -269,7 +283,7 @@ async function refresh(){
   const response=await fetch("/api/dashboard",{cache:"no-store"});
   if(!response.ok)throw Error("Server returned "+response.status);
   const data=await response.json();
-  if(!Array.isArray(data.lanes)||data.lanes.length!==data.bot_services||![4,8].includes(data.bot_services))throw Error("Unexpected trading bot count");
+  if(!Array.isArray(data.lanes)||data.lanes.length!==data.bot_services||![5,8].includes(data.bot_services))throw Error("Unexpected trading bot count");
   const init=model===null;model=data;
   if(init)initSelectors();
   $("error").classList.remove("visible");

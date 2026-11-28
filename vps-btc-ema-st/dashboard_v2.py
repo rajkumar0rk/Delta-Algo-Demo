@@ -56,8 +56,10 @@ LANES=(
     Lane("BTC_options_1h","BTC","options","1H","options_paper","BTC_options_1h","BTC · Options 1H"),
     Lane("ETH_options_1h","ETH","options","1H","options_paper","ETH_options_1h","ETH · Options 1H"),
 )
+RSI_LANE=Lane("BTC_rsi14_version_c","BTC","futures","15M","futures_paper",
+              "BTC_rsi14_version_c_points","BTC · RSI14 Version C 15M")
 if os.environ.get('DELTA_FUTURES_ONLY')=='1':
-    LANES=tuple(l for l in LANES if l.market=='futures')
+    LANES=tuple(l for l in LANES if l.market=='futures')+(RSI_LANE,)
 BY_ID={l.id:l for l in LANES}
 SAFE_SETTINGS={
     "MODE","ASSET","MARKET","TRADING_ENABLED","FUTURES_PAPER_ENABLED",
@@ -116,12 +118,101 @@ def _only(data,allowed):
 
 def _readonly_db(directory):
     """Strict SQLite read-only URI: dashboard MUST NOT create/modify a journal."""
+    if directory.name==RSI_LANE.state_name:
+        return _rsi_readonly_db(directory)
     path=directory/"bot.sqlite3"
     if not path.is_file():return None
     conn=sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=0.5)
     conn.row_factory=sqlite3.Row
     conn.execute("PRAGMA query_only=ON")
     return conn
+
+def _rsi_readonly_db(directory):
+    """Normalize the independent RSI journal through connection-local views.
+    The source is opened mode=ro; TEMP data never alters the strategy database.
+    Only USD-account trades enter the ledger; legacy points-only rows excluded.
+    """
+    path=directory/"version_c.sqlite3"
+    if not path.is_file():return None
+    conn=sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=.5)
+    conn.row_factory=sqlite3.Row
+    try:
+        conn.execute("BEGIN")
+        row=conn.execute("SELECT payload FROM main.state WHERE id=1").fetchone()
+        state=json.loads(row[0]) if row else {}
+        row=conn.execute("SELECT payload FROM main.heartbeat WHERE id=1").fetchone()
+        heart=json.loads(row[0]) if row else {}
+        account=state.get("paper_account") or {}
+        cfg=account.get("config") or {}
+        if account and (cfg.get("starting_capital_usd")!=100 or cfg.get("contracts")!=5
+                        or cfg.get("leverage")!=10 or cfg.get("margin_mode")!="isolated"
+                        or cfg.get("quantity_btc")!=.005 or cfg.get("auto_margin_topup") is not False
+                        or cfg.get("compounding") is not False):
+            raise ValueError("Version C paper account settings mismatch")
+        def stamp(t):
+            return datetime.fromtimestamp(float(t),timezone.utc).isoformat() if t is not None else None
+        pos=state.get("position")
+        if pos:
+            pos=dict(pos,side="buy" if pos["side"]==1 else "sell",
+                     entry_time=pos.get("entry_at"),initial_stop=pos["entry"]-pos["side"]*1000,
+                     margin_usd=pos.get("initial_margin_usd"),trail_active=pos.get("trail_active"),
+                     activation_points=3000,trailing_distance_points=1000,
+                     strategy_profile="rsi14_momentum_retest_c")
+        setup=state.get("setup") or state.get("pending_entry")
+        signal=dict(side="buy" if setup["side"]==1 else "sell",bar_ts=setup["signal"],
+                    reason=setup.get("phase"),signal_close=setup.get("level")) if setup else None
+        conn.executescript("""
+            CREATE TEMP TABLE kv(key TEXT PRIMARY KEY,value TEXT);
+            CREATE TEMP VIEW events AS SELECT id,
+                strftime('%Y-%m-%dT%H:%M:%fZ',observed_at,'unixepoch') AS time_utc,
+                CASE WHEN kind IN ('feed_interrupted','indicator_warmup_failed','trade_beyond_reorder_window','market_data_gap') THEN 'WARN'
+                     ELSE 'INFO' END AS level,
+                CASE kind WHEN 'entry' THEN 'paper_futures_entry' WHEN 'trade_closed' THEN 'paper_futures_exit' ELSE kind END AS kind,
+                payload AS data_json FROM main.events;
+            CREATE TEMP VIEW paper_trades AS
+                SELECT id,strftime('%Y-%m-%dT%H:%M:%fZ',json_extract(payload,'$.exit_at'),'unixepoch') AS closed_at_utc,
+                json_extract(payload,'$.net_pnl_usd') AS net_pnl_usd,
+                (json_extract(payload,'$.entry_fee_gst_usd')+json_extract(payload,'$.exit_fee_gst_usd'))/1.18 AS commissions_usd,
+                (json_extract(payload,'$.entry_fee_gst_usd')+json_extract(payload,'$.exit_fee_gst_usd'))*0.18/1.18 AS gst_usd,
+                json_object('entry_time_utc',strftime('%Y-%m-%dT%H:%M:%fZ',json_extract(payload,'$.entry_at'),'unixepoch'),
+                    'closed_at_utc',strftime('%Y-%m-%dT%H:%M:%fZ',json_extract(payload,'$.exit_at'),'unixepoch'),
+                    'symbol','BTCUSD','asset','BTC','market','futures',
+                    'side',CASE json_extract(payload,'$.side') WHEN 1 THEN 'buy' ELSE 'sell' END,
+                    'contracts',json_extract(payload,'$.contracts'),'qty',json_extract(payload,'$.quantity_btc'),
+                    'entry_price',json_extract(payload,'$.entry'),'exit_price',json_extract(payload,'$.exit'),
+                    'gross_pnl_usd',json_extract(payload,'$.gross_pnl_usd'),
+                    'net_pnl_usd',json_extract(payload,'$.net_pnl_usd'),
+                    'commissions_usd',(json_extract(payload,'$.entry_fee_gst_usd')+json_extract(payload,'$.exit_fee_gst_usd'))/1.18,
+                    'gst_usd',(json_extract(payload,'$.entry_fee_gst_usd')+json_extract(payload,'$.exit_fee_gst_usd'))*0.18/1.18,
+                    'margin_usd',json_extract(payload,'$.initial_margin_usd'),
+                    'reason',json_extract(payload,'$.reason'),'market_data_source','india_production_public_trades') AS trade_json
+                FROM main.events WHERE kind='trade_closed' AND json_type(payload,'$.net_pnl_usd') IN ('real','integer');
+            CREATE TEMP TABLE intents(client_id TEXT,action TEXT,status TEXT,created_at INTEGER);
+        """)
+        totals=conn.execute("SELECT count(*),coalesce(sum(net_pnl_usd),0),"
+            "coalesce(sum(case when net_pnl_usd>0 then 1 else 0 end),0),"
+            "coalesce(sum(case when net_pnl_usd>0 then net_pnl_usd else 0 end),0),"
+            "coalesce(sum(case when net_pnl_usd<0 then -net_pnl_usd else 0 end),0) FROM paper_trades").fetchone()
+        n,net,winners,gain,loss=totals
+        if account and (n!=account["trades"] or not math.isclose(net,account["realized_net_usd"],abs_tol=1e-6)):
+            raise ValueError("Version C wallet and ledger disagree")
+        stats=dict(starting_balance_usd=100,closed_equity_usd=100+net,net_profit_usd=net,
+                   trades=n,winners=winners,profit_factor=gain/loss if loss else None,
+                   max_closed_equity_drawdown_pct=account.get("max_realized_drawdown_usd")) if account else {}
+        snapshot=heart.get("paper_account") or {}
+        # Heartbeat has an observed trade-based equity estimate, not a bid.
+        equity=snapshot.get("equity_usd") if time.time()-float(heart.get("now") or 0)<=30 else None
+        values={"heartbeat":heart,"paper_position":pos,"paper_wallet":account.get("wallet_usd"),
+                "paper_equity_bid_estimate":equity,"paper_stats":stats,"latest_signal":signal,
+                "last_market_bar":stamp(state.get("last_close")),"pending":state.get("pending_entry"),
+                "paper_exit_pending":state.get("pending_exit"),"rsi_account":account}
+        conn.executemany("INSERT INTO temp.kv VALUES(?,?)",[(k,json.dumps(v,allow_nan=False)) for k,v in values.items()])
+        conn.execute("PRAGMA query_only=ON")
+        return conn
+    except Exception:
+        conn.close()
+        raise
+
 
 def _get(conn,key):
     row=conn.execute("SELECT value FROM kv WHERE key=?",(key,)).fetchone()
@@ -153,6 +244,12 @@ def _systemd():
 
 def _config(lane):
     """Allowlist only public runtime settings; never return credentials."""
+    if lane.id==RSI_LANE.id:
+        return {"MODE":"demo","ASSET":"BTC","MARKET":"futures","TRADING_ENABLED":False,
+                "FUTURES_PAPER_ENABLED":True,"FUTURES_STRATEGY_PROFILE":"rsi14_momentum_retest_c",
+                "MARGIN_MODE":"isolated","PORTFOLIO_BUDGET_USD":100,"LEVERAGE":10,
+                "FIXED_LOTS":5,"QUANTITY_BTC":.005,"AUTO_MARGIN_TOPUP":False,
+                "COMPOUNDING":False},STATE_ROOT/lane.state_name,None
     file=ENV_ROOT/(lane.id+".env")
     data=dotenv_values(file) if file.is_file() else {}
     # .env values may include references, secrets, internal URLs. Only known
@@ -197,7 +294,7 @@ def _config(lane):
 
 def _read_lane(lane,units,now):
     cfg,directory,config_error=_config(lane)
-    service="delta-algo-demo@"+lane.id+".service"
+    service="delta-algo-demo-rsi14-version-c.service" if lane.id==RSI_LANE.id else "delta-algo-demo@"+lane.id+".service"
     sysd=units.get(service)
     state=sysd["active"] if sysd else "unknown"
     result=dict(
@@ -227,7 +324,7 @@ def _read_lane(lane,units,now):
         last_event=None,alerts_recent=0,last_fill_synced_at=None,
         monthly=[],stats_note=None)
     try:conn=_readonly_db(directory)
-    except (sqlite3.Error,OSError):
+    except (sqlite3.Error,OSError,ValueError,KeyError,TypeError,OverflowError):
         result["state"]="journal_error"
         return result
     if conn is None:
@@ -325,6 +422,17 @@ def _read_lane(lane,units,now):
                 "ROUND(SUM(gst_usd),4) AS gst "
                 "FROM paper_trades GROUP BY substr(closed_at_utc,1,7) ORDER BY month DESC LIMIT 24")
             result["stats_note"]="Forward quote-based paper fills; opening positions marked only when a fresh bid exists. Each paper wallet is independent; not actual exchange equity."
+        if lane.id==RSI_LANE.id:
+            result["fee_model"]="0.05% fee + 18% GST per side (0.059% effective); simulated traded prices"
+            result["stats_note"]="Version C fixed five-lot 10× isolated paper wallet. Trade-price equity estimate, not a bid or exchange fill. Funding and actual liquidation unverified; prior points-only records excluded."
+            result["paper_account"]=_clean(_get(conn,"rsi_account"))
+            snap=heart.get("paper_account") or {}
+            result["paper_margin_used_usd"]=snap.get("margin_used_usd")
+            result["paper_available_reserve_usd"]=snap.get("available_reserve_usd")
+            result["unrealized_gross_mark_estimate_usd"]=snap.get("unrealized_pnl_usd") if age is not None and 0<=age<=30 else None
+            result["execution_transport"]=heart.get("execution_transport")
+            result["reorder_window_s"]=heart.get("reorder_window_s")
+            result["max_emission_age_s"]=heart.get("max_emission_age_s")
         if result["halted"]:
             result["state"]="halted"
         elif config_error:
@@ -337,6 +445,8 @@ def _read_lane(lane,units,now):
             result["state"]="stale"
         elif state=="unknown":
             result["state"]="health_unverified"
+        elif result["market_data_status"]=="warming":
+            result["state"]="starting"
         elif result["market_data_status"]=="degraded":
             result["state"]="degraded"
         else:
@@ -396,7 +506,7 @@ def history(lane:str,kind:str="trades",limit:int=Query(50,ge=1,le=REPORT_LIMIT),
     cfg,directory,error=_config(l)
     if error:raise HTTPException(409,"Strategy config invalid; cannot display history")
     try:conn=_readonly_db(directory)
-    except (sqlite3.Error,OSError):raise HTTPException(503,"Journal unavailable")
+    except (sqlite3.Error,OSError,ValueError,KeyError,TypeError,OverflowError):raise HTTPException(503,"Journal unavailable")
     if conn is None:return {"lane":lane,"kind":kind,"rows":[],"total":0,"more":False}
     try:
         if kind=="events":
@@ -466,7 +576,7 @@ def v3_trades(lane:str,kind:str="trades",
     _,directory,error=_config(target)
     if error:raise HTTPException(409,"Strategy config invalid")
     try:conn=_readonly_db(directory)
-    except (sqlite3.Error,OSError):raise HTTPException(503,"Journal unavailable")
+    except (sqlite3.Error,OSError,ValueError,KeyError,TypeError,OverflowError):raise HTTPException(503,"Journal unavailable")
     if conn is None:
         return {"lane":lane,"kind":kind,"rows":[],"total":0,"more":False,
                 "source":"exchange_instrument_estimate" if target.mode=="futures_order" else "paper_closed"}
@@ -497,7 +607,7 @@ def v3_performance(lane:str):
     _,directory,error=_config(target)
     if error:raise HTTPException(409,"Strategy config invalid")
     try:conn=_readonly_db(directory)
-    except (sqlite3.Error,OSError):raise HTTPException(503,"Journal unavailable")
+    except (sqlite3.Error,OSError,ValueError,KeyError,TypeError,OverflowError):raise HTTPException(503,"Journal unavailable")
     if conn is None:
         return performance_series([],exchange=target.mode=="futures_order")
     try:
@@ -524,7 +634,7 @@ def v3_incidents():
         _,directory,error=_config(lane)
         if error:continue
         try:conn=_readonly_db(directory)
-        except (sqlite3.Error,OSError):continue
+        except (sqlite3.Error,OSError,ValueError,KeyError,TypeError,OverflowError):continue
         if conn is None:continue
         try:
             rows=_rows(conn,"SELECT time_utc,level,kind,data_json FROM events "
@@ -562,7 +672,7 @@ def v4_assurance(lane:str|None=None):
             continue
         try:
             conn=_readonly_db(directory)
-        except (sqlite3.Error,OSError):
+        except (sqlite3.Error,OSError,ValueError,KeyError,TypeError,OverflowError):
             conn=None
         if conn is None:
             reports[target.id]={"mode":target.mode,"alerts":["JOURNAL_UNAVAILABLE"],
@@ -590,7 +700,7 @@ def v4_timeline(lane:str,limit:int=Query(80,ge=1,le=250)):
                 "status":"unavailable","error":"Strategy configuration invalid"}
     try:
         conn=_readonly_db(directory)
-    except (sqlite3.Error,OSError):
+    except (sqlite3.Error,OSError,ValueError,KeyError,TypeError,OverflowError):
         return {"lane":lane,"events":[],"intents":[],"source":"journal",
                 "status":"unavailable","error":"Journal read unavailable"}
     if conn is None:

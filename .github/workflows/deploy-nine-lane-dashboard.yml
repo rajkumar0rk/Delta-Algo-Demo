@@ -120,10 +120,10 @@ jobs:
             ./ "$HOST:delta-algo-demo/releases/$GITHUB_SHA/"
           echo "Start independent dashboard preview and update ONLY dashboard systemd unit"
           ssh "${OPTS[@]}" "$HOST" \
-            "bash \$HOME/delta-algo-demo/releases/$GITHUB_SHA/deploy/install_nine_lane_dashboard.sh '$GITHUB_SHA' && bash \$HOME/delta-algo-demo/releases/$GITHUB_SHA/deploy/retire_options_services.sh"
+            "bash \$HOME/delta-algo-demo/releases/$GITHUB_SHA/deploy/install_nine_lane_dashboard.sh '$GITHUB_SHA' "
           {
             echo "## Futures-only Delta Demo dashboard deployed"
-            echo "Options lanes removed from operational dashboard at http://127.0.0.1:8765"
-            echo "4 futures bot PIDs unchanged; deployed dashboard is read-only."
+            echo "RSI Version C added to futures-only operational dashboard at http://127.0.0.1:8765"
+            echo "5 futures bot PIDs unchanged; deployed dashboard is read-only."
             echo "Release pinned to `$GITHUB_SHA`."
           } >> "$GITHUB_STEP_SUMMARY"
