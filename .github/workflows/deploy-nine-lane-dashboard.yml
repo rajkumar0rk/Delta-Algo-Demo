@@ -1,4 +1,4 @@
-name: Deploy nine-service read-only dashboard (no bot restarts)
+name: Deploy five-strategy futures dashboard (no bot restarts)
 on:
   push:
     branches: [main]

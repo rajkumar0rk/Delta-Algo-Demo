@@ -11,6 +11,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+import tempfile
 from urllib.request import urlopen
 from playwright.sync_api import sync_playwright,TimeoutError as BrowserTimeout
 
@@ -24,7 +25,7 @@ def wait_api(timeout=30):
         try:
             with urlopen(BASE+"/api/dashboard",timeout=1.5) as resp:
                 j=json.load(resp)
-            if j.get("total_services")==9 and len(j.get("lanes",[]))==8:
+            if j.get("total_services")==6 and len(j.get("lanes",[]))==5:
                 return
         except Exception:
             pass
@@ -32,12 +33,22 @@ def wait_api(timeout=30):
     raise AssertionError("Isolated dashboard API did not start")
 
 def main():
-    env={**os.environ,"MODE":"demo","TRADING_ENABLED":"false",
+    fixture=tempfile.TemporaryDirectory(prefix="rsi-dashboard-smoke-")
+    sys.path.insert(0,str(APP))
+    from rsi_version_c import VersionC
+    from rsi_version_c_runner import Journal
+    root=Path(fixture.name).resolve()
+    j=Journal(root/"BTC_rsi14_version_c_points")
+    e=VersionC(.5,paper=True)
+    now=time.time();at=int(now//60)*60
+    e.state["pending_entry"]=dict(side=1,signal=at-60,open_at=at)
+    e.price(60000,at,minute_open=True);e.price(59000,at+1)
+    j.save(e,dict(now=now,market_data_status="healthy",market_data_source="india_production_public_trades",execution_transport="websocket",paper_account=e.paper_snapshot(59000)))
+    j.close()
+    env={**os.environ,"MODE":"demo","TRADING_ENABLED":"false","DELTA_FUTURES_ONLY":"1",
          "DELTA_DEMO_API_KEY":"","DELTA_DEMO_API_SECRET":""}
     server=subprocess.Popen(
-        [sys.executable,"-m","uvicorn","dashboard_v2:app",
-         "--host","127.0.0.1","--port",str(PORT),
-         "--no-access-log","--no-proxy-headers"],
+        [sys.executable,"-c","import sys; from pathlib import Path; import dashboard_v2 as d; import uvicorn; d.STATE_ROOT=Path(sys.argv[1]); d.ENV_ROOT=d.STATE_ROOT/\"env\"; uvicorn.run(d.app,host=\"127.0.0.1\",port=int(sys.argv[2]),access_log=False,proxy_headers=False)",str(root),str(PORT)],
         cwd=APP,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,
         text=True)
     try:
@@ -93,16 +104,16 @@ def main():
                     timeout=10000)
                 assert page.locator("#v4-show-positions").count()==1
                 page.wait_for_function(
-                    "() => document.querySelectorAll('#overview-paper .strategy-card').length === 6",
+                    "() => document.querySelectorAll('#overview-paper .strategy-card').length === 3",
                     timeout=10000)
                 assert page.locator("#overview-exchange .strategy-card").count()==2
-                assert page.locator("#overview-paper .strategy-card").count()==6
+                assert page.locator("#overview-paper .strategy-card").count()==3
                 assert page.locator("#overview-kpis .kpi").count()==4
                 page.locator("#v3-asset-filter").select_option("BTC")
                 assert page.locator("#overview-exchange .strategy-card:visible").count()==1
-                assert page.locator("#overview-paper .strategy-card:visible").count()==3
+                assert page.locator("#overview-paper .strategy-card:visible").count()==2
                 page.locator("#v3-asset-filter").select_option("all")
-                assert page.locator("#overview-paper .strategy-card:visible").count()==6
+                assert page.locator("#overview-paper .strategy-card:visible").count()==3
                 assert not page.locator("#boot-warning").is_visible()
                 assert "Connecting" not in page.locator("#last-updated").inner_text()
 
@@ -111,17 +122,17 @@ def main():
                 assert page.locator("#view-strategies").is_visible()
                 assert not page.locator("#view-overview").is_visible()
                 assert page.locator("#detail-kpis .kpi").count()==4
-                assert page.locator("#detail-select option").count()==8
-                page.locator("#detail-select").select_option("ETH_options_1h")
-                assert "ETH · Options 1H" in page.locator("#details-title").inner_text()
-                assert "1H" in page.locator("#detail-config").inner_text()
+                assert page.locator("#detail-select option").count()==5
+                page.locator("#detail-select").select_option("BTC_rsi14_version_c")
+                assert "BTC · RSI14 Version C 15M" in page.locator("#details-title").inner_text()
+                assert "5 fixed lots" in page.locator("#detail-config").inner_text()
+                assert "RSI14 80/20" in page.locator("#detail-config").inner_text()
 
-                # Hourly 1H option configs deliberately fail closed on isolated CI
-                # without lane env; use a valid legacy paper lane for ledger requests.
-                page.locator("#detail-select").select_option("BTC_options")
+                # Exercise the actual Version C journal adapter in production futures mode.
+                page.locator("#detail-select").select_option("BTC_rsi14_version_c")
                 page.locator('[data-nav="ledger"]').click()
                 assert page.locator("#view-ledger").is_visible()
-                assert page.locator("#ledger-select option").count()==8
+                assert page.locator("#ledger-select option").count()==5
                 assert page.locator("#ledger-kind").input_value()=="trades"
                 assert page.locator("#v3-ledger-tools").is_visible()
                 page.locator("#v3-search").fill("sample")
@@ -130,6 +141,7 @@ def main():
                 page.locator("#v3-reset-filters").click()
                 assert page.locator("#v3-search").input_value()==""
                 assert page.locator("#v3-trade-dialog").count()==1
+                page.wait_for_function("() => document.querySelector('#ledger-body').textContent.includes('initial_sl')",timeout=10000)
                 page.locator("#ledger-kind").select_option("events")
                 page.wait_for_timeout(1000)
                 print("LEDGER_DIAGNOSTICS",json.dumps({
@@ -152,20 +164,20 @@ def main():
                 assert page.locator("#v3-profit-calendar button").count()>=28
                 page.locator('[data-nav="health"]').click()
                 assert page.locator("#view-health").is_visible()
-                assert page.locator("#health-body tr").count()==9
+                assert page.locator("#health-body tr").count()==6
                 page.locator('[data-nav="compare"]').click()
                 assert page.locator("#view-compare").is_visible()
-                page.wait_for_function("() => document.querySelectorAll('#v3-compare-body tr').length >= 8",timeout=10000)
+                page.wait_for_function("() => document.querySelectorAll('#v3-compare-body tr').length >= 5",timeout=10000)
                 page.locator('[data-nav="incidents"]').click()
                 assert page.locator("#view-incidents").is_visible()
                 page.wait_for_function("() => document.querySelector('#v3-incident-status').textContent.length > 0",timeout=10000)
                 page.locator('[data-nav="assurance"]').click()
                 assert page.locator("#view-assurance").is_visible()
-                assert page.locator("#v4-assurance-lane option").count()==8
+                assert page.locator("#v4-assurance-lane option").count()==5
                 page.wait_for_function(
                     "() => document.querySelector('#v4-readiness').textContent.includes('readiness')",
                     timeout=10000)
-                page.locator("#v4-assurance-lane").select_option("BTC_options")
+                page.locator("#v4-assurance-lane").select_option("BTC_rsi14_version_c")
                 page.wait_for_function(
                     "() => document.querySelector('#v4-timeline-status').textContent.includes('journal events')",
                     timeout=10000)
@@ -189,7 +201,7 @@ def main():
                 page.wait_for_timeout(200)
                 assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 2"), "V3 causes horizontal overflow on mobile"
                 assert not errors, "Browser JS / HTTP errors: "+repr(errors)
-                print("REAL_BROWSER_SMOKE_OK: 8 cards, 9 health rows, 5 working nav tabs,")
+                print("REAL_BROWSER_SMOKE_OK: 5 cards, 6 health rows, Version C ledger,")
                 print("strategy selectors, ledger, monthly performance, refresh, pause;")
                 print("zero browser console/page/HTTP errors, CSP permits dashboard.js",flush=True)
             finally:
@@ -202,6 +214,7 @@ def main():
         server.terminate()
         try:server.wait(timeout=5)
         except subprocess.TimeoutExpired:server.kill()
+        fixture.cleanup()
 
 if __name__=="__main__":
     main()
