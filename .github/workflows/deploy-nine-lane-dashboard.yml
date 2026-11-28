@@ -1,10 +1,11 @@
-name: Deploy five-strategy futures dashboard (no bot restarts)
+name: Deploy three ETH RSI paper services and eight-strategy dashboard
 on:
   push:
     branches: [main]
     paths:
       - .github/workflows/deploy-nine-lane-dashboard.yml
       - deploy/install_nine_lane_dashboard.sh
+      - deploy/activate_eth_rsi_variants.sh
       - vps-btc-ema-st/dashboard_v2.py
       - vps-btc-ema-st/dashboard_v2.js
       - vps-btc-ema-st/dashboard_v2.html
@@ -39,6 +40,7 @@ jobs:
           python -m pip install -r vps-btc-ema-st/requirements.txt
           python -m compileall -q vps-btc-ema-st
           bash -n deploy/install_nine_lane_dashboard.sh
+          bash -n deploy/activate_eth_rsi_variants.sh
           node --check vps-btc-ema-st/dashboard_v2.js
           node --check vps-btc-ema-st/dashboard_v3.js
           node --check vps-btc-ema-st/dashboard_v4.js
@@ -118,12 +120,14 @@ jobs:
             --exclude='.env' --exclude='lane-env/' --exclude='state/' \
             --exclude='__pycache__/' --exclude='.pytest_cache/' \
             ./ "$HOST:delta-algo-demo/releases/$GITHUB_SHA/"
+          echo "Start three independent ETH paper services, without restarting existing bots"
+          ssh "${OPTS[@]}" "$HOST" "bash \$HOME/delta-algo-demo/releases/$GITHUB_SHA/deploy/activate_eth_rsi_variants.sh '$GITHUB_SHA'"
           echo "Start independent dashboard preview and update ONLY dashboard systemd unit"
           ssh "${OPTS[@]}" "$HOST" \
             "bash \$HOME/delta-algo-demo/releases/$GITHUB_SHA/deploy/install_nine_lane_dashboard.sh '$GITHUB_SHA' "
           {
             echo "## Futures-only Delta Demo dashboard deployed"
-            echo "RSI Version C added to futures-only operational dashboard at http://127.0.0.1:8765"
-            echo "5 futures bot PIDs unchanged; deployed dashboard is read-only."
-            echo "Release pinned to `$GITHUB_SHA`."
+            echo "ETH RSI A/B/C added to futures-only operational dashboard at http://127.0.0.1:8765"
+            echo "8 futures bot PIDs unchanged during dashboard deployment; deployed dashboard is read-only."
+            printf 'Release pinned to %s.\n' "$GITHUB_SHA"
           } >> "$GITHUB_STEP_SUMMARY"

@@ -106,8 +106,21 @@ function renderDetails(){
  const config=clear("detail-config");
  appendTextRow(config,"Instrument",s.asset+"USD");
  appendTextRow(config,"Strategy timeframe",s.timeframe+" · closed candles only");
- appendTextRow(config,"Execution",s.profile==="rsi14_momentum_retest_c"?"Trade-stream PAPER":s.paper?"Quote-based PAPER":"Delta DEMO exchange orders");
- if(s.profile==="rsi14_momentum_retest_c"){
+ appendTextRow(config,"Execution",(s.profile==="rsi14_momentum_retest_c"||s.profile?.startsWith("eth_rsi14_"))?"Trade-stream PAPER":s.paper?"Quote-based PAPER":"Delta DEMO exchange orders");
+ if(s.profile?.startsWith("eth_rsi14_")){
+  appendTextRow(config,"Signal logic","RSI14 80/20 · first 25% pullback · 1M breakout/retest · completed 1H EMA50");
+  appendTextRow(config,"Initial stop","4 × entry ATR14 (15M)");
+  appendTextRow(config,"Fee protection","3 × entry ATR · fee-inclusive breakeven");
+  appendTextRow(config,"Trailing",s.profile==="eth_rsi14_chandelier"?"12 × entry ATR activation · 3 × current ATR distance":"12 × entry ATR activation · 4 × entry ATR distance");
+  appendTextRow(config,"Continuation exit",s.profile==="eth_rsi14_continuation"?"After trail activation · next 1M open":"Disabled");
+  appendTextRow(config,"Latest completed ATR",money(s.current_atr));
+  appendTextRow(config,"Sizing","5 fixed lots (0.05 ETH) · 10× isolated");
+  appendTextRow(config,"Starting capital",money(s.config.PORTFOLIO_BUDGET_USD));
+  appendTextRow(config,"Reserved margin",money(s.paper_margin_used_usd));
+  appendTextRow(config,"Available reserve",money(s.paper_available_reserve_usd));
+  appendTextRow(config,"Top-up / compounding","Disabled / Disabled");
+  appendTextRow(config,"Trading days / TP","All days / none");
+ }else if(s.profile==="rsi14_momentum_retest_c"){
   appendTextRow(config,"Signal logic","RSI14 80/20 · first 25% pullback · 1M breakout/retest · completed 1H EMA50");
   appendTextRow(config,"Initial stop","1,000 points");
   appendTextRow(config,"Fee protection","750 points · fee-inclusive breakeven");
@@ -159,7 +172,7 @@ function renderDetails(){
  appendTextRow(costs,"GST",money(s.gst_usd,4));
  appendTextRow(costs,"Profit factor",s.paper?number(s.profit_factor,2):"Not derivable from fill count");
  appendTextRow(costs,"Drawdown",s.paper?percent(s.drawdown_pct):"Not available");
- appendTextRow(costs,s.profile==="rsi14_momentum_retest_c"?"Trade-price estimated equity":"Open equity marked to bid",s.paper?money(s.paper_equity_bid_usd):"—");
+ appendTextRow(costs,(s.profile==="rsi14_momentum_retest_c"||s.profile?.startsWith("eth_rsi14_"))?"Trade-price estimated equity":"Open equity marked to bid",s.paper?money(s.paper_equity_bid_usd):"—");
  appendTextRow(costs,"Last fill sync",timefmt(s.last_fill_synced_at));
  $("detail-note").textContent=s.stats_note||"This dashboard never sends trading commands.";
 }

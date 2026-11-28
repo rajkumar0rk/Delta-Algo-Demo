@@ -58,8 +58,16 @@ LANES=(
 )
 RSI_LANE=Lane("BTC_rsi14_version_c","BTC","futures","15M","futures_paper",
               "BTC_rsi14_version_c_points","BTC · RSI14 Version C 15M")
+ETH_RSI_LANES=(
+    Lane("eth_rsi14_fixed_trailing","ETH","futures","15M","futures_paper","eth_rsi14_fixed_trailing","ETH · RSI14 A · Fixed ATR"),
+    Lane("eth_rsi14_chandelier","ETH","futures","15M","futures_paper","eth_rsi14_chandelier","ETH · RSI14 B · Chandelier"),
+    Lane("eth_rsi14_continuation","ETH","futures","15M","futures_paper","eth_rsi14_continuation","ETH · RSI14 C · Continuation"),
+)
+RSI_LANES=(RSI_LANE,)+ETH_RSI_LANES
+RSI_BY_STATE={l.state_name:l for l in RSI_LANES}
+ETH_VARIANTS={l.id:v for l,v in zip(ETH_RSI_LANES,"ABC")}
 if os.environ.get('DELTA_FUTURES_ONLY')=='1':
-    LANES=tuple(l for l in LANES if l.market=='futures')+(RSI_LANE,)
+    LANES=tuple(l for l in LANES if l.market=='futures')+RSI_LANES
 BY_ID={l.id:l for l in LANES}
 SAFE_SETTINGS={
     "MODE","ASSET","MARKET","TRADING_ENABLED","FUTURES_PAPER_ENABLED",
@@ -118,7 +126,7 @@ def _only(data,allowed):
 
 def _readonly_db(directory):
     """Strict SQLite read-only URI: dashboard MUST NOT create/modify a journal."""
-    if directory.name==RSI_LANE.state_name:
+    if directory.name in RSI_BY_STATE:
         return _rsi_readonly_db(directory)
     path=directory/"bot.sqlite3"
     if not path.is_file():return None
@@ -132,6 +140,11 @@ def _rsi_readonly_db(directory):
     The source is opened mode=ro; TEMP data never alters the strategy database.
     Only USD-account trades enter the ledger; legacy points-only rows excluded.
     """
+    lane=RSI_BY_STATE[directory.name]
+    asset=lane.asset
+    eth=asset=="ETH"
+    variant=ETH_VARIANTS.get(lane.id)
+    quantity_key="quantity_eth" if eth else "quantity_btc"
     path=directory/"version_c.sqlite3"
     if not path.is_file():return None
     conn=sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=.5)
@@ -146,22 +159,24 @@ def _rsi_readonly_db(directory):
         cfg=account.get("config") or {}
         if account and (cfg.get("starting_capital_usd")!=100 or cfg.get("contracts")!=5
                         or cfg.get("leverage")!=10 or cfg.get("margin_mode")!="isolated"
-                        or cfg.get("quantity_btc")!=.005 or cfg.get("auto_margin_topup") is not False
+                        or cfg.get(quantity_key)!=(.05 if eth else .005) or cfg.get("auto_margin_topup") is not False
                         or cfg.get("compounding") is not False):
             raise ValueError("Version C paper account settings mismatch")
+        if eth and account and (state.get("eth_variant")!=variant or cfg.get("variant")!=variant or cfg.get("asset")!="ETH"):
+            raise ValueError("ETH strategy journal identity mismatch")
         def stamp(t):
             return datetime.fromtimestamp(float(t),timezone.utc).isoformat() if t is not None else None
         pos=state.get("position")
         if pos:
             pos=dict(pos,side="buy" if pos["side"]==1 else "sell",
-                     entry_time=pos.get("entry_at"),initial_stop=pos["entry"]-pos["side"]*1000,
+                     entry_time=pos.get("entry_at"),initial_stop=pos["entry"]-pos["side"]*pos.get("initial_distance",1000),
                      margin_usd=pos.get("initial_margin_usd"),trail_active=pos.get("trail_active"),
-                     activation_points=3000,trailing_distance_points=1000,
-                     strategy_profile="rsi14_momentum_retest_c")
+                     activation_points=pos.get("trail_activation",3000),trailing_distance_points=(3*state["current_atr"] if variant=="B" and state.get("current_atr") else pos.get("trail_distance",1000)),
+                     strategy_profile=lane.id if eth else "rsi14_momentum_retest_c")
         setup=state.get("setup") or state.get("pending_entry")
         signal=dict(side="buy" if setup["side"]==1 else "sell",bar_ts=setup["signal"],
                     reason=setup.get("phase"),signal_close=setup.get("level")) if setup else None
-        conn.executescript("""
+        schema="""
             CREATE TEMP TABLE kv(key TEXT PRIMARY KEY,value TEXT);
             CREATE TEMP VIEW events AS SELECT id,
                 strftime('%Y-%m-%dT%H:%M:%fZ',observed_at,'unixepoch') AS time_utc,
@@ -188,7 +203,10 @@ def _rsi_readonly_db(directory):
                     'reason',json_extract(payload,'$.reason'),'market_data_source','india_production_public_trades') AS trade_json
                 FROM main.events WHERE kind='trade_closed' AND json_type(payload,'$.net_pnl_usd') IN ('real','integer');
             CREATE TEMP TABLE intents(client_id TEXT,action TEXT,status TEXT,created_at INTEGER);
-        """)
+        """
+        if eth:schema=schema.replace("'BTCUSD'","'ETHUSD'").replace("'BTC'","'ETH'").replace("$.quantity_btc","$.quantity_eth")
+        for statement in schema.split(";"):
+            if statement.strip():conn.execute(statement)
         totals=conn.execute("SELECT count(*),coalesce(sum(net_pnl_usd),0),"
             "coalesce(sum(case when net_pnl_usd>0 then 1 else 0 end),0),"
             "coalesce(sum(case when net_pnl_usd>0 then net_pnl_usd else 0 end),0),"
@@ -204,6 +222,7 @@ def _rsi_readonly_db(directory):
         equity=snapshot.get("equity_usd") if time.time()-float(heart.get("now") or 0)<=30 else None
         values={"heartbeat":heart,"paper_position":pos,"paper_wallet":account.get("wallet_usd"),
                 "paper_equity_bid_estimate":equity,"paper_stats":stats,"latest_signal":signal,
+                "ticker":{"last":heart.get("last_trade_price"),"ts":heart.get("last_trade_at"),"source":"india_production_public_trades"} if heart.get("last_trade_price") is not None else None,
                 "last_market_bar":stamp(state.get("last_close")),"pending":state.get("pending_entry"),
                 "paper_exit_pending":state.get("pending_exit"),"rsi_account":account}
         conn.executemany("INSERT INTO temp.kv VALUES(?,?)",[(k,json.dumps(v,allow_nan=False)) for k,v in values.items()])
@@ -244,11 +263,12 @@ def _systemd():
 
 def _config(lane):
     """Allowlist only public runtime settings; never return credentials."""
-    if lane.id==RSI_LANE.id:
-        return {"MODE":"demo","ASSET":"BTC","MARKET":"futures","TRADING_ENABLED":False,
-                "FUTURES_PAPER_ENABLED":True,"FUTURES_STRATEGY_PROFILE":"rsi14_momentum_retest_c",
+    if lane in RSI_LANES:
+        eth=lane.asset=="ETH"
+        return {"MODE":"demo","ASSET":lane.asset,"MARKET":"futures","TRADING_ENABLED":False,
+                "FUTURES_PAPER_ENABLED":True,"FUTURES_STRATEGY_PROFILE":lane.id if eth else "rsi14_momentum_retest_c",
                 "MARGIN_MODE":"isolated","PORTFOLIO_BUDGET_USD":100,"LEVERAGE":10,
-                "FIXED_LOTS":5,"QUANTITY_BTC":.005,"AUTO_MARGIN_TOPUP":False,
+                "FIXED_LOTS":5,("QUANTITY_ETH" if eth else "QUANTITY_BTC"):(.05 if eth else .005),"AUTO_MARGIN_TOPUP":False,
                 "COMPOUNDING":False},STATE_ROOT/lane.state_name,None
     file=ENV_ROOT/(lane.id+".env")
     data=dotenv_values(file) if file.is_file() else {}
@@ -294,7 +314,7 @@ def _config(lane):
 
 def _read_lane(lane,units,now):
     cfg,directory,config_error=_config(lane)
-    service="delta-algo-demo-rsi14-version-c.service" if lane.id==RSI_LANE.id else "delta-algo-demo@"+lane.id+".service"
+    service="delta-algo-demo-rsi14-version-c.service" if lane.id==RSI_LANE.id else ("delta-algo-demo-"+lane.id+".service" if lane in ETH_RSI_LANES else "delta-algo-demo@"+lane.id+".service")
     sysd=units.get(service)
     state=sysd["active"] if sysd else "unknown"
     result=dict(
@@ -422,9 +442,10 @@ def _read_lane(lane,units,now):
                 "ROUND(SUM(gst_usd),4) AS gst "
                 "FROM paper_trades GROUP BY substr(closed_at_utc,1,7) ORDER BY month DESC LIMIT 24")
             result["stats_note"]="Forward quote-based paper fills; opening positions marked only when a fresh bid exists. Each paper wallet is independent; not actual exchange equity."
-        if lane.id==RSI_LANE.id:
+        if lane in RSI_LANES:
+            result["current_atr"]=heart.get("current_atr")
             result["fee_model"]="0.05% fee + 18% GST per side (0.059% effective); simulated traded prices"
-            result["stats_note"]="Version C fixed five-lot 10× isolated paper wallet. Trade-price equity estimate, not a bid or exchange fill. Funding and actual liquidation unverified; prior points-only records excluded."
+            result["stats_note"]="RSI fixed five-lot 10× isolated paper wallet. Trade-price equity estimate, not a bid or exchange fill. Funding and actual liquidation unverified; prior points-only records excluded."
             result["paper_account"]=_clean(_get(conn,"rsi_account"))
             snap=heart.get("paper_account") or {}
             result["paper_margin_used_usd"]=snap.get("margin_used_usd")

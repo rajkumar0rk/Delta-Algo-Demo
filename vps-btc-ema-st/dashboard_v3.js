@@ -116,7 +116,10 @@ function v3LogicPanel(){
  const left=v3Tag(grid,"div"),right=v3Tag(grid,"div");
  v3Tag(left,"h4","Entry conditions / profile");
  v3Tag(right,"h4","Exit and current journal");
- if(s.profile==="rsi14_momentum_retest_c"){
+ if(s.profile?.startsWith("eth_rsi14_")){
+  v3Tag(left,"p","Completed 15M RSI14 crosses 80/20; first opposite candle with depth ≥25%. Completed 1M breakout and first reclaim retest, both on correct side of completed 1H EMA50. RSI remains on favorable side of 50; next 1M open.");
+  v3Tag(right,"p","4 entry ATR SL; fee protection at 3 entry ATR; trailing activation at 12 entry ATR. "+(s.profile==="eth_rsi14_chandelier"?"3 current ATR distance, never loosens.":"4 entry ATR distance.")+(s.profile==="eth_rsi14_continuation"?" Continuation failure exit after trailing activation.":"")+" Fixed five lots, 10× isolated, paper only.");
+ }else if(s.profile==="rsi14_momentum_retest_c"){
   v3Tag(left,"p","Completed 15M RSI14 crosses 80/20; first opposite candle with depth ≥25%. Completed 1M breakout and first reclaim retest, both on correct side of completed 1H EMA50. RSI remains on favorable side of 50; next 1M open.");
   v3Tag(right,"p","1,000-point SL; fee protection at 750; trailing 3,000/1,000. After activation, continuation exit on completed 15M close beyond prior candle extreme. Fixed five lots, 10× isolated, paper only.");
  }else if(s.mode==="futures_order"||s.execution==="futures_order"){
