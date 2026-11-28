@@ -93,6 +93,20 @@ PAPER_CONFIG = dict(starting_capital_usd=100., margin_mode="isolated", leverage=
 
 
 class VersionC:
+    asset="BTC"
+    variant="C"
+    paper_config=PAPER_CONFIG
+    quantity_key="quantity_btc"
+    contract_value_key="contract_value_btc"
+    continuation_enabled=True
+
+    def entry_risk(self,price,side):
+        return dict(initial_distance=INITIAL_SL,fee_activation=FEE_ACTIVATION,
+                    trail_activation=TRAIL_ACTIVATION,trail_distance=TRAIL_DISTANCE)
+
+    def trailing_distance(self,p):
+        return p.get("trail_distance",TRAIL_DISTANCE)
+
     def __init__(self,tick,state=None,paper=False):
         if not math.isfinite(tick) or tick<=0:raise ValueError("invalid tick size")
         self.tick=tick
@@ -104,10 +118,10 @@ class VersionC:
             if "paper_account" not in self.state:
                 if self.state.get("position"):
                     raise ValueError("Cannot migrate an open points-only position")
-                self.state["paper_account"]=dict(config=dict(PAPER_CONFIG),wallet_usd=100.,
+                self.state["paper_account"]=dict(config=dict(self.paper_config),wallet_usd=100.,
                     realized_net_usd=0.,trades=0,peak_wallet_usd=100.,max_realized_drawdown_usd=0.)
-                self.event("paper_account_initialized",**PAPER_CONFIG)
-            if self.state["paper_account"]["config"]!=PAPER_CONFIG:
+                self.event("paper_account_initialized",**self.paper_config)
+            if self.state["paper_account"]["config"]!=self.paper_config:
                 raise ValueError("Frozen paper configuration mismatch")
         elif "paper_account" in self.state:
             raise ValueError("Refusing to reopen USD paper journal in points-only mode")
@@ -118,7 +132,7 @@ class VersionC:
         p=self.state.get("position")
         margin=p.get("initial_margin_usd",0.) if p else 0.
         wallet=account["wallet_usd"]
-        unrealized=(p["side"]*(price-p["entry"])*PAPER_CONFIG["quantity_btc"]
+        unrealized=(p["side"]*(price-p["entry"])*self.paper_config[self.quantity_key]
                     if p and price is not None else None if p else 0.)
         return dict(**account,margin_used_usd=margin,available_reserve_usd=wallet-margin,
             unrealized_pnl_usd=unrealized,
@@ -147,7 +161,7 @@ class VersionC:
             return
         self.state["last_close"]=end
         p=self.state.get("position")
-        if p and p["trail_active"] and bar15 and previous15:
+        if self.continuation_enabled and p and p["trail_active"] and bar15 and previous15:
             adverse=previous15.l if p["side"]==1 else previous15.h
             if p["side"]*(bar15.c-adverse)<0:
                 self.state["pending_exit"]=end
@@ -204,7 +218,7 @@ class VersionC:
         accounting={}
         if self.paper:
             account=self.state["paper_account"]
-            qty=PAPER_CONFIG["quantity_btc"]
+            qty=self.paper_config[self.quantity_key]
             gross_usd=gross*qty
             exit_fee=price*qty*FEE
             # No top-up from reserves: loss beyond isolated collateral is only
@@ -217,8 +231,8 @@ class VersionC:
             account["peak_wallet_usd"]=max(account["peak_wallet_usd"],account["wallet_usd"])
             account["max_realized_drawdown_usd"]=max(account["max_realized_drawdown_usd"],
                 account["peak_wallet_usd"]-account["wallet_usd"])
-            accounting=dict(contracts=PAPER_CONFIG["contracts"],quantity_btc=qty,
-                leverage=PAPER_CONFIG["leverage"],margin_mode="isolated",
+            accounting=dict(contracts=self.paper_config["contracts"],**{self.quantity_key:qty},
+                leverage=self.paper_config["leverage"],margin_mode="isolated",
                 initial_margin_usd=p["initial_margin_usd"],gross_pnl_usd=gross_usd,
                 entry_fee_gst_usd=p["entry_fee_gst_usd"],exit_fee_gst_usd=exit_fee,
                 net_pnl_usd=net,wallet_usd=account["wallet_usd"],
@@ -243,17 +257,17 @@ class VersionC:
             if d*(price-p["best"])>0:p["best"]=price
             excursion=d*(p["best"]-p["entry"])
             old=p["stop"]
-            if not p["fee_active"] and excursion>=FEE_ACTIVATION:
+            if not p["fee_active"] and excursion>=p.get("fee_activation",FEE_ACTIVATION):
                 lock=fee_stop(p["entry"],d,self.tick)
                 if d*(p["best"]-lock)>=0:
                     p["fee_active"]=True
                     if d*(lock-p["stop"])>0:p["stop"]=lock
                     self.event("fee_protection_activated",at=at,price=price,stop=p["stop"])
-            if not p["trail_active"] and excursion>=TRAIL_ACTIVATION:
+            if not p["trail_active"] and excursion>=p.get("trail_activation",TRAIL_ACTIVATION):
                 p["trail_active"]=True
                 self.event("trailing_activated",at=at,price=price,best=p["best"])
             if p["trail_active"]:
-                target=p["best"]-d*TRAIL_DISTANCE
+                target=p["best"]-d*self.trailing_distance(p)
                 if d*(target-p["stop"])>0:p["stop"]=target
             if old!=p["stop"]:
                 self.event("stop_updated",at=at,old_stop=old,new_stop=p["stop"],best=p["best"])
@@ -264,23 +278,26 @@ class VersionC:
             if not allow_entry or not minute_open or int(at//60)*60!=e["open_at"]:
                 self.event("entry_skipped",reason="next_minute_open_not_observed");return
             d=e["side"]
+            risk=self.entry_risk(price,d)
+            if risk is None:
+                self.event("entry_skipped",reason="entry_atr_unavailable_or_invalid");return
             accounting={}
             if self.paper:
                 account=self.state["paper_account"]
-                qty=PAPER_CONFIG["quantity_btc"]
+                qty=self.paper_config[self.quantity_key]
                 notional=price*qty
-                margin=notional/PAPER_CONFIG["leverage"]
+                margin=notional/self.paper_config["leverage"]
                 entry_fee=notional*FEE
                 if account["wallet_usd"]<margin+entry_fee:
                     self.event("entry_skipped",reason="insufficient_isolated_margin_and_fee",
                         wallet_usd=account["wallet_usd"],required_usd=margin+entry_fee)
                     return
                 account["wallet_usd"]-=entry_fee
-                accounting=dict(contracts=PAPER_CONFIG["contracts"],quantity_btc=qty,
+                accounting=dict(contracts=self.paper_config["contracts"],**{self.quantity_key:qty},
                     initial_margin_usd=margin,entry_fee_gst_usd=entry_fee,
-                    notional_usd=notional,leverage=PAPER_CONFIG["leverage"],
+                    notional_usd=notional,leverage=self.paper_config["leverage"],
                     reserve_before_fee_usd=account["wallet_usd"]+entry_fee-margin,
                     reserve_after_fee_usd=account["wallet_usd"]-margin)
             self.state["position"]=dict(side=d,entry=price,entry_at=at,signal=e["signal"],
-                stop=price-d*INITIAL_SL,best=price,fee_active=False,trail_active=False,**accounting)
+                stop=price-d*risk['initial_distance'],best=price,fee_active=False,trail_active=False,**risk,**accounting)
             self.event("entry",**self.state["position"])

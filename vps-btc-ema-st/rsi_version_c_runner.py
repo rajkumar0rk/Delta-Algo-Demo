@@ -17,12 +17,13 @@ from pathlib import Path
 from public_market import PublicMarket, _timestamp
 from paper_quote_feed import PRODUCTION_WS
 from rsi_version_c import Bar, EMA50, WilderRSI, VersionC, aggregate, PROFILE, PAPER_CONFIG
+from eth_rsi import EthRSI, WilderATR, ETH_IDS
 
 
-def candle_rows(client, cutoff, resolution, seconds, count):
+def candle_rows(client, cutoff, resolution, seconds, count, symbol="BTCUSD"):
     start=(cutoff//seconds)*seconds-count*seconds
     end=cutoff//seconds*seconds
-    raw=client.candles(start,end,symbol="BTCUSD",resolution=resolution)
+    raw=client.candles(start,end,symbol=symbol,resolution=resolution)
     rows={}
     for row in raw:
         ts=int(_timestamp(row["time"]))
@@ -35,11 +36,15 @@ def candle_rows(client, cutoff, resolution, seconds, count):
 
 
 class Indicators:
-    def __init__(self, history15, history60, partial):
+    def __init__(self, history15, history60, partial, asset="BTC"):
         self.rsi=WilderRSI();self.ema=EMA50();self.rsi_value=None
         for b in history15:self.rsi_value=self.rsi.update(b.c)
         self.ema_value=None
         for b in history60:self.ema_value=self.ema.update(b.c)
+        self.atr=WilderATR() if asset=="ETH" else None
+        self.atr_value=None
+        if self.atr:
+            for b in history15:self.atr_value=self.atr.update(b)
         self.previous15=history15[-1]
         self.minutes=list(partial)
 
@@ -55,19 +60,22 @@ class Indicators:
             b15=aggregate(self.minutes[-15:],900)
             self.rsi_value=self.rsi.update(b15.c)
             self.previous15=b15
+            if self.atr:self.atr_value=self.atr.update(b15)
         self.minutes=self.minutes[-60:]
-        return dict(bar15=b15,rsi=self.rsi_value,previous_rsi=prev_rsi,
+        out=dict(bar15=b15,rsi=self.rsi_value,previous_rsi=prev_rsi,
                     previous15=prev15,ema=self.ema_value)
+        if self.atr:out["atr"]=self.atr_value
+        return out
 
 
-def seed(cutoff):
+def seed(cutoff,asset="BTC"):
     client=PublicMarket()
     try:
-        h15=candle_rows(client,cutoff,"15m",900,256)
-        h60=candle_rows(client,cutoff,"1h",3600,256)
+        h15=candle_rows(client,cutoff,"15m",900,256,asset+"USD")
+        h60=candle_rows(client,cutoff,"1h",3600,256,asset+"USD")
         count=(cutoff%3600)//60
-        part=candle_rows(client,cutoff,"1m",60,count) if count else []
-        return Indicators(h15,h60,part)
+        part=candle_rows(client,cutoff,"1m",60,count,asset+"USD") if count else []
+        return Indicators(h15,h60,part,asset)
     finally:client.session.close()
 
 
@@ -177,12 +185,12 @@ class MinuteStream:
 
     def heartbeat(self,status):
         metrics=self.reorder.metrics() if self.reorder is not None else {}
-        return dict(now=time.time(),profile=PROFILE,asset="BTC",symbol="BTCUSD",
+        return dict(now=time.time(),profile=PROFILE if self.engine.asset=="BTC" else ETH_IDS[self.engine.variant],asset=self.engine.asset,symbol=self.engine.asset+"USD",variant=self.engine.variant,
                     paper=True,points_only=not self.engine.paper,trading_enabled=False,
                     paper_account=self.engine.paper_snapshot(self.current.c if self.current else None),
                     market_data_source="india_production_public_trades",
                     execution_transport="websocket",market_data_status=status,
-                    position=self.engine.state.get("position"),
+                    position=self.engine.state.get("position"),current_atr=self.engine.state.get("current_atr"),last_trade_price=self.current.c if self.current else None,last_trade_at=self.last_ts,
                     setup=self.engine.state.get("setup"),
                     sizing_verified=self.engine.paper,funding_verified=False,liquidation_verified=False,
                     **metrics)
@@ -195,6 +203,7 @@ class MinuteStream:
                 # Catch-up updates indicators only. No retroactive signals, fills or exits.
                 self.ind.close(bar)
                 self.engine.state["last_close"]=bar.ts+60
+            if self.engine.asset=="ETH":self.engine.refresh_atr(self.ind.atr_value)
             self.engine.event("indicator_warmup_completed",cutoff=self.cutoff)
         except Exception as exc:
             self.ind=None
@@ -244,7 +253,7 @@ class MinuteStream:
             self.full=old is not None
             if self.full and self.ind is None and self.future is None:
                 self.cutoff=minute
-                self.future=self.pool.submit(seed,minute)
+                self.future=self.pool.submit(seed,minute,self.engine.asset)
                 self.backlog=[]
             self.current=Bar(minute,price,price,price,price)
             self.busy=self.engine.state.get("position") is not None
@@ -267,18 +276,22 @@ def main():
     import websocket
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--state-dir",required=True,type=Path)
+    p.add_argument("--eth-variant",choices=tuple(ETH_IDS))
     args=p.parse_args()
+    asset="ETH" if args.eth_variant else "BTC"
+    symbol=asset+"USD"
+    if args.eth_variant and args.state_dir.name!=ETH_IDS[args.eth_variant]:raise ValueError("ETH state path must match variant")
     client=PublicMarket()
     try:
-        product=client.product("BTCUSD")
-        if product.get("symbol")!="BTCUSD" or product.get("contract_type")!="perpetual_futures":
+        product=client.product(symbol)
+        if product.get("symbol")!=symbol or product.get("contract_type")!="perpetual_futures":
             raise RuntimeError("Wrong market")
         tick=float(product["tick_size"])
-        if not math.isclose(float(product["contract_value"]),PAPER_CONFIG["contract_value_btc"],rel_tol=0,abs_tol=1e-12):
-            raise RuntimeError("BTC contract value mismatch; refuse fixed-lot paper execution")
+        if not math.isclose(float(product["contract_value"]),(.01 if args.eth_variant else PAPER_CONFIG["contract_value_btc"]),rel_tol=0,abs_tol=1e-12):
+            raise RuntimeError("Contract value mismatch; refuse fixed-lot paper execution")
     finally:client.session.close()
     journal=Journal(args.state_dir)
-    engine=VersionC(tick,copy.deepcopy(journal.saved),paper=True)
+    engine=EthRSI(tick,args.eth_variant,copy.deepcopy(journal.saved)) if args.eth_variant else VersionC(tick,copy.deepcopy(journal.saved),paper=True)
     with ThreadPoolExecutor(max_workers=1,thread_name_prefix="rsi-warmup") as pool:
         runner=MinuteStream(engine,journal,pool)
         runner.disconnect()  # no setup replay after downtime; retain open position and stop
@@ -289,7 +302,7 @@ def main():
                 try:
                     ws=websocket.create_connection(PRODUCTION_WS,timeout=8)
                     ws.send(json.dumps({"type":"subscribe","payload":{"channels":[
-                        {"name":"trades","symbols":["BTCUSD"]}]}}))
+                        {"name":"trades","symbols":[symbol]}]}}))
                     ws.settimeout(.25)
                     last_trade=time.monotonic()
                     runner.reorder=TradeReorder()
@@ -300,7 +313,7 @@ def main():
                         except websocket.WebSocketTimeoutException:
                             pass
                         now=time.time()
-                        if msg and msg.get("type")=="trades" and msg.get("sy")=="BTCUSD":
+                        if msg and msg.get("type")=="trades" and msg.get("sy")==symbol:
                             at=_timestamp(msg["t"])
                             result=runner.reorder.push(float(msg["p"]),at,now)
                             if result=="accepted":
