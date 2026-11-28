@@ -32,7 +32,7 @@ from types import SimpleNamespace
 from dotenv import dotenv_values
 from delta import Delta
 from bot import position_size,result_list
-from signals import stop_crossed
+from preliq import stop_crossed
 root=Path(sys.argv[1]);sha=sys.argv[2]
 env=dotenv_values(root/"shared/.env");lane=dotenv_values(root/"shared/lane-env/ETH_futures.env")
 p=root/"shared/state/demo/ETH_futures_exchange"

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
-# Retry recovery after deterministic timestamp regression fix; serialize VPS mutations.
+# Retry recovery with deterministic timestamps and correct preliq helper import.
 concurrency:
   group: delta-algo-demo-vps
   cancel-in-progress: false
