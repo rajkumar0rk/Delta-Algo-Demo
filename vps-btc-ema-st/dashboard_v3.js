@@ -116,7 +116,10 @@ function v3LogicPanel(){
  const left=v3Tag(grid,"div"),right=v3Tag(grid,"div");
  v3Tag(left,"h4","Entry conditions / profile");
  v3Tag(right,"h4","Exit and current journal");
- if(s.profile?.startsWith("eth_rsi14_")){
+ if(s.profile==="BTC-OI-EXPANSION-R6-FROZEN"){
+  v3Tag(left,"p","OI expansion ≥0.5%, prior 5M range breakout ≥0.05%, two 5M windows with at least 17 samples each. Max spread 0.02%.");
+  v3Tag(right,"p","SL 0.5%; TP 1.5%; timeout 4h; 5m cooldown; gap recovery exit; 250ms modeled order latency. One lot, 1×, modeled funding.");
+ }else if(s.profile?.startsWith("eth_rsi14_")){
   v3Tag(left,"p","Completed 15M RSI14 crosses 80/20; first opposite candle with depth ≥25%. Completed 1M breakout and first reclaim retest, both on correct side of completed 1H EMA50. RSI remains on favorable side of 50; next 1M open.");
   v3Tag(right,"p","4 entry ATR SL; fee protection at 3 entry ATR; trailing activation at 12 entry ATR. "+(s.profile==="eth_rsi14_chandelier"?"3 current ATR distance, never loosens.":"4 entry ATR distance.")+(s.profile==="eth_rsi14_continuation"?" Continuation failure exit after trailing activation.":"")+" Fixed five lots, 10× isolated, paper only.");
  }else if(s.profile==="rsi14_momentum_retest_c"||s.profile?.startsWith("btc_rsi14_")){
@@ -401,7 +404,7 @@ function v3DrawPerformance(data){
  const m=v3Get("v3-perf-metrics");m.replaceChildren();
  const s=data.summary;
  v3Metric(m,"Completed trades",number(s.trades),data.source==="paper_closed"?"Paper simulation":"Exchange instrument estimate");
- v3Metric(m,"Cumulative closed net",money(s.net_pnl_usd,4),"Excludes funding",tone(s.net_pnl_usd));
+ v3Metric(m,"Cumulative closed net",money(s.net_pnl_usd,4),data.funding_included?"Includes modeled funding":"Excludes funding",tone(s.net_pnl_usd));
  v3Metric(m,"Win rate",percent(s.win_rate_pct),"Completed trades only");
  v3Metric(m,"Max closed-trade drawdown",money(s.max_closed_drawdown_usd,4),"From cumulative closed P&L");
  v3Metric(m,"Average winning trade",money(s.avg_win_usd,4),"Profitable exits only","green");

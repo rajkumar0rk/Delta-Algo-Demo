@@ -68,11 +68,13 @@ BTC_RSI_LANES=(
     Lane("btc_rsi14_chandelier","BTC","futures","15M","futures_paper","btc_rsi14_chandelier","BTC · RSI14 B · Chandelier"),
 )
 RSI_LANES=(RSI_LANE,)+BTC_RSI_LANES+ETH_RSI_LANES
-RSI_BY_STATE={l.state_name:l for l in RSI_LANES}
+OI_ID="BTC-OI-EXPANSION-R6-FROZEN"
+OI_LANE=Lane(OI_ID,"BTC","futures","5M","futures_paper",OI_ID,"BTC · OI Expansion R6")
+RSI_BY_STATE={l.state_name:l for l in RSI_LANES+(OI_LANE,)}
 ETH_VARIANTS={l.id:v for l,v in zip(ETH_RSI_LANES,"ABC")}
 BTC_VARIANTS={l.id:v for l,v in zip(BTC_RSI_LANES,"AB")}
 if os.environ.get('DELTA_FUTURES_ONLY')=='1':
-    LANES=tuple(l for l in LANES if l.market=='futures')+RSI_LANES
+    LANES=tuple(l for l in LANES if l.market=='futures')+RSI_LANES+(OI_LANE,)
 BY_ID={l.id:l for l in LANES}
 SAFE_SETTINGS={
     "MODE","ASSET","MARKET","TRADING_ENABLED","FUTURES_PAPER_ENABLED",
@@ -111,7 +113,7 @@ VISIBLE_TRADE_FIELDS={
     "net_pnl_usd","reason","option_buy_ask","option_exit_bid",
     "margin_usd","liq_proxy","preliq_stop","assumed_scalper_offer",
     "signal_bar_ts","entry_fee_usd","entry_gst_usd","entry_spread_pct",
-    "market_data_source"
+    "market_data_source","modeled_funding_usd"
 }
 REPORT_LIMIT=100
 
@@ -148,6 +150,7 @@ def _rsi_readonly_db(directory):
     lane=RSI_BY_STATE[directory.name]
     asset=lane.asset
     eth=asset=="ETH"
+    oi=lane==OI_LANE
     variant=ETH_VARIANTS.get(lane.id) or BTC_VARIANTS.get(lane.id)
     quantity_key="quantity_eth" if eth else "quantity_btc"
     path=directory/"version_c.sqlite3"
@@ -162,19 +165,22 @@ def _rsi_readonly_db(directory):
         heart=json.loads(row[0]) if row else {}
         account=state.get("paper_account") or {}
         cfg=account.get("config") or {}
-        if account and (cfg.get("starting_capital_usd")!=100 or cfg.get("contracts")!=5
-                        or cfg.get("leverage")!=10 or cfg.get("margin_mode")!="isolated"
-                        or cfg.get(quantity_key)!=(.05 if eth else .005) or cfg.get("auto_margin_topup") is not False
+        if account and (cfg.get("starting_capital_usd")!=100 or cfg.get("contracts")!=(1 if oi else 5)
+                        or cfg.get("leverage")!=(1 if oi else 10) or cfg.get("margin_mode")!="isolated"
+                        or cfg.get(quantity_key)!=(.001 if oi else .05 if eth else .005) or cfg.get("auto_margin_topup") is not False
                         or cfg.get("compounding") is not False):
             raise ValueError("Version C paper account settings mismatch")
         if eth and account and (state.get("eth_variant")!=variant or cfg.get("variant")!=variant or cfg.get("asset")!="ETH"):
             raise ValueError("ETH strategy journal identity mismatch")
         if lane in BTC_RSI_LANES and account and (state.get("btc_variant")!=variant or cfg.get("variant")!=variant or cfg.get("asset")!="BTC"):
             raise ValueError("BTC strategy journal identity mismatch")
+        if oi and account and (state.get("profile")!=OI_ID or cfg.get("profile")!=OI_ID):raise ValueError("OI journal identity mismatch")
         def stamp(t):
             return datetime.fromtimestamp(float(t),timezone.utc).isoformat() if t is not None else None
         pos=state.get("position")
-        if pos:
+        if pos and oi:
+            pos=dict(pos,side="buy" if pos["side"]==1 else "sell",entry_time=pos["entry_at"],initial_stop=pos["stop"],margin_usd=pos["initial_margin_usd"],strategy_profile=OI_ID)
+        elif pos:
             pos=dict(pos,side="buy" if pos["side"]==1 else "sell",
                      entry_time=pos.get("entry_at"),initial_stop=pos["entry"]-pos["side"]*pos.get("initial_distance",1000),
                      margin_usd=pos.get("initial_margin_usd"),trail_active=pos.get("trail_active"),
@@ -183,6 +189,8 @@ def _rsi_readonly_db(directory):
         setup=state.get("setup") or state.get("pending_entry")
         signal=dict(side="buy" if setup["side"]==1 else "sell",bar_ts=setup["signal"],
                     reason=setup.get("phase"),signal_close=setup.get("level")) if setup else None
+        if oi and state.get("last_signal"):
+            s=state["last_signal"];signal=dict(side="buy" if s["side"]==1 else "sell",bar_ts=s["at"],signal_close=s["mid"],reason="OI expansion")
         schema="""
             CREATE TEMP TABLE kv(key TEXT PRIMARY KEY,value TEXT);
             CREATE TEMP VIEW events AS SELECT id,
@@ -207,11 +215,12 @@ def _rsi_readonly_db(directory):
                     'commissions_usd',(json_extract(payload,'$.entry_fee_gst_usd')+json_extract(payload,'$.exit_fee_gst_usd'))/1.18,
                     'gst_usd',(json_extract(payload,'$.entry_fee_gst_usd')+json_extract(payload,'$.exit_fee_gst_usd'))*0.18/1.18,
                     'margin_usd',json_extract(payload,'$.initial_margin_usd'),
-                    'reason',json_extract(payload,'$.reason'),'market_data_source','india_production_public_trades') AS trade_json
+                    'reason',json_extract(payload,'$.reason'),'modeled_funding_usd',json_extract(payload,'$.modeled_funding_usd'),'market_data_source','india_production_public_trades') AS trade_json
                 FROM main.events WHERE kind='trade_closed' AND json_type(payload,'$.net_pnl_usd') IN ('real','integer');
             CREATE TEMP TABLE intents(client_id TEXT,action TEXT,status TEXT,created_at INTEGER);
         """
         if eth:schema=schema.replace("'BTCUSD'","'ETHUSD'").replace("'BTC'","'ETH'").replace("$.quantity_btc","$.quantity_eth")
+        if oi:schema=schema.replace("india_production_public_trades","india_production_public_l2")
         for statement in schema.split(";"):
             if statement.strip():conn.execute(statement)
         totals=conn.execute("SELECT count(*),coalesce(sum(net_pnl_usd),0),"
@@ -232,6 +241,9 @@ def _rsi_readonly_db(directory):
                 "ticker":{"last":heart.get("last_trade_price"),"ts":heart.get("last_trade_at"),"source":"india_production_public_trades"} if heart.get("last_trade_price") is not None else None,
                 "last_market_bar":stamp(state.get("last_close")),"pending":state.get("pending_entry"),
                 "paper_exit_pending":state.get("pending_exit"),"rsi_account":account}
+        if oi:
+            pending=state.get("pending");values["pending"]=bool(pending and pending[2]=="entry");values["paper_exit_pending"]=bool(pending and pending[2]!="entry")
+            if values["ticker"]:values["ticker"].update(best_bid=heart.get("best_bid"),best_ask=heart.get("best_ask"),source="india_production_public_l2")
         conn.executemany("INSERT INTO temp.kv VALUES(?,?)",[(k,json.dumps(v,allow_nan=False)) for k,v in values.items()])
         conn.execute("PRAGMA query_only=ON")
         return conn
@@ -270,6 +282,8 @@ def _systemd():
 
 def _config(lane):
     """Allowlist only public runtime settings; never return credentials."""
+    if lane==OI_LANE:
+        return {"MODE":"demo","ASSET":"BTC","MARKET":"futures","TRADING_ENABLED":False,"FUTURES_PAPER_ENABLED":True,"FUTURES_STRATEGY_PROFILE":OI_ID,"MARGIN_MODE":"isolated","PORTFOLIO_BUDGET_USD":100,"LEVERAGE":1,"FIXED_LOTS":1,"QUANTITY_BTC":.001,"AUTO_MARGIN_TOPUP":False,"COMPOUNDING":False},STATE_ROOT/lane.state_name,None
     if lane in RSI_LANES:
         eth=lane.asset=="ETH"
         return {"MODE":"demo","ASSET":lane.asset,"MARKET":"futures","TRADING_ENABLED":False,
@@ -321,7 +335,7 @@ def _config(lane):
 
 def _read_lane(lane,units,now):
     cfg,directory,config_error=_config(lane)
-    service="delta-algo-demo-rsi14-version-c.service" if lane.id==RSI_LANE.id else ("delta-algo-demo-"+lane.id+".service" if lane in ETH_RSI_LANES+BTC_RSI_LANES else "delta-algo-demo@"+lane.id+".service")
+    service="delta-algo-demo-rsi14-version-c.service" if lane.id==RSI_LANE.id else ("delta-algo-demo-"+lane.id+".service" if lane in ETH_RSI_LANES+BTC_RSI_LANES+(OI_LANE,) else "delta-algo-demo@"+lane.id+".service")
     sysd=units.get(service)
     state=sysd["active"] if sysd else "unknown"
     result=dict(
@@ -449,7 +463,7 @@ def _read_lane(lane,units,now):
                 "ROUND(SUM(gst_usd),4) AS gst "
                 "FROM paper_trades GROUP BY substr(closed_at_utc,1,7) ORDER BY month DESC LIMIT 24")
             result["stats_note"]="Forward quote-based paper fills; opening positions marked only when a fresh bid exists. Each paper wallet is independent; not actual exchange equity."
-        if lane in RSI_LANES:
+        if lane in RSI_LANES+(OI_LANE,):
             result["current_atr"]=heart.get("current_atr")
             result["fee_model"]="0.05% fee + 18% GST per side (0.059% effective); simulated traded prices"
             result["stats_note"]="RSI fixed five-lot 10× isolated paper wallet. Trade-price equity estimate, not a bid or exchange fill. Funding and actual liquidation unverified; prior points-only records excluded."
@@ -461,6 +475,11 @@ def _read_lane(lane,units,now):
             result["execution_transport"]=heart.get("execution_transport")
             result["reorder_window_s"]=heart.get("reorder_window_s")
             result["max_emission_age_s"]=heart.get("max_emission_age_s")
+        if lane==OI_LANE:
+            result["fee_model"]="0.059% per side; modeled 8h public funding, adverse 1% cap if missing"
+            result["stats_note"]="One-lot 1× L2 paper simulation; closed net includes modeled funding. No actual exchange fills or settlements. Single live book connection; gaps force recovery exit."
+            result["oi_metrics"]={k:heart.get(k) for k in ("book_verified","oi","oi_age_s","funding_rate","index_price","sample_count","signal_ready","gaps","trades_observed")}
+            result["observed_drawdown_pct"]=snap.get("observed_drawdown_pct")
         if result["halted"]:
             result["state"]="halted"
         elif config_error:
@@ -644,8 +663,10 @@ def v3_performance(lane:str):
         if target.mode!="futures_order":
             stats=_get(conn,"paper_stats") or {}
             baseline=stats.get("starting_balance_usd")
-        return performance_series(records,baseline=baseline,
+        result=performance_series(records,baseline=baseline,
                                   exchange=target.mode=="futures_order")
+        if target==OI_LANE:result["funding_included"]=True;result["funding_mode"]="modeled_public_proxy"
+        return result
     except (ValueError,TypeError,KeyError,sqlite3.Error) as exc:
         raise HTTPException(409,"Performance history is incomplete or invalid ("+
                             type(exc).__name__+")")

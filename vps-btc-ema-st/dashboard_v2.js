@@ -107,7 +107,18 @@ function renderDetails(){
  appendTextRow(config,"Instrument",s.asset+"USD");
  appendTextRow(config,"Strategy timeframe",s.timeframe+" · closed candles only");
  appendTextRow(config,"Execution",(s.profile==="rsi14_momentum_retest_c"||s.profile?.startsWith("eth_rsi14_")||s.profile?.startsWith("btc_rsi14_"))?"Trade-stream PAPER":s.paper?"Quote-based PAPER":"Delta DEMO exchange orders");
- if(s.profile?.startsWith("eth_rsi14_")){
+ if(s.profile==="BTC-OI-EXPANSION-R6-FROZEN"){
+  appendTextRow(config,"Signal logic","OI +0.5% · prior 5M range breakout 0.05% · 15s evaluation");
+  appendTextRow(config,"Execution","CRC-verified top 10 book · 250ms simulated delay");
+  appendTextRow(config,"Stop / target","0.5% / 1.5%");
+  appendTextRow(config,"Max hold / cooldown","4h / 5m");
+  appendTextRow(config,"Maximum spread","0.02%");
+  appendTextRow(config,"Sizing","1 lot (0.001 BTC) · 1× · $100");
+  appendTextRow(config,"OI",number(s.oi_metrics?.oi));
+  appendTextRow(config,"Window ready",s.oi_metrics?.signal_ready?"Yes":"Warming");
+  appendTextRow(config,"Valid samples",number(s.oi_metrics?.sample_count));
+  appendTextRow(config,"Funding","Modeled 8h settlements");
+ }else if(s.profile?.startsWith("eth_rsi14_")){
   appendTextRow(config,"Signal logic","RSI14 80/20 · first 25% pullback · 1M breakout/retest · completed 1H EMA50");
   appendTextRow(config,"Initial stop","4 × entry ATR14 (15M)");
   appendTextRow(config,"Fee protection","3 × entry ATR · fee-inclusive breakeven");
@@ -297,7 +308,7 @@ async function refresh(){
   const response=await fetch("/api/dashboard",{cache:"no-store"});
   if(!response.ok)throw Error("Server returned "+response.status);
   const data=await response.json();
-  if(!Array.isArray(data.lanes)||data.lanes.length!==data.bot_services||![8,10].includes(data.bot_services))throw Error("Unexpected trading bot count");
+  if(!Array.isArray(data.lanes)||data.lanes.length!==data.bot_services||![8,10,11].includes(data.bot_services))throw Error("Unexpected trading bot count");
   const init=model===null;model=data;
   if(init)initSelectors();
   $("error").classList.remove("visible");

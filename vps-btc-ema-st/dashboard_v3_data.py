@@ -66,6 +66,7 @@ def read_completed_trades(conn, lane_mode):
             liquidation_charges_usd=0.0,
             reason=detail.get("reason"),
             market_data_source=detail.get("market_data_source","legacy_unspecified"),
+            modeled_funding_usd=detail.get("modeled_funding_usd"),
             source="paper_closed",
         ))
     return sorted(entries, key=lambda r: _utc_timestamp(r["closed_at_utc"]))

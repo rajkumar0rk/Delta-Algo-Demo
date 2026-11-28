@@ -58,7 +58,9 @@ class Engine:
         p=self.state["position"]
         if not p:return
         while p["next_funding"]<=t:
-            due=p["next_funding"];rate=self.state.get("funding_rate");idx=self.state.get("index")
+            due=p["next_funding"];evidence=self.state.get("settlement_evidence") or {}
+            rate,idx=evidence.get(str(due),(self.state.get("funding_rate"),self.state.get("index")))
+            evidence.pop(str(due),None)
             valid=rate and rate[2]==due and 0<due-rate[0]<=300*NS and idx and 0<due-idx[0]<=300*NS
             amount=-p["side"]*LOT*idx[1]*rate[1] if valid else -LOT*max(mid,p["entry"])*CAP
             p["funding"]+=amount;p["funding_count"]+=1
@@ -69,8 +71,8 @@ class Engine:
         # exists, defer until recovery; do not substitute post-boundary observations.
         p=self.state["position"]
         if p and p["next_funding"]<=t:
-            if self.quote:self.funding(t,sum(self.quote)/2)
-            else:return
+            due=p["next_funding"];evidence=self.state.setdefault("settlement_evidence",{})
+            evidence.setdefault(str(due),[self.state.get("funding_rate"),self.state.get("index")])
         try:
             if m.get("type")=="funding_rate" and m.get("sy")=="BTCUSD":
                 rate=float(m["fr"])/100.;due=int(m["nfr"])*1000
@@ -128,7 +130,7 @@ class Engine:
                 account["max_realized_drawdown_usd"]=max(account["max_realized_drawdown_usd"],account["peak_wallet_usd"]-account["wallet_usd"])
                 self.event("trade_closed",**p,exit=fill,exit_at=t/NS,reason=why,gross_pnl_usd=gross,
                            entry_fee_gst_usd=entry_fee,exit_fee_gst_usd=exit_fee,net_pnl_usd=net,modeled_funding_usd=p["funding"])
-                self.state["position"]=p=None;self.state["cool"]=t+300*NS
+                self.state["position"]=p=None;self.state["cool"]=t+300*NS;self.state.pop("settlement_evidence",None)
         if p:
             price=bp if p["side"]==1 else ap;move=p["side"]*(price/p["entry"]-1)
             eq=self.snapshot()["equity_usd"];self.peak=max(self.peak,eq);self.dd=max(self.dd,(self.peak-eq)/self.peak)
