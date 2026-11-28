@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
-# Serialize with dashboard deployment to preserve dashboard's eight-PID guard.
+# Retry recovery after deterministic timestamp regression fix; serialize VPS mutations.
 concurrency:
   group: delta-algo-demo-vps
   cancel-in-progress: false

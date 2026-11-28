@@ -13,7 +13,7 @@ from bot import Bot
 def test_demo_mark_feed_rejects_stale_wrong_and_out_of_order():
     wake=threading.Event()
     feed=DemoMarkFeed("BTCUSD",wake)
-    now=time.time()
+    now=1795798869.0  # exact second; avoid float rounding into a future microsecond
     packet={"type":"mark_price","sy":"MARK:BTCUSD","p":"80000","ts":int(now*1e6)}
     assert not feed.accept({**packet,"sy":"MARK:ETHUSD"},now)
     assert not feed.accept({**packet,"ts":int((now-5)*1e6)},now)
@@ -22,6 +22,7 @@ def test_demo_mark_feed_rejects_stale_wrong_and_out_of_order():
     assert wake.is_set()
     assert feed.latest(now)[0]==80000
     assert not feed.accept(packet,now)
+    assert not feed.accept({**packet,"ts":int((now+.001)*1e6)},now)
     assert feed.latest(now+5) is None
 
 
