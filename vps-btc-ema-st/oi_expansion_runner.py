@@ -1,0 +1,83 @@
+"""Public-only BTC L2 paper runner. No exchange credentials, no orders."""
+import argparse,json,time,math,os
+from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+import requests
+from oi_book import DeltaBook,BadBook
+from oi_expansion import Engine,ID,NS
+from rsi_version_c_runner import Journal
+from public_market import PublicMarket
+from paper_quote_feed import PRODUCTION_WS
+
+def poll_oi():
+    r=requests.get("https://api.india.delta.exchange/v2/tickers/BTCUSD",timeout=8);r.raise_for_status()
+    obj=r.json()["result"]
+    if obj["symbol"]!="BTCUSD":raise ValueError("wrong OI symbol")
+    x=float(obj["oi"])
+    if not math.isfinite(x) or x<=0:raise ValueError("invalid OI")
+    return x
+
+def main():
+    import websocket
+    p=argparse.ArgumentParser();p.add_argument("--state-dir",required=True,type=Path);args=p.parse_args()
+    if args.state_dir.name!=ID or os.environ.get("TRADING_ENABLED","false").lower()!="false":raise RuntimeError("paper-only lane")
+    client=PublicMarket()
+    try:
+        product=client.product("BTCUSD")
+        assert product["symbol"]=="BTCUSD" and product["contract_type"]=="perpetual_futures" and float(product["contract_value"])==.001
+    finally:client.session.close()
+    j=Journal(args.state_dir);e=Engine(j.saved);e.gap(time.time_ns(),"restart")
+    channels=[dict(name=n,symbols=["BTCUSD"]) for n in ("ob_updates","trades","funding_rate")]+[dict(name="spot_price",symbols=[".DEXBTUSD"])]
+    last_heartbeat=0.;next_oi=0.;future=None;delay=1
+    def heartbeat():
+        t=time.time_ns();rate=e.state.get("funding_rate");idx=e.state.get("index")
+        fresh=e.last is not None and 0<=t-e.last<=5*NS
+        oi_ok=bool(e.ois and t-e.ois[-1][0]<=900*NS)
+        rate_ok=bool(rate and t-rate[0]<=300*NS and rate[2]>t)
+        idx_ok=bool(idx and t-idx[0]<=300*NS)
+        return dict(now=t/NS,profile=ID,asset="BTC",symbol="BTCUSD",paper=True,trading_enabled=False,
+                    market_data_status="healthy" if fresh and oi_ok and rate_ok and idx_ok else "warming" if fresh else "degraded",
+                    market_data_source="india_production_public_l2",execution_transport="websocket",
+                    book_verified=fresh,oi=e.ois[-1][1] if oi_ok else None,oi_age_s=(t-e.ois[-1][0])/NS if e.ois else None,
+                    funding_rate=rate[1] if rate_ok else None,index_price=idx[1] if idx_ok else None,
+                    sample_count=len(e.rows),signal_ready=bool(e.rows and e.rows[0][0]<=t-600*NS and len(e.ois)>=2),
+                    last_trade_price=sum(e.quote)/2 if e.quote else None,last_trade_at=e.last/NS if e.last else None,
+                    best_bid=e.quote[0] if e.quote else None,best_ask=e.quote[1] if e.quote else None,
+                    paper_account=e.snapshot(),gaps=e.gaps,trades_observed=e.trade_count)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            while True:
+                ws=None;book=DeltaBook();connected=time.monotonic()
+                try:
+                    ws=websocket.create_connection(PRODUCTION_WS,timeout=8);ws.send(json.dumps({"type":"subscribe","payload":{"channels":channels}}));ws.send('{"type":"enable_heartbeat"}');ws.settimeout(.25)
+                    while True:
+                        msg=None
+                        try:msg=json.loads(ws.recv())
+                        except websocket.WebSocketTimeoutException:pass
+                        t=time.time_ns()
+                        if future is not None and future.done():
+                            try:e.oi(t,future.result())
+                            except Exception as ex:e.event("oi_poll_failed",error_type=type(ex).__name__)
+                            future=None
+                        if future is None and time.monotonic()>=next_oi:
+                            future=pool.submit(poll_oi);next_oi=time.monotonic()+600
+                        if isinstance(msg,dict):
+                            typ=msg.get("type")
+                            if typ=="ob_updates" and msg.get("sy")=="BTCUSD":
+                                book.update(msg);b,a=book.levels();e.book(t,b,a);delay=1
+                            elif typ in ("funding_rate","spot_price"):e.public(t,msg)
+                            elif typ=="trades" and msg.get("sy")=="BTCUSD":e.trade_count+=1
+                        if (e.last is not None and t-e.last>5*NS) or (e.last is None and time.monotonic()-connected>10):raise BadBook("book_silence")
+                        if time.monotonic()-last_heartbeat>=2:
+                            j.save(e,heartbeat());last_heartbeat=time.monotonic()
+                        elif e.events or e.state.get("pending")!= (j.saved or {}).get("pending") or e.state.get("position")!=(j.saved or {}).get("position"):
+                            j.save(e)
+                except (KeyboardInterrupt,SystemExit):raise
+                except Exception as ex:
+                    e.gap(time.time_ns(),type(ex).__name__+":"+str(ex)[:100]);j.save(e,heartbeat());time.sleep(delay);delay=min(30,delay*2)
+                finally:
+                    if ws:
+                        try:ws.close(timeout=1)
+                        except Exception:pass
+    finally:j.close()
+if __name__=="__main__":main()
