@@ -10,7 +10,9 @@ export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
 exec 9>"$ROOT/shared/.shared_market_data_deploy.lock";flock -n 9
 units="$HOME/.config/systemd/user";mkdir -p "$units" "$STAGE"
 cp "$SRC/shared_market_data.py" "$SRC/shared_feed_client.py" "$STAGE/"
-"$PY" -m pip install --disable-pip-version-check --target "$STAGE" 'aiohttp>=3.11,<4'
+"$PY" -m pip install --disable-pip-version-check --target "$STAGE" 'aiohttp>=3.11,<4' 'websocket-client>=1.8,<2'
+# The current bot venv intentionally lacks websocket-client; use the staged dependency.
+PYTHONPATH="$STAGE" "$PY" -c 'import aiohttp,websocket;print("SHARED_PROBE_DEPENDENCIES_OK",websocket.__version__)'
 UNIT=delta-algo-demo-market-data.service
 unitfile="$units/$UNIT"
 if [[ ! -e "$unitfile" ]];then
@@ -42,7 +44,7 @@ done
 # Verify actual local public REST response and cache hit.
 for n in 1 2;do curl -fsS --max-time 15 http://127.0.0.1:8770/v2/products/BTCUSD | "$PY" -c 'import json,sys;v=json.load(sys.stdin);assert v["success"] and v["result"]["symbol"]=="BTCUSD"';done
 curl -fsS http://127.0.0.1:8770/health | "$PY" -c 'import json,sys;d=json.load(sys.stdin);assert d["counts"]["rest_hits"]>=1;print("SHARED_REST_CACHE_VERIFIED",d["counts"])'
-"$PY" - <<'PY'
+PYTHONPATH="$STAGE" "$PY" - <<'PY'
 import websocket,json,time
 for symbol in ("BTCUSD","ETHUSD"):
     w=websocket.create_connection("ws://127.0.0.1:8770/ws",timeout=8)
@@ -79,7 +81,11 @@ for id in "${ids[@]}";do
  lane="delta-algo-demo-$id.service"
  [[ "$id" != BTC_rsi14_version_c ]] || lane=delta-algo-demo-rsi14-version-c.service
  state="$ROOT/shared/state/demo/$id";drop="$units/$lane.d/99-shared-public-feed.conf"
- if [[ -e "$drop" ]];then echo "SHARED_ALREADY_CONFIGURED $id";continue;fi
+ [[ "$id" != BTC_rsi14_version_c ]] || state="$ROOT/shared/state/demo/BTC_rsi14_version_c_points"
+ if [[ -e "$drop" ]];then
+    if systemctl --user is-active --quiet "$lane" && health "$state";then echo "SHARED_ALREADY_CONFIGURED_VERIFIED $id";continue;fi
+    echo "SHARED_EXISTING_MIGRATION_UNHEALTHY $id";exit 5
+ fi
  if ! systemctl --user is-active --quiet "$lane" || ! flat "$state";then echo "SHARED_MIGRATION_SKIPPED $id busy_or_unverified";continue;fi
  pid="$(systemctl --user show "$lane" -p MainPID --value)"
  [[ "$pid" =~ ^[1-9][0-9]*$ ]]
@@ -90,6 +96,7 @@ for id in "${ids[@]}";do
  cp "$oldcwd/"*.py "$target/"
  cp "$SRC/shared_feed_client.py" "$target/"
  for d in "$oldcwd"/websocket "$oldcwd"/websocket_client*.dist-info;do [[ ! -d "$d" ]] || ln -sfn "$d" "$target/$(basename "$d")";done
+ [[ -d "$target/websocket" ]] || ln -sfn "$STAGE/websocket" "$target/websocket"
  "$PY" - "$pid" "$oldcwd" "$target" "$state" <<'PY'
 import sys
 from pathlib import Path
@@ -113,8 +120,17 @@ PY
  "$PY" -m compileall -q "$target"
  # No open/pending position can cross the migration boundary. A missed
  # historical setup is discarded by the runner's normal gap logic.
+ # Roll back only this lane if an unexpected installer error occurs after stop.
+ rollback_lane(){
+   trap - EXIT
+   systemctl --user stop "$lane" || true
+   rm -f "$drop";systemctl --user daemon-reload || true
+   systemctl --user start "$lane" || true
+   echo "SHARED_MIGRATION_ROLLED_BACK $id"
+ }
+ trap rollback_lane EXIT
  systemctl --user stop "$lane"
- if ! flat "$state";then systemctl --user start "$lane";echo "SHARED_MIGRATION_SKIPPED $id changed_during_stop";continue;fi
+ if ! flat "$state";then trap - EXIT;systemctl --user start "$lane";echo "SHARED_MIGRATION_SKIPPED $id changed_during_stop";continue;fi
  mkdir -p "$(dirname "$drop")"
  cat > "$drop" <<EOF
 [Service]
@@ -132,11 +148,9 @@ EOF
     done
  fi
  if [[ "$ok" != true ]];then
-    systemctl --user stop "$lane"
-    rm -f "$drop";systemctl --user daemon-reload
-    systemctl --user start "$lane"
-    echo "SHARED_MIGRATION_ROLLED_BACK $id";exit 5
+    rollback_lane;exit 5
  fi
+ trap - EXIT
  echo "SHARED_MIGRATION_VERIFIED $id"
 done
 curl -fsS http://127.0.0.1:8770/health | "$PY" -c 'import json,sys;print("SHARED_MARKET_DATA_FINAL",json.load(sys.stdin))'
