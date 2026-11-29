@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Read-only audit. No service restarts, credential reads or order writes.
+set -Eeuo pipefail
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+python3 - "$HOME/delta-algo-demo" <<'PY'
+import json,sys,sqlite3,time,subprocess,urllib.request,shutil
+from pathlib import Path
+root=Path(sys.argv[1])
+def get(port,path):
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}",timeout=10) as r:return json.load(r)
+def unit(name):
+    p=subprocess.run(["systemctl","--user","show",name,"-p","ActiveState","-p","MainPID","-p","MemoryCurrent","-p","CPUUsageNSec","-p","NRestarts"],capture_output=True,text=True,check=True)
+    return dict(x.split("=",1) for x in p.stdout.splitlines() if "=" in x)
+def dbread(path,query):
+    with sqlite3.connect(f"file:{path}?mode=ro",uri=True,timeout=3) as db:
+        db.execute("PRAGMA query_only=ON")
+        return db.execute(query).fetchall()
+ids=["BTC_rsi14_version_c_points","btc_rsi14_fixed_trailing","btc_rsi14_chandelier","btc_rsi14_swing_chandelier_d","eth_rsi14_fixed_trailing","eth_rsi14_chandelier","eth_rsi14_continuation","eth_rsi14_swing_chandelier_d"]
+lanes=get(8765,"/api/dashboard")["lanes"]
+print("AUDIT_BOTS",len(lanes),[(x["id"],x.get("state")) for x in lanes],flush=True)
+assert len(lanes)==13
+bad=[x["id"] for x in lanes if x.get("state")!="healthy" or x.get("halted")]
+for id in ids:
+    db=root/"shared/state/demo"/id/"version_c.sqlite3"
+    h=json.loads(dbread(db,"SELECT payload FROM heartbeat WHERE id=1")[0][0])
+    print("AUDIT_RSI",id,{k:h.get(k) for k in ("runtime_revision","common_transport","receive_time_stop_enabled","shared_live_indicators_enabled","shared_indicator_hits","shared_indicator_misses","quote_evidence_samples","quote_evidence_age_s","market_data_status")},flush=True)
+    assert h["trading_enabled"] is False and h["runtime_revision"]==2
+    assert h["common_transport"] and h["receive_time_stop_enabled"] and h["shared_live_indicators_enabled"]
+oi=root/"shared/state/demo/BTC-OI-EXPANSION-R6-FROZEN/version_c.sqlite3"
+s=json.loads(dbread(oi,"SELECT payload FROM state WHERE id=1")[0][0])
+h=json.loads(dbread(oi,"SELECT payload FROM heartbeat WHERE id=1")[0][0])
+print("AUDIT_OI",{"position_open":bool(s.get("position")),"pending":bool(s.get("pending")),"shared_oi_rest":h.get("shared_oi_rest",False),"book_verified":h.get("book_verified"),"observed_risk_persisted":"observed_risk" in s,"retry_timer":unit("delta-algo-demo-oi-flat-migration.timer")["ActiveState"]},flush=True)
+for asset in ("BTC","ETH"):
+    db=root/"shared/state/demo"/(asset+"_futures_exchange")/"bot.sqlite3"
+    rows=dbread(db,"SELECT value FROM kv WHERE key='wallet_sync_status'")
+    status=json.loads(rows[0][0]) if rows else {}
+    schema=dbread(db,"PRAGMA table_info(wallet_transactions)")
+    print("AUDIT_DEMO_WALLET",asset,{"sync_status":status.get("status"),"row_count":dbread(db,"SELECT count(*) FROM wallet_transactions")[0][0],"schema_columns":[x[1] for x in schema]},flush=True)
+    if "transaction_type" in [x[1] for x in schema]:
+        print("AUDIT_DEMO_TRANSACTION_TYPES",asset,dbread(db,"SELECT transaction_type,count(*) FROM wallet_transactions GROUP BY transaction_type"),flush=True)
+for port in (8770,8771):
+    h=get(port,"/health")
+    print("AUDIT_HUB",port,{"clients":h["local_clients"],"upstream":{k:v["connected"] for k,v in h["upstream"].items()},"counts":h["counts"],"ages":h["ages"]},flush=True)
+ledger=get(8773,"/health")
+print("AUDIT_PAPER_LEDGER",{"lanes":len(ledger["lanes"]),"positions":ledger["positions"],"limits":ledger["limits"],"errors":ledger["errors"],"market":ledger["market"],"actual_fills":ledger["actual_exchange_fills"],"actual_funding":ledger["actual_exchange_funding"],"actual_liquidation":ledger["actual_exchange_liquidation"]},flush=True)
+assert len(ledger["lanes"])==8 and not ledger["errors"] and ledger["last_scan_age_s"]<5
+observer=get(8772,"/health")
+print("AUDIT_RESOURCES",observer["metrics"].get("resources"),"indicators",{k:v["status"] for k,v in observer["indicators"].items()},flush=True)
+print("AUDIT_PORTFOLIO",observer["risk"],flush=True)
+p=subprocess.run(["systemctl","--user","list-units","--type=service","--all","--no-legend","--plain","delta-algo-demo*"],capture_output=True,text=True,check=True)
+for name in [x.split()[0] for x in p.stdout.splitlines() if x.split()]:print("AUDIT_UNIT",name,unit(name),flush=True)
+print("AUDIT_DISK_FREE_BYTES",shutil.disk_usage(root).free,flush=True)
+print("AUDIT_HEALTH",{"healthy":13-len(bad),"total":13,"unhealthy":bad},flush=True)
+if bad:raise SystemExit("AUDIT_HEALTH_FAILED")
+print("AUDIT_READ_ONLY_COMPLETE",flush=True)
+PY
