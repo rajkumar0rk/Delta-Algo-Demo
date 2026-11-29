@@ -10,8 +10,11 @@ from public_market import PublicMarket
 from paper_quote_feed import PRODUCTION_WS
 
 def poll_oi():
-    r=requests.get("https://api.india.delta.exchange/v2/tickers/BTCUSD",timeout=8);r.raise_for_status()
-    obj=r.json()["result"]
+    # Keep the frozen cadence and independent sequence-validated L2 feed.
+    # Only the public product and OI REST reads use the resilient hub.
+    c=PublicMarket()
+    try:obj=c.ticker("BTCUSD")
+    finally:c.session.close()
     if obj["symbol"]!="BTCUSD":raise ValueError("wrong OI symbol")
     x=float(obj["oi"])
     if not math.isfinite(x) or x<=0:raise ValueError("invalid OI")
@@ -42,7 +45,7 @@ def main():
         return dict(now=t/NS,profile=ID,asset="BTC",symbol="BTCUSD",paper=True,trading_enabled=False,
                     market_data_status="healthy" if fresh and oi_ok and rate_ok and idx_ok else "warming" if fresh else "degraded",
                     market_data_source="india_production_public_l2",execution_transport="websocket",
-                    book_verified=fresh,oi=e.ois[-1][1] if oi_ok else None,oi_age_s=(t-e.ois[-1][0])/NS if e.ois else None,
+                    shared_oi_rest=os.environ.get("DELTA_RESILIENT_PUBLIC_FEED")=="1",book_verified=fresh,oi=e.ois[-1][1] if oi_ok else None,oi_age_s=(t-e.ois[-1][0])/NS if e.ois else None,
                     funding_rate=rate[1] if rate_ok else None,index_price=idx[1] if idx_ok else None,oi_poll_interval_s=oi_interval,
                     sample_count=len(e.rows),signal_ready=bool(e.rows and e.rows[0][0]<=t-600*NS and len(e.ois)>=2),
                     last_trade_price=sum(e.quote)/2 if e.quote else None,last_trade_at=e.last/NS if e.last else None,

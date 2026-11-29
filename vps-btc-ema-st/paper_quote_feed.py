@@ -1,5 +1,6 @@
 """Production-only paper quotes; mark, L1 and last price retain distinct timestamps."""
 import json
+import os
 import math
 import threading
 import time
@@ -95,22 +96,29 @@ class PaperQuoteFeed:
     def run(self):
         import websocket
         backoff=1
+        from resilient_public_client import StreamFailover
+        shared=os.environ.get('DELTA_RESILIENT_PUBLIC_FEED')=='1'
+        feed=StreamFailover() if shared else None
         while not self.stopped.is_set():
             conn=None
             try:
-                conn=websocket.create_connection(PRODUCTION_WS,timeout=7)
+                conn=feed.connect(websocket,timeout=7) if feed else websocket.create_connection(PRODUCTION_WS,timeout=7)
                 conn.send(json.dumps({"type":"subscribe","payload":{"channels":[
                     {"name":"mark_price","symbols":["MARK:"+self.symbol]},
                     {"name":"ob_l1","symbols":[self.symbol]},
                     {"name":"ticker","symbols":[self.symbol]}]}}))
+                last_valid=time.monotonic()
                 while not self.stopped.is_set():
                     raw=conn.recv()
                     if not raw:break
                     if self.accept(json.loads(raw)):backoff=1
+                    if self.latest() is not None:last_valid=time.monotonic()
+                    if time.monotonic()-last_valid>15:raise RuntimeError('incomplete quote feed')
             except Exception:
                 pass
             finally:
-                with self.lock:self.parts.clear()
+                with self.lock:self.parts.clear();self.queue.clear()
+                if feed:feed.failed()
                 self.wake.set()
                 if conn:
                     try:conn.close(timeout=1)

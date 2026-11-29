@@ -98,7 +98,13 @@ def validate_futures_quote(ticker, symbol, max_age, max_spread_pct=0.30, now=Non
 class PublicMarket:
     """Bounded GET-only public client pinned to India's PRODUCTION data host."""
     def __init__(self):
-        self.session = requests.Session()
+        # Only opted-in production-public readers are routed; private Demo
+        # account/order/mark-price connections are not handled here.
+        import os
+        if os.environ.get("DELTA_RESILIENT_PUBLIC_FEED")=="1":
+            from resilient_public_client import PublicSession
+            self.session=PublicSession()
+        else:self.session = requests.Session()
         self.session.headers.update({"Accept": "application/json",
                                      "User-Agent": "delta-demo-public-market-v1/1.0",
                                      "Cache-Control": "no-cache"})
