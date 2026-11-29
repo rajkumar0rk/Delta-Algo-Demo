@@ -19,7 +19,10 @@ def read(path):
 
 data=read("/api/dashboard")
 lanes=data.get("lanes")
-expected={"BTC_futures","ETH_futures","BTC_futures_paper15m","ETH_futures_paper15m","BTC_rsi14_version_c","eth_rsi14_fixed_trailing","eth_rsi14_chandelier","eth_rsi14_continuation","btc_rsi14_fixed_trailing","btc_rsi14_chandelier","BTC-OI-EXPANSION-R6-FROZEN"}
+expected={"BTC_futures","ETH_futures","BTC_futures_paper15m","ETH_futures_paper15m","BTC_rsi14_version_c","eth_rsi14_fixed_trailing","eth_rsi14_chandelier","eth_rsi14_continuation","btc_rsi14_fixed_trailing","btc_rsi14_chandelier","BTC-OI-EXPANSION-R6-FROZEN","btc_rsi14_swing_chandelier_d"}
+import subprocess
+if subprocess.run(["systemctl","--user","is-enabled","--quiet","delta-algo-demo-eth_rsi14_swing_chandelier_d.service"]).returncode==0:
+    expected.add("eth_rsi14_swing_chandelier_d")
 if not isinstance(lanes,list) or {l.get("id") for l in lanes}!=expected:
     raise SystemExit("HEALTH_WATCH_FAILURE=unexpected_strategy_count")
 observed=datetime.fromisoformat(str(data["fetched_at_utc"]).replace("Z","+00:00"))
@@ -62,5 +65,5 @@ print("WATCH_CHECKED_UTC",datetime.now(timezone.utc).isoformat(),flush=True)
 if unsafe:
     print("OPERATIONAL_ALERT",json.dumps(unsafe),flush=True)
     raise SystemExit(2)
-print("HEALTH_WATCH_PASS=11/11 healthy with no active journal safety alerts",flush=True)
+print(f"HEALTH_WATCH_PASS={len(expected)}/{len(expected)} healthy with no active journal safety alerts",flush=True)
 PY

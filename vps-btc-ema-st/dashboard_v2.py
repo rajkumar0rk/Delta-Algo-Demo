@@ -62,6 +62,7 @@ ETH_RSI_LANES=(
     Lane("eth_rsi14_fixed_trailing","ETH","futures","15M","futures_paper","eth_rsi14_fixed_trailing","ETH · RSI14 A · Fixed ATR"),
     Lane("eth_rsi14_chandelier","ETH","futures","15M","futures_paper","eth_rsi14_chandelier","ETH · RSI14 B · Chandelier"),
     Lane("eth_rsi14_continuation","ETH","futures","15M","futures_paper","eth_rsi14_continuation","ETH · RSI14 C · Continuation"),
+    Lane("eth_rsi14_swing_chandelier_d","ETH","futures","15M","futures_paper","eth_rsi14_swing_chandelier_d","ETH · RSI14 D · Swing Chandelier"),
 )
 BTC_RSI_LANES=(
     Lane("btc_rsi14_fixed_trailing","BTC","futures","15M","futures_paper","btc_rsi14_fixed_trailing","BTC · RSI14 A · Fixed trailing"),
@@ -72,7 +73,7 @@ RSI_LANES=(RSI_LANE,)+BTC_RSI_LANES+ETH_RSI_LANES
 OI_ID="BTC-OI-EXPANSION-R6-FROZEN"
 OI_LANE=Lane(OI_ID,"BTC","futures","5M","futures_paper",OI_ID,"BTC · OI Expansion R6")
 RSI_BY_STATE={l.state_name:l for l in RSI_LANES+(OI_LANE,)}
-ETH_VARIANTS={l.id:v for l,v in zip(ETH_RSI_LANES,"ABC")}
+ETH_VARIANTS={l.id:v for l,v in zip(ETH_RSI_LANES,"ABCD")}
 BTC_VARIANTS={l.id:v for l,v in zip(BTC_RSI_LANES,"ABD")}
 if os.environ.get('DELTA_FUTURES_ONLY')=='1':
     LANES=tuple(l for l in LANES if l.market=='futures')+RSI_LANES+(OI_LANE,)
@@ -190,7 +191,7 @@ def _rsi_readonly_db(directory):
         setup=state.get("setup") or state.get("pending_entry")
         signal=dict(side="buy" if setup["side"]==1 else "sell",bar_ts=setup["signal"],
                     reason=setup.get("phase"),signal_close=setup.get("level")) if setup else None
-        if lane.id=="btc_rsi14_swing_chandelier_d" and pos and state.get("current_atr") and heart.get("tick_size"):
+        if lane.id in ("btc_rsi14_swing_chandelier_d","eth_rsi14_swing_chandelier_d") and pos and state.get("current_atr") and heart.get("tick_size"):
             tick=heart["tick_size"];pos["trailing_distance_points"]=math.ceil(3*state["current_atr"]/tick)*tick
         if oi and state.get("last_signal"):
             s=state["last_signal"];signal=dict(side="buy" if s["side"]==1 else "sell",bar_ts=s["at"],signal_close=s["mid"],reason="OI expansion")
@@ -468,7 +469,7 @@ def _read_lane(lane,units,now):
             result["stats_note"]="Forward quote-based paper fills; opening positions marked only when a fresh bid exists. Each paper wallet is independent; not actual exchange equity."
         if lane in RSI_LANES+(OI_LANE,):
             result["current_atr"]=heart.get("current_atr")
-            if lane.id=="btc_rsi14_swing_chandelier_d":result["ema4"]=heart.get("ema4")
+            if lane.id in ("btc_rsi14_swing_chandelier_d","eth_rsi14_swing_chandelier_d"):result["ema4"]=heart.get("ema4")
             result["fee_model"]="0.05% fee + 18% GST per side (0.059% effective); simulated traded prices"
             result["stats_note"]="RSI fixed five-lot 10× isolated paper wallet. Trade-price equity estimate, not a bid or exchange fill. Funding and actual liquidation unverified; prior points-only records excluded."
             result["paper_account"]=_clean(_get(conn,"rsi_account"))
