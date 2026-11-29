@@ -20,7 +20,7 @@ def read_seed(root,asset,cutoff,profile,loader):
             if len(groups)!=3:raise ValueError("invalid seed groups")
             for bars,seconds,count,end in zip(groups,(900,3600,60),(256,1024 if profile=="swing" else 256,(cutoff%3600)//60),(cutoff//900*900,cutoff//3600*3600,cutoff)):
                 if len(bars)!=count or any(b.ts!=end-count*seconds+i*seconds for i,b in enumerate(bars)):raise ValueError("seed continuity")
-            return groups
+            return tuple(list(bars) for bars in groups)
         try:
             obj=json.loads(path.read_text())
             if obj["key"]!=key:raise ValueError("wrong seed identity")
