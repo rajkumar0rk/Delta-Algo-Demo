@@ -64,6 +64,8 @@ class Ledger:
             self.event(id,now,"ledger_started",source_cursor=cursor,starting_capital=capital)
     def event(self,id,now,kind,**payload):
         self.db.execute("INSERT INTO events(lane,at,kind,payload) VALUES(?,?,?,?)",(id,now,kind,self._json(payload)))
+    def advance_cursor(self,id,seq):
+        with self.db:self.db.execute("UPDATE lanes SET cursor=? WHERE id=? AND cursor<?",(seq,id,seq))
     def exposure(self):
         states=[json.loads(r[0]) for r in self.db.execute("SELECT state FROM lanes")]
         pos=[s["position"] for s in states if s["position"]]
@@ -79,7 +81,7 @@ class Ledger:
                 d=ev["side"];price=quote.fill(d,c["contracts"],now) if quote else None
                 if price is None:raise ValueError("executable_quote_missing")
                 terms=market["terms"];interval=market["interval"];due=market["next_due"]
-                if not 0<due-now<=interval or now-market["rate_at"]>300 or now-market["product_at"]>600:raise ValueError("market_evidence_stale")
+                if not 0<due-now<=interval or not 0<=now-market["rate_at"]<=300 or not 0<=now-market["product_at"]<=600 or not 0<=now-market.get("mark_at",0)<=5:raise ValueError("market_evidence_stale")
                 if c["qty"]*price>terms["threshold"] or 1/c["leverage"]<terms["initial"]:raise ValueError("unsupported_margin_tier")
                 margin=price*c["qty"]/c["leverage"];fee=price*c["qty"]*terms["fee"]
                 count,total=self.exposure()
