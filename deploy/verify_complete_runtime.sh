@@ -31,6 +31,7 @@ oi=root/"shared/state/demo/BTC-OI-EXPANSION-R6-FROZEN/version_c.sqlite3"
 s=json.loads(dbread(oi,"SELECT payload FROM state WHERE id=1")[0][0])
 h=json.loads(dbread(oi,"SELECT payload FROM heartbeat WHERE id=1")[0][0])
 print("AUDIT_OI",{"position_open":bool(s.get("position")),"pending":bool(s.get("pending")),"shared_oi_rest":h.get("shared_oi_rest",False),"book_verified":h.get("book_verified"),"observed_risk_persisted":"observed_risk" in s,"retry_timer":unit("delta-algo-demo-oi-flat-migration.timer")["ActiveState"]},flush=True)
+wallet_groups={}
 for asset in ("BTC","ETH"):
     db=root/"shared/state/demo"/(asset+"_futures_exchange")/"bot.sqlite3"
     rows=dbread(db,"SELECT value FROM kv WHERE key='wallet_sync_status'")
@@ -39,6 +40,21 @@ for asset in ("BTC","ETH"):
     print("AUDIT_DEMO_WALLET",asset,{"sync_status":status.get("status"),"row_count":dbread(db,"SELECT count(*) FROM wallet_transactions")[0][0],"schema_columns":[x[1] for x in schema]},flush=True)
     if "transaction_type" in [x[1] for x in schema]:
         print("AUDIT_DEMO_TRANSACTION_TYPES",asset,dbread(db,"SELECT transaction_type,count(*) FROM wallet_transactions GROUP BY transaction_type"),flush=True)
+        bound=dbread(db,"SELECT value FROM kv WHERE key='strategy_exchange_account_id'")
+        if bound and json.loads(bound[0][0]) is not None:
+            account=str(json.loads(bound[0][0]))
+            group=wallet_groups.setdefault(account,{"lanes":[],"rows":{},"conflicts":0})
+            group["lanes"].append(asset)
+            for row in dbread(db,"SELECT transaction_id,created_at,transaction_type,amount,asset_symbol,product_id FROM wallet_transactions"):
+                identity=row[0]
+                if identity in group["rows"] and group["rows"][identity]!=row:group["conflicts"]+=1
+                else:group["rows"][identity]=row
+for group in wallet_groups.values():
+    rows=list(group["rows"].values());funding={}
+    for row in rows:
+        if row[2]=="funding":funding[row[4]]=funding.get(row[4],0)+1
+    print("AUDIT_DEDUPLICATED_DEMO_WALLET",{"lanes":group["lanes"],"unique_transactions":len(rows),"funding_records_by_currency":funding,"conflicts":group["conflicts"],"history_complete":False,"strategy_attribution_verified":False},flush=True)
+
 for port in (8770,8771):
     h=get(port,"/health")
     print("AUDIT_HUB",port,{"clients":h["local_clients"],"upstream":{k:v["connected"] for k,v in h["upstream"].items()},"counts":h["counts"],"ages":h["ages"]},flush=True)
@@ -49,7 +65,13 @@ observer=get(8772,"/health")
 print("AUDIT_RESOURCES",observer["metrics"].get("resources"),"indicators",{k:v["status"] for k,v in observer["indicators"].items()},flush=True)
 print("AUDIT_PORTFOLIO",observer["risk"],flush=True)
 p=subprocess.run(["systemctl","--user","list-units","--type=service","--all","--no-legend","--plain","delta-algo-demo*"],capture_output=True,text=True,check=True)
-for name in [x.split()[0] for x in p.stdout.splitlines() if x.split()]:print("AUDIT_UNIT",name,unit(name),flush=True)
+tracked={x["id"] for x in lanes}
+extra=[]
+for name in [x.split()[0] for x in p.stdout.splitlines() if x.split()]:
+    info=unit(name)
+    print("AUDIT_UNIT",name,info,flush=True)
+    if name.startswith("delta-algo-demo@") and name.endswith(".service") and name[len("delta-algo-demo@"):-len(".service")] not in tracked and info["ActiveState"]=="active":extra.append(name)
+print("AUDIT_UNTRACKED_ACTIVE_SERVICES",extra,flush=True)
 print("AUDIT_DISK_FREE_BYTES",shutil.disk_usage(root).free,flush=True)
 print("AUDIT_HEALTH",{"healthy":13-len(bad),"total":13,"unhealthy":bad},flush=True)
 if bad:raise SystemExit("AUDIT_HEALTH_FAILED")

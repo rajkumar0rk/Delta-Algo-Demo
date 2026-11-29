@@ -5,6 +5,7 @@ on:
     paths:
       - .github/workflows/watch-demo-health-quarterhourly.yml
       - deploy/watch_demo_health_readonly_20261123.sh
+      - deploy/verify_complete_runtime.sh
   schedule:
     - cron: '*/15 * * * *'
   workflow_dispatch:
@@ -30,8 +31,9 @@ jobs:
         run: |
           set -Eeuo pipefail
           bash -n deploy/watch_demo_health_readonly_20261123.sh
+          bash -n deploy/verify_complete_runtime.sh
           ! grep -E '(reset-halt|systemctl --user (restart|start|stop)|place_order|cancel_order|edit_stop)' deploy/watch_demo_health_readonly_20261123.sh
-      - name: Probe all eight bots and stop-verification evidence
+      - name: Probe tracked bots, execution evidence and resource headroom
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -52,3 +54,9 @@ jobs:
             -o BatchMode=yes -o ConnectTimeout=15 \
             "$VPS_USER@$VPS_HOST" 'bash -s' \
             < deploy/watch_demo_health_readonly_20261123.sh
+
+          ssh -i "$key" -p "$port" -o StrictHostKeyChecking=yes \
+            -o "UserKnownHostsFile=$known" -o IdentitiesOnly=yes \
+            -o BatchMode=yes -o ConnectTimeout=15 \
+            "$VPS_USER@$VPS_HOST" 'bash -s' \
+            < deploy/verify_complete_runtime.sh
