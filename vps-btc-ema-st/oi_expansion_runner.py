@@ -28,6 +28,10 @@ def main():
     finally:client.session.close()
     j=Journal(args.state_dir);e=Engine(j.saved);e.gap(time.time_ns(),"restart")
     channels=[dict(name=n,symbols=["BTCUSD"]) for n in ("ob_updates","trades","funding_rate")]+[dict(name="spot_price",symbols=[".DEXBTUSD"])]
+    # Frozen reference sampled OI at 10-minute cadence. Faster sampling is
+    # explicitly a candidate, not a silent parameter change.
+    oi_interval=int(os.environ.get("DELTA_OI_POLL_SECONDS","600"))
+    if oi_interval not in (60,300,600):raise ValueError("unsupported OI poll interval")
     last_heartbeat=0.;next_oi=0.;future=None;delay=1
     def heartbeat():
         t=time.time_ns();rate=e.state.get("funding_rate");idx=e.state.get("index")
@@ -39,7 +43,7 @@ def main():
                     market_data_status="healthy" if fresh and oi_ok and rate_ok and idx_ok else "warming" if fresh else "degraded",
                     market_data_source="india_production_public_l2",execution_transport="websocket",
                     book_verified=fresh,oi=e.ois[-1][1] if oi_ok else None,oi_age_s=(t-e.ois[-1][0])/NS if e.ois else None,
-                    funding_rate=rate[1] if rate_ok else None,index_price=idx[1] if idx_ok else None,
+                    funding_rate=rate[1] if rate_ok else None,index_price=idx[1] if idx_ok else None,oi_poll_interval_s=oi_interval,
                     sample_count=len(e.rows),signal_ready=bool(e.rows and e.rows[0][0]<=t-600*NS and len(e.ois)>=2),
                     last_trade_price=sum(e.quote)/2 if e.quote else None,last_trade_at=e.last/NS if e.last else None,
                     best_bid=e.quote[0] if e.quote else None,best_ask=e.quote[1] if e.quote else None,
@@ -60,7 +64,7 @@ def main():
                             except Exception as ex:e.event("oi_poll_failed",error_type=type(ex).__name__)
                             future=None
                         if future is None and time.monotonic()>=next_oi:
-                            future=pool.submit(poll_oi);next_oi=time.monotonic()+600
+                            future=pool.submit(poll_oi);next_oi=time.monotonic()+oi_interval
                         if isinstance(msg,dict):
                             typ=msg.get("type")
                             if typ=="ob_updates" and msg.get("sy")=="BTCUSD":

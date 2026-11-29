@@ -40,3 +40,10 @@ def test_shared_indicators_gap():
     t=1024*3600;x.trade(3000,t);y=x.trade(3001,t+60)
     assert y["end"]==t+60 and y["normal"]["ema"]==3000 and y["swing"]["ema4"]==3000
     assert x.trade(3002,t+180) is None and not x.valid
+
+def test_performance_reports_actual_peak_drawdown():
+    from dashboard_v3_data import performance_series
+    rows=[dict(closed_at_utc="2025-01-01T00:00:00+00:00",net_pnl_usd=100.),
+          dict(closed_at_utc="2025-01-02T00:00:00+00:00",net_pnl_usd=-20.)]
+    s=performance_series(rows,baseline=100)["summary"]
+    assert s["max_closed_drawdown_usd"]==20 and s["max_closed_drawdown_pct"]==10

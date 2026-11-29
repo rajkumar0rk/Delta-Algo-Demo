@@ -118,7 +118,7 @@ def filtered_trades(trades, start=None, end=None, side=None, outcome=None, sort=
 def performance_series(trades, baseline=None, exchange=False):
     """Completed trade series; cumulative net is not account equity."""
     points, daily, monthly = [], defaultdict(lambda:dict(net=0.,trades=0)), defaultdict(lambda:dict(net=0.,trades=0))
-    running, peak, max_drawdown, winners, losers = 0., 0., 0., [], []
+    running, peak, max_drawdown, max_drawdown_pct, winners, losers = 0., 0., 0., 0., [], []
     valid_baseline = None
     if baseline is not None:
         try:
@@ -134,6 +134,7 @@ def performance_series(trades, baseline=None, exchange=False):
         peak = max(peak,running)
         dd = peak-running
         max_drawdown = max(max_drawdown,dd)
+        if valid_baseline and not exchange:max_drawdown_pct=max(max_drawdown_pct,100*dd/(valid_baseline+peak))
         day = stamp.astimezone(IST).date().isoformat()
         bucket = daily[day]
         bucket["net"] += net
@@ -164,7 +165,7 @@ def performance_series(trades, baseline=None, exchange=False):
                      avg_loss_usd=round(sum(losers)/len(losers),4) if losers else None,
                      profit_factor=round(pos/neg,3) if neg>0 else None,
                      max_closed_drawdown_usd=round(max_drawdown,4),
-                     max_closed_drawdown_pct=round(max_drawdown/valid_baseline*100,2)
+                     max_closed_drawdown_pct=round(max_drawdown_pct,2)
                      if valid_baseline and not exchange else None),
         points=points,
         daily=[dict(date_ist=k,net_pnl_usd=round(v["net"],4),trades=v["trades"])

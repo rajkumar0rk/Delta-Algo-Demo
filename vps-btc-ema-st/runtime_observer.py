@@ -4,7 +4,7 @@ No order submission, no exchange secrets, no risk-control writes.
 import asyncio,json,time,shutil,os
 from dataclasses import asdict
 from pathlib import Path
-from aiohttp import web,ClientSession,ClientTimeout
+from aiohttp import web,ClientSession,ClientTimeout,WSMsgType
 from rsi_version_c_runner import candle_rows,TradeReorder
 from shared_indicator_engine import SharedIndicators
 from public_market import PublicMarket
@@ -62,7 +62,7 @@ class Observer:
                         except asyncio.TimeoutError:msg=None
                         now=time.time()
                         if msg is not None:
-                            if msg.type!=web.WSMsgType.TEXT:raise RuntimeError("stream ended")
+                            if msg.type!=WSMsgType.TEXT:raise RuntimeError("stream ended")
                             obj=json.loads(msg.data)
                             if obj.get("type")=="trades" and obj.get("sy")==asset+"USD":
                                 at=_timestamp(obj["t"]);price=float(obj["p"])

@@ -34,3 +34,14 @@ def test_book_crc_and_sequence():
     m=dict(type="ob_updates",sy="BTCUSD",action="snapshot",seq=1,cs=cs,a=[["80001","1"]],b=[["80000","1"]])
     b=DeltaBook();b.update(m);assert b.levels()[0]==[(80000.,1.)]
     with pytest.raises(BadBook):b.update(dict(m,action="update",seq=3))
+
+def test_observed_risk_persists_restart():
+    import copy
+    e=Engine();t=1000*NS
+    e.state["pending"]=[t,1,"entry"];e.book(t,*quote(80000))
+    e.book(t+NS,*quote(79700))
+    before=e.snapshot()["observed_drawdown_pct"]
+    assert before>0
+    q=Engine(copy.deepcopy(e.state))
+    assert q.snapshot()["observed_drawdown_pct"]==before
+    assert q.snapshot()["observed_risk_tracking_started_ns"]==t

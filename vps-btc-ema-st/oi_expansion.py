@@ -41,7 +41,12 @@ class Engine:
         self.events=[];self.rows=collections.deque();self.ois=collections.deque()
         self.last=None;self.last_eval=None;self.quote=None;self.trade_count=0
         self.gaps=0;self.evaluations=0
-        self.peak=self.state["paper_account"]["peak_wallet_usd"];self.dd=0.
+        # Old journals never persisted the intratrade equity peak. Do not
+        # fabricate historical risk observations on upgrade.
+        risk=self.state.setdefault("observed_risk",dict(
+            peak_equity_usd=self.state["paper_account"]["peak_wallet_usd"],
+            max_drawdown_fraction=0.,tracking_started_ns=None))
+        self.peak=float(risk["peak_equity_usd"]);self.dd=float(risk["max_drawdown_fraction"])
     def event(self,kind,**kw):self.events.append(dict(kind=kind,**kw))
     def gap(self,t,reason):
         self.state["pending"]=None
@@ -93,10 +98,12 @@ class Engine:
             equity=cash+unreal-(p["entry"]+px)*LOT*FEE+p["funding"]
         return dict(**a,margin_used_usd=margin,available_reserve_usd=cash-margin-(margin*FEE if p else 0),
                     unrealized_pnl_usd=unreal,equity_usd=equity,observed_drawdown_pct=100*self.dd,
-                    funding_verified=False,liquidation_verified=False)
+                    funding_verified=False,liquidation_verified=False,
+                    observed_risk_tracking_started_ns=self.state["observed_risk"]["tracking_started_ns"])
     def book(self,t,b,a):
         if self.last is not None and t-self.last>5*NS:self.gap(t,"book_silence")
         self.last=t;bp,ap=b[0][0],a[0][0];mid=(bp+ap)/2;self.quote=(bp,ap)
+        if self.state["observed_risk"]["tracking_started_ns"] is None:self.state["observed_risk"]["tracking_started_ns"]=t
         evaluate=self.last_eval is None or t-self.last_eval>=15*NS
         sig=0
         if evaluate:
@@ -131,9 +138,12 @@ class Engine:
                 self.event("trade_closed",**p,exit=fill,exit_at=t/NS,reason=why,gross_pnl_usd=gross,
                            entry_fee_gst_usd=entry_fee,exit_fee_gst_usd=exit_fee,net_pnl_usd=net,modeled_funding_usd=p["funding"])
                 self.state["position"]=p=None;self.state["cool"]=t+300*NS;self.state.pop("settlement_evidence",None)
+                eq=account["wallet_usd"];self.peak=max(self.peak,eq);self.dd=max(self.dd,(self.peak-eq)/self.peak)
+                self.state["observed_risk"].update(peak_equity_usd=self.peak,max_drawdown_fraction=self.dd)
         if p:
             price=bp if p["side"]==1 else ap;move=p["side"]*(price/p["entry"]-1)
             eq=self.snapshot()["equity_usd"];self.peak=max(self.peak,eq);self.dd=max(self.dd,(self.peak-eq)/self.peak)
+            self.state["observed_risk"].update(peak_equity_usd=self.peak,max_drawdown_fraction=self.dd)
             if not self.state["pending"]:
                 why="gap_recovery" if p["gap"] else "stop" if move<=-.005 else "target" if move>=.015 else "timeout" if t/NS-p["entry_at"]>=14400 else None
                 if why:self.state["pending"]=[t+250_000_000,-p["side"],why];self.event("exit_requested",reason=why)

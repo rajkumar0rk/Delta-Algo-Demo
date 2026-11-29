@@ -115,7 +115,7 @@ VISIBLE_TRADE_FIELDS={
     "net_pnl_usd","reason","option_buy_ask","option_exit_bid",
     "margin_usd","liq_proxy","preliq_stop","assumed_scalper_offer",
     "signal_bar_ts","entry_fee_usd","entry_gst_usd","entry_spread_pct",
-    "market_data_source","modeled_funding_usd"
+    "market_data_source","modeled_funding_usd","entry_source"
 }
 REPORT_LIMIT=100
 
@@ -234,9 +234,11 @@ def _rsi_readonly_db(directory):
         n,net,winners,gain,loss=totals
         if account and (n!=account["trades"] or not math.isclose(net,account["realized_net_usd"],abs_tol=1e-6)):
             raise ValueError("Version C wallet and ledger disagree")
+        from runtime_safety import closed_drawdown
+        dd_usd,dd_pct=closed_drawdown((float(v[0]) for v in conn.execute("SELECT net_pnl_usd FROM paper_trades ORDER BY id")),100.)
         stats=dict(starting_balance_usd=100,closed_equity_usd=100+net,net_profit_usd=net,
                    trades=n,winners=winners,profit_factor=gain/loss if loss else None,
-                   max_closed_equity_drawdown_pct=account.get("max_realized_drawdown_usd")) if account else {}
+                   max_closed_equity_drawdown_pct=dd_pct,max_closed_equity_drawdown_usd=dd_usd) if account else {}
         snapshot=heart.get("paper_account") or {}
         # Heartbeat has an observed trade-based equity estimate, not a bid.
         equity=snapshot.get("equity_usd") if time.time()-float(heart.get("now") or 0)<=30 else None
