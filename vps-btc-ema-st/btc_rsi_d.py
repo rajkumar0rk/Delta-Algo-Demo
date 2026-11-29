@@ -1,5 +1,6 @@
 """Frozen D: reference ee7ee7a72b381c6dfecedb6ceb6cb50f9b340426."""
 import math
+import os
 from dataclasses import asdict
 from rsi_version_c import VersionC,PAPER_CONFIG
 ID="btc_rsi14_swing_chandelier_d"
@@ -44,6 +45,7 @@ class VersionD(VersionC):
         self.refresh_atr(atr)
         if not allow_signals:return
         s=self.state.get("setup");p=self.state.get("position");swing=False
+        occupied=bool(p or (busy and self.paper and os.environ.get('DELTA_D_BUSY_GUARD')=='1'))
         if bar15 is not None and rsi is not None:
             d=signal_direction if signal_direction is not None else (
                 1 if previous_rsi is not None and previous_rsi<=80<rsi else
@@ -66,7 +68,7 @@ class VersionD(VersionC):
                     a,b,c,x,y=hist[-5:];k="h" if d==1 else "l"
                     if all(d*(c[k]-v[k])>0 for v in (a,b,x,y)):s["pivot"]=c[k]
                 pivot=s["pivot"];span=bar15.h-bar15.l
-                swing=bool(not p and depth>=.25 and pivot is not None and hist
+                swing=bool(not occupied and depth>=.25 and pivot is not None and hist
                     and d*(hist[-1]["c"]-pivot)<=0 and d*(bar15.c-pivot)>0
                     and ema is not None and d*(bar15.c-ema)>0
                     and ema4 is not None and d*(bar15.c-ema4)>0
@@ -81,10 +83,10 @@ class VersionD(VersionC):
         if not s:return
         d=s["side"];level=s["level"];original=False
         if s["phase"]=="breakout" and end>s.get("pullback",end) and d*(bar.c-level)>0:
-            if p or ema is None or d*(bar.c-ema)<=0:s["phase"]="original_rejected"
+            if occupied or ema is None or d*(bar.c-ema)<=0:s["phase"]="original_rejected"
             else:s.update(phase="retest",breakout=end);self.event("breakout_confirmed",side=d,level=level)
         elif s["phase"]=="retest" and end>s["breakout"] and (bar.l<=level if d==1 else bar.h>=level) and d*(bar.c-level)>0:
-            if p or ema is None or d*(bar.c-ema)<=0:s["phase"]="original_rejected"
+            if occupied or ema is None or d*(bar.c-ema)<=0:s["phase"]="original_rejected"
             else:original=True
         if original or swing:
             source="original" if original else "swing-breakout"

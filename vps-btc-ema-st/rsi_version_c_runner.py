@@ -181,6 +181,14 @@ class TradeReorder:
             buffered_trades=len(self.heap))
 
 
+def bind_runtime_identity(engine,asset,variant):
+    """Runtime metadata for older pinned engines; do not mutate journal state."""
+    for name,value in (("asset",asset),("variant",variant)):
+        if getattr(engine,name,value)!=value:raise ValueError("runtime identity mismatch")
+        if not hasattr(engine,name):setattr(engine,name,value)
+    return engine
+
+
 class MinuteStream:
     def __init__(self,engine,journal,pool):
         self.engine=engine;self.journal=journal;self.pool=pool
@@ -188,6 +196,7 @@ class MinuteStream:
         self.ind=None;self.future=None;self.backlog=[]
         self.last_ts=0;self.last_heartbeat=0;self.cutoff=None
         self.reorder=None;self.last_late_notice=0.
+        self.risk_hold_until=0.
 
     def disconnect(self):
         self.engine.gap()
@@ -257,7 +266,7 @@ class MinuteStream:
                 if self.ind is not None:
                     try:
                         values=self.ind.close(old)
-                        self.engine.completed_minute(old,busy=self.busy,**values)
+                        self.engine.completed_minute(old,busy=self.busy,allow_signals=old.ts>=self.risk_hold_until,**values)
                     except ValueError:
                         self.disconnect();old=None
                 elif self.future is not None:
@@ -275,11 +284,11 @@ class MinuteStream:
             self.current=Bar(minute,price,price,price,price)
             self.busy=self.engine.state.get("position") is not None
             self.engine.price(price,at,minute_open=self.full,
-                              allow_entry=self.ind is not None and self.full)
+                              allow_entry=self.ind is not None and self.full and minute>=self.risk_hold_until)
         else:
             b=self.current
             self.current=Bar(minute,b.o,max(b.h,price),min(b.l,price),price)
-            self.engine.price(price,at)
+            self.engine.price(price,at,allow_entry=minute>=self.risk_hold_until)
         self.busy=self.busy or self.engine.state.get("position") is not None
         hb=None
         if now-self.last_heartbeat>=2:
@@ -312,6 +321,7 @@ def main():
     finally:client.session.close()
     journal=AsyncPaperJournal(args.state_dir,factory=Journal)
     engine=EthRSI(tick,args.eth_variant,copy.deepcopy(journal.saved)) if args.eth_variant else BtcRSI(tick,args.btc_variant,copy.deepcopy(journal.saved)) if args.btc_variant else VersionC(tick,copy.deepcopy(journal.saved),paper=True)
+    bind_runtime_identity(engine,asset,args.eth_variant or args.btc_variant or "C")
     with ThreadPoolExecutor(max_workers=1,thread_name_prefix="rsi-warmup") as pool:
         runner=MinuteStream(engine,journal,pool)
         try:run_transport(engine,runner,symbol,websocket,TradeReorder)

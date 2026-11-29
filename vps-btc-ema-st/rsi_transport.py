@@ -5,12 +5,15 @@ import json,os,time
 from public_market import _timestamp
 from resilient_public_client import StreamFailover
 from runtime_safety import RiskObservation
+from paper_fast_stop import immediate_stop
 
 def run_transport(engine,runner,symbol,websocket,reorder_factory):
     feed=StreamFailover();shadow=RiskObservation()
     runner.feed=feed;runner.shadow=shadow
     runner.disconnect()
     backoff=1
+    fast_stop=os.environ.get('DELTA_PAPER_FAST_STOP')=='1'
+    runner.fast_stop_enabled=fast_stop
     while True:
         ws=None
         try:
@@ -29,6 +32,7 @@ def run_transport(engine,runner,symbol,websocket,reorder_factory):
                     result=runner.reorder.push(price,at,now)
                     if result=="accepted":
                         last_trade=time.monotonic();backoff=1
+                        if fast_stop:immediate_stop(engine,runner,price,at,now)
                     elif result=="late":runner.handle_late(now,at)
                     elif result=="overflow":raise RuntimeError("trade reorder buffer overflow")
                 for price,at in runner.reorder.ready(now):
@@ -50,4 +54,4 @@ def transport_metrics(runner):
     if feed is None or shadow is None:return {}
     return dict(shared_public_feed=True,resilient_public_feed=True,public_feed_endpoint=feed.source,
         raw_stop_shadow_crossings=shadow.crossings,raw_stop_shadow_age_s=shadow.max_receive_age_s,
-        common_transport=True)
+        common_transport=True,receive_time_stop_enabled=getattr(runner,'fast_stop_enabled',False))

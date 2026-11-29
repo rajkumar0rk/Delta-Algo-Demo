@@ -76,7 +76,7 @@ from pathlib import Path
 from rsi_version_c import VersionC
 from btc_rsi import BtcRSI
 from eth_rsi import EthRSI
-from rsi_version_c_runner import MinuteStream
+from rsi_version_c_runner import MinuteStream,bind_runtime_identity
 from btc_rsi_d import VersionD
 from btc_rsi_d_runner import MinuteStream as BtcDStream
 from eth_rsi_d import EthVersionD
@@ -95,7 +95,8 @@ with sqlite3.connect("file:"+path+"/version_c.sqlite3?mode=ro",uri=True,timeout=
     elif lane=="eth_rsi14_swing_chandelier_d":e=EthVersionD(tick,copy.deepcopy(state),paper=True);cls=EthDStream
     elif lane.startswith("btc"):e=BtcRSI(tick,variant,copy.deepcopy(state));cls=MinuteStream
     else:e=EthRSI(tick,variant,copy.deepcopy(state));cls=MinuteStream
-    assert e.paper and e.paper_config==cfg
+    bind_runtime_identity(e,"ETH" if lane.startswith("eth") else "BTC",variant)
+    assert e.paper and e.paper_snapshot()["config"]==cfg
     runner=cls(e,None,None);assert runner.heartbeat("warming")["trading_enabled"] is False
     assert runner.seed_spec()[1]==e.asset
 print("COMMON_PINNED_ENGINE_PREFLIGHT_OK",lane)
