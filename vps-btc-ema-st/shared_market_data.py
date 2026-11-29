@@ -2,11 +2,8 @@
 No credentials, order endpoints, private data or synthetic price events.
 Slow/disconnected subscribers are closed, never silently skip trades.
 """
-import asyncio,json,time,threading,math,os
+import asyncio,json,time
 from collections import Counter
-from urllib.parse import urlsplit,parse_qsl
-from concurrent.futures import ThreadPoolExecutor
-import requests
 from aiohttp import web,ClientSession,ClientTimeout,WSMsgType
 
 HOST="https://api.india.delta.exchange"
@@ -18,7 +15,7 @@ CHANNELS={
               {"name":"ob_l1","symbols":list(SYMBOLS)},{"name":"ticker","symbols":list(SYMBOLS)}],
 }
 MAX_QUEUE=2048
-MAX_CACHE=256
+MAX_CACHE=64
 
 def allowed(path,params):
     if path in ["/v2/products/"+s for s in SYMBOLS]+["/v2/tickers/"+s for s in SYMBOLS]:
@@ -45,7 +42,9 @@ class Hub:
             try:
                 async with self.upstream.ws_connect(WS,heartbeat=15,receive_timeout=12,max_msg_size=2**20) as ws:
                     await ws.send_json({"type":"subscribe","payload":{"channels":CHANNELS[key]}})
-                    self.health[key].update(connected=True,generation=self.health[key]["generation"]+1)
+                    self.health[key].update(connected=True,last=0.,generation=self.health[key]["generation"]+1)
+                    for c in CHANNELS[key]:
+                        for symbol in c["symbols"]:self.last_by_symbol.pop(c["name"]+":"+symbol,None)
                     self.count["upstream_connections"]+=1
                     async for event in ws:
                         if event.type!=WSMsgType.TEXT:break
@@ -77,7 +76,7 @@ class Hub:
 
     async def subscribe(self,request):
         ws=web.WebSocketResponse(heartbeat=15,max_msg_size=8192);await ws.prepare(request)
-        client=None
+        client=None;reader=None
         try:
             msg=await asyncio.wait_for(ws.receive_json(),5)
             channels=msg["payload"]["channels"]
@@ -93,13 +92,23 @@ class Hub:
             # Store hashable subscription tuples; translate for routing.
             self.clients.add(client)
             self.count["local_subscriptions"]+=1
-            while not ws.closed:
-                item=await q.get()
+            async def receive_until_closed():
+                async for incoming in ws:
+                    # No additional subscriptions or other operations allowed.
+                    if incoming.type==WSMsgType.TEXT:break
+            reader=asyncio.create_task(receive_until_closed())
+            while not ws.closed and not reader.done():
+                get=asyncio.create_task(q.get())
+                done,_=await asyncio.wait((get,reader),return_when=asyncio.FIRST_COMPLETED)
+                if reader in done:
+                    get.cancel();await asyncio.gather(get,return_exceptions=True);break
+                item=get.result()
                 if item is None:break
                 await asyncio.wait_for(ws.send_json(item),2)
         except (Exception,asyncio.CancelledError):pass
         finally:
             if client:self.clients.discard(client)
+            if reader:reader.cancel();await asyncio.gather(reader,return_exceptions=True)
             await ws.close()
         return ws
 
@@ -109,7 +118,7 @@ class Hub:
         # Same completed boundary shared across concurrent 1H / 15M callers.
         # Keep original request bounds; never return other ranges or partials.
         k=(path,tuple(sorted(params.items())))
-        ttl=300 if path.startswith("/v2/products/") else .5 if path.startswith("/v2/tickers/") else 2
+        ttl=300 if path.startswith("/v2/products/") else .5 if path.startswith("/v2/tickers/") else (60 if int(params["end"])<=int(time.time())//60*60 else 2)
         self.count["rest_requests"]+=1
         if k not in self.locks and len(self.locks)>=MAX_CACHE:
             # Bound in-flight key count as well as cache memory.
