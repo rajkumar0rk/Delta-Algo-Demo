@@ -224,6 +224,9 @@ class MinuteStream:
             self.last_late_notice=now
             self.journal.save(self.engine,self.heartbeat("degraded"))
 
+    def seed_spec(self):
+        return seed,self.engine.asset,isinstance(self.engine,BtcRSI)
+
     def trade(self,price,at,now=None):
         now=time.time() if now is None else now
         if not math.isfinite(price) or price<=0 or not 0<=now-at<=MAX_TRADE_AGE:
@@ -254,7 +257,8 @@ class MinuteStream:
             self.full=old is not None
             if self.full and self.ind is None and self.future is None:
                 self.cutoff=minute
-                self.future=self.pool.submit(seed,minute,self.engine.asset, isinstance(self.engine,BtcRSI))
+                fn,asset,with_atr=self.seed_spec()
+                self.future=self.pool.submit(fn,minute,asset,with_atr)
                 self.backlog=[]
             self.current=Bar(minute,price,price,price,price)
             self.busy=self.engine.state.get("position") is not None

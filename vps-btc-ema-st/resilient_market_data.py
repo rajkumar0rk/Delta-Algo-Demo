@@ -69,15 +69,7 @@ class Hub:
                         kind=msg["type"];self.count["messages_"+kind]+=1
                         symbols=[x.get("s") for x in msg.get("d",[])] if kind=="ticker" else [msg.get("sy")]
                         for symbol in symbols:self.last_by_symbol[kind+":"+str(symbol)]=time.time()
-                        for sub,queue in tuple(self.clients):
-                            if (sub,queue) not in self.clients:continue
-                            out=matches(msg,sub)
-                            if out is None:continue
-                            try:queue.put_nowait(out)
-                            except asyncio.QueueFull:
-                                self.count["slow_consumer_disconnects"]+=1
-                                while not queue.empty():queue.get_nowait()
-                                queue.put_nowait(None);self.clients.discard((sub,queue))
+                        self.fanout(msg)
             except asyncio.CancelledError:raise
             except Exception as ex:self.count["upstream_errors_"+key]+=1
             finally:
@@ -88,6 +80,18 @@ class Hub:
                         while not q.empty():q.get_nowait()
                         q.put_nowait(None);self.clients.discard((sub,q))
             await asyncio.sleep(delay);delay=min(delay*2,30)
+
+    def fanout(self,msg):
+        """A slow consumer must not delay or lose events for a healthy peer."""
+        for sub,queue in tuple(self.clients):
+            if (sub,queue) not in self.clients:continue
+            out=matches(msg,sub)
+            if out is None:continue
+            try:queue.put_nowait(out)
+            except asyncio.QueueFull:
+                self.count["slow_consumer_disconnects"]+=1
+                while not queue.empty():queue.get_nowait()
+                queue.put_nowait(None);self.clients.discard((sub,queue))
 
     async def subscribe(self,request):
         ws=web.WebSocketResponse(heartbeat=15,max_msg_size=8192);await ws.prepare(request)

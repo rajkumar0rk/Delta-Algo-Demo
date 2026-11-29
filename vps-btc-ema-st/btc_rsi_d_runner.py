@@ -100,24 +100,16 @@ def seed(cutoff,asset="BTC",with_atr=False):
 from rsi_version_c_runner import Journal, TradeReorder, MAX_TRADE_AGE
 
 
-class MinuteStream:
-    def __init__(self,engine,journal,pool):
-        self.engine=engine;self.journal=journal;self.pool=pool
-        self.current=None;self.full=False;self.busy=False
-        self.ind=None;self.future=None;self.backlog=[]
-        self.last_ts=0;self.last_heartbeat=0;self.cutoff=None
-        self.reorder=None;self.last_late_notice=0.
+from rsi_version_c_runner import MinuteStream as CommonMinuteStream
 
-    def disconnect(self):
-        self.engine.gap()
-        self.current=None;self.full=False;self.ind=None;self.backlog=[]
-        if self.future is not None:self.future.cancel()
-        self.future=None;self.cutoff=None
-        self.journal.save(self.engine,self.heartbeat("degraded"))
+class MinuteStream(CommonMinuteStream):
+    profile=ID
+    def seed_spec(self):
+        return seed,self.engine.asset,True
 
     def heartbeat(self,status):
         metrics=self.reorder.metrics() if self.reorder is not None else {}
-        return dict(now=time.time(),profile=ID,tick_size=self.engine.tick,asset=self.engine.asset,symbol=self.engine.asset+"USD",variant=self.engine.variant,
+        return dict(now=time.time(),profile=self.profile,tick_size=self.engine.tick,asset=self.engine.asset,symbol=self.engine.asset+"USD",variant=self.engine.variant,
                     paper=True,points_only=not self.engine.paper,trading_enabled=False,
                     paper_account=self.engine.paper_snapshot(self.current.c if self.current else None),
                     market_data_source="india_production_public_trades",
@@ -126,82 +118,6 @@ class MinuteStream:
                     setup=self.engine.state.get("setup"),
                     sizing_verified=self.engine.paper,funding_verified=False,liquidation_verified=False,
                     **metrics)
-
-    def finish_seed(self):
-        if self.future is None or not self.future.done():return
-        try:
-            self.ind=self.future.result()
-            for bar in self.backlog:
-                # Catch-up updates indicators only. No retroactive signals, fills or exits.
-                self.ind.close(bar)
-                self.engine.state["last_close"]=bar.ts+60
-            if hasattr(self.engine,"refresh_atr"):self.engine.refresh_atr(self.ind.atr_value)
-            self.engine.event("indicator_warmup_completed",cutoff=self.cutoff)
-        except Exception as exc:
-            self.ind=None
-            self.engine.event("indicator_warmup_failed",error_type=type(exc).__name__,
-                              detail=str(exc)[:160] if isinstance(exc,ValueError) else "public_history_unavailable")
-        finally:
-            self.future=None;self.backlog=[]
-
-    def handle_late(self,now,at):
-        # Do not retroactively execute a late trade. Invalidate pending setups
-        # and reacquire history while preserving an existing position and stop.
-        if self.ind is not None or self.future is not None or self.full:
-            self.disconnect()
-        if now-self.last_late_notice>=10:
-            self.engine.event("trade_beyond_reorder_window",age_s=round(now-at,6),
-                reorder=self.reorder.metrics() if self.reorder else {})
-            self.last_late_notice=now
-            self.journal.save(self.engine,self.heartbeat("degraded"))
-
-    def trade(self,price,at,now=None):
-        now=time.time() if now is None else now
-        if not math.isfinite(price) or price<=0 or not 0<=now-at<=MAX_TRADE_AGE:
-            return False
-        if at<self.last_ts:
-            return False
-        self.last_ts=at
-        minute=int(at//60)*60
-        self.finish_seed()
-        first=self.current is None or minute!=self.current.ts
-        if first:
-            old=self.current
-            if old is not None and minute!=old.ts+60:
-                self.disconnect();old=None
-            if old is not None and self.full:
-                if self.ind is not None:
-                    try:
-                        values=self.ind.close(old)
-                        self.engine.completed_minute(old,busy=self.busy,**values)
-                    except ValueError:
-                        self.disconnect();old=None
-                elif self.future is not None:
-                    self.backlog.append(old)
-                    if len(self.backlog)>120:
-                        self.disconnect();old=None
-            # Initial partial minute is discarded. Start first complete minute
-            # at the next actual boundary; warmup is independent of risk checks.
-            self.full=old is not None
-            if self.full and self.ind is None and self.future is None:
-                self.cutoff=minute
-                self.future=self.pool.submit(seed,minute,"BTC",True)
-                self.backlog=[]
-            self.current=Bar(minute,price,price,price,price)
-            self.busy=self.engine.state.get("position") is not None
-            self.engine.price(price,at,minute_open=self.full,
-                              allow_entry=self.ind is not None and self.full)
-        else:
-            b=self.current
-            self.current=Bar(minute,b.o,max(b.h,price),min(b.l,price),price)
-            self.engine.price(price,at)
-        self.busy=self.busy or self.engine.state.get("position") is not None
-        hb=None
-        if now-self.last_heartbeat>=2:
-            hb=self.heartbeat("healthy" if self.ind is not None else "warming")
-            self.last_heartbeat=now
-        self.journal.save(self.engine,hb)
-        return True
 
 
 def main():

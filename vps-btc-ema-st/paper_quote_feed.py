@@ -117,7 +117,9 @@ class PaperQuoteFeed:
             except Exception:
                 pass
             finally:
-                with self.lock:self.parts.clear();self.queue.clear()
+                with self.lock:self.parts.clear()
+                # Preserve already observed protective-stop samples; the consumer
+                # still rejects expired samples and refuses stale new entries.
                 if feed:feed.failed()
                 self.wake.set()
                 if conn:
