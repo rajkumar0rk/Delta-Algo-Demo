@@ -227,9 +227,13 @@ PY
  fi
  echo "PUBLIC_MIGRATION_VERIFIED $unit"
 }
+if [[ "${DELTA_OI_ONLY:-0}" != 1 ]];then
 for asset in BTC ETH;do migrate ema "$asset" "delta-algo-demo@${asset}_futures_paper15m.service" "$ROOT/shared/state/demo/${asset}_futures_paper15m/bot.sqlite3";done
+fi
 migrate oi BTC delta-algo-demo-BTC-OI-EXPANSION-R6-FROZEN.service "$ROOT/shared/state/demo/BTC-OI-EXPANSION-R6-FROZEN/version_c.sqlite3"
 # Only public REST reads are switched; private API and Demo mark feed remain original.
+if [[ "${DELTA_OI_ONLY:-0}" != 1 ]];then
 for asset in BTC ETH;do migrate exchange "$asset" "delta-algo-demo@${asset}_futures.service" "$ROOT/shared/state/demo/${asset}_futures_exchange/bot.sqlite3";done
+fi
 curl -fsS http://127.0.0.1:8772/health | "$PY" -c 'import json,sys;d=json.load(sys.stdin);print("PUBLIC_ROLLOUT_OBSERVER",d["risk"])'
 echo "PUBLIC_ROLLOUT_FINISHED"
