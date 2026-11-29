@@ -1,26 +1,30 @@
 """Causal quote-fill evidence for the existing paper journal; not a venue fill.
 Missing/stale/insufficient-depth data stays unknown; no estimated spread.
 """
-import math
+import math,json,time,threading
 from collections import deque
 from public_market import _timestamp
 from runtime_safety import executable_shadow
 
 class QuoteEvidence:
     def __init__(self,symbol,max_age=2.0):
-        self.symbol=symbol;self.max_age=max_age;self.rows=deque(maxlen=4096)
+        self.symbol=symbol;self.max_age=max_age;self.rows=deque(maxlen=256)
+        self.lock=threading.Lock();self.accepted=0;self.last_received=0.
     def accept(self,msg,now):
         try:
             if msg.get("type")!="ob_l1" or msg.get("sy")!=self.symbol:return False
             at=_timestamp(msg["ts"])
             bid,ask,bq,aq=(float(msg[k]) for k in ("bp","ap","bs","as"))
             if not all(math.isfinite(x) and x>0 for x in (bid,ask,bq,aq)) or bid>ask or not 0<=now-at<=self.max_age:return False
-            self.rows.append(dict(at=at,observed_at=now,bid=bid,ask=ask,bid_size=bq,ask_size=aq))
+            with self.lock:
+                self.rows.append(dict(at=at,observed_at=now,bid=bid,ask=ask,bid_size=bq,ask_size=aq))
+                self.accepted+=1;self.last_received=now
             return True
         except (TypeError,ValueError,KeyError,RuntimeError):return False
     def at(self,stamp,now,side,contracts,entry):
         if side not in (-1,1) or not isinstance(contracts,(int,float)) or contracts<=0:return None
-        eligible=[r for r in self.rows if 0<=stamp-r["at"]<=self.max_age and r["observed_at"]<=now]
+        with self.lock:
+            eligible=[r for r in self.rows if 0<=stamp-r["at"]<=self.max_age and r["observed_at"]<=now]
         if not eligible:return None
         q=max(eligible,key=lambda x:x["at"])
         buying=(side==1)==entry
@@ -48,3 +52,41 @@ class QuoteEvidence:
                     evidence["status"]="observed_l1_comparison"
                     evidence["actual_fill_verified"]=False
                 ev["quote_evidence"]=evidence
+
+    def status(self,now=None):
+        now=time.time() if now is None else now
+        with self.lock:
+            return dict(quote_evidence_samples=self.accepted,quote_evidence_age_s=round(now-self.last_received,3) if self.last_received else None)
+
+class QuoteEvidenceWorker:
+    """Separate local-only quote subscriber. Never affects the trade stream."""
+    def __init__(self,symbol,websocket):
+        self.evidence=QuoteEvidence(symbol);self.websocket=websocket
+        self.stop=threading.Event();self.thread=threading.Thread(target=self.run,daemon=True,name="paper-quote-evidence")
+    def start(self):self.thread.start()
+    def close(self):self.stop.set();self.thread.join(3)
+    def run(self):
+        urls=("ws://127.0.0.1:8771/ws","ws://127.0.0.1:8770/ws")
+        index=0
+        while not self.stop.is_set():
+            ws=None
+            try:
+                ws=self.websocket.create_connection(urls[index],timeout=3)
+                ws.send(json.dumps({"type":"subscribe","payload":{"channels":[{"name":"ob_l1","symbols":[self.evidence.symbol]}]}}))
+                ws.settimeout(1)
+                last=time.monotonic()
+                while not self.stop.is_set():
+                    try:
+                        raw=ws.recv()
+                        if not raw:break
+                        if self.evidence.accept(json.loads(raw),time.time()):last=time.monotonic()
+                    except self.websocket.WebSocketTimeoutException:pass
+                    if time.monotonic()-last>10:break
+            except Exception:pass
+            finally:
+                with self.evidence.lock:self.evidence.rows.clear();self.evidence.last_received=0.
+                if ws:
+                    try:ws.close(timeout=1)
+                    except Exception:pass
+            index=(index+1)%len(urls)
+            self.stop.wait(1)

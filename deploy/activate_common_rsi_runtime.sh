@@ -10,6 +10,17 @@ exec 9>"$ROOT/shared/.common_rsi_runtime.lock";flock -n 9
 units="$HOME/.config/systemd/user"
 mkdir -p "$ROOT/shared/market-data/seed-cache"
 chmod 700 "$ROOT/shared/market-data/seed-cache"
+INDICATORS="/dev/shm/delta-algo-demo-$(id -u)-indicators"
+mkdir -p -m 700 "$INDICATORS"
+[[ -d "$INDICATORS" && ! -L "$INDICATORS" && "$(stat -c %u "$INDICATORS")" == "$(id -u)" ]]
+chmod 700 "$INDICATORS"
+# Only the isolated subscriber is fault-injected. No live bot or upstream hub
+# is stopped. The backup stream must deliver a real, fresh trade.
+PROBE="$(mktemp -d "$ROOT/shared/common-probe.XXXXXX")";trap 'rm -rf "$PROBE"' EXIT
+"$PY" -m pip install --disable-pip-version-check --no-deps --target "$PROBE" 'websocket-client>=1.8,<2'
+PYTHONPATH="$PROBE:$SRC" "$PY" "$SRC/probe_live_failover.py"
+rm -rf "$PROBE";trap - EXIT
+
 for port in 8770 8771;do
  curl -fsS --max-time 4 "http://127.0.0.1:$port/health" | "$PY" -c 'import json,sys;d=json.load(sys.stdin);assert all(v["connected"] for v in d["upstream"].values());assert all(d["ages"].get("trades:"+s,999)<5 for s in ("BTCUSD","ETHUSD"));print("COMMON_HUB_READY",d["local_clients"])'
 done
@@ -30,6 +41,9 @@ with sqlite3.connect("file:"+sys.argv[1]+"/version_c.sqlite3?mode=ro",uri=True,t
     assert h["now"]>=float(sys.argv[2]) and 0<=time.time()-h["now"]<10
     assert h["market_data_status"]=="healthy" and h["trading_enabled"] is False
     assert h["common_transport"] is True and h["resilient_public_feed"] is True
+    assert h.get("runtime_revision")==2 and h.get("shared_live_indicators_enabled") is True
+    assert h.get("receive_time_stop_enabled") is True
+    assert h.get("quote_evidence_samples",0)>0
 PY
 }
 ids=(BTC_rsi14_version_c btc_rsi14_fixed_trailing btc_rsi14_chandelier btc_rsi14_swing_chandelier_d eth_rsi14_fixed_trailing eth_rsi14_chandelier eth_rsi14_continuation eth_rsi14_swing_chandelier_d)
@@ -53,6 +67,18 @@ for id in "${ids[@]}";do
      cp "$old/$engine" "$target/$engine"
      cmp -s "$old/$engine" "$target/$engine"
      echo "COMMON_ENGINE_PRESERVED $id $engine"
+     if [[ "$id" == *swing_chandelier_d && "$engine" == btc_rsi_d.py ]];then
+       "$PY" - "$old/$engine" "$SRC/$engine" "$target/$engine" <<'PY'
+import sys
+from pathlib import Path
+old,new,target=map(Path,sys.argv[1:])
+candidate=new.read_text()
+reversed_source=candidate.replace("import math\nimport os\n","import math\n",1).replace("\n        occupied=bool(p or (busy and self.paper and os.environ.get('DELTA_D_BUSY_GUARD')=='1'))","",1).replace("swing=bool(not occupied and","swing=bool(not p and").replace("if occupied or ema is None","if p or ema is None")
+assert old.read_text() in (candidate,reversed_source),"unexpected pinned D engine; no silent strategy replacement"
+target.write_text(candidate)
+print("COMMON_D_BUSY_GUARD_PATCH_VERIFIED")
+PY
+     fi
    fi
  done
  if [[ -d "$old/websocket" ]];then ln -sfn "$(readlink -f "$old/websocket")" "$target/websocket";else "$PY" -m pip install --disable-pip-version-check --no-deps --target "$target" 'websocket-client>=1.8,<2';fi
@@ -120,6 +146,9 @@ ExecStart=
 ExecStart=$(cat "$target/execstart.txt")
 Environment=DELTA_RESILIENT_PUBLIC_FEED=1
 Environment=DELTA_SHARED_SEED_CACHE=$ROOT/shared/market-data/seed-cache
+Environment=DELTA_SHARED_INDICATOR_CACHE=$INDICATORS
+Environment=DELTA_PAPER_FAST_STOP=1
+Environment=DELTA_D_BUSY_GUARD=1
 EOF
  chmod 644 "$drop.tmp";mv "$drop.tmp" "$drop"
  systemctl --user daemon-reload;systemctl --user reset-failed "$lane"

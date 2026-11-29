@@ -8,6 +8,10 @@ on:
       - vps-btc-ema-st/shared_seed_cache.py
       - vps-btc-ema-st/rsi_transport.py
       - vps-btc-ema-st/tests/test_shared_seed_cache.py
+      - vps-btc-ema-st/shared_indicator_cache.py
+      - vps-btc-ema-st/paper_quote_evidence.py
+      - vps-btc-ema-st/paper_fast_stop.py
+      - vps-btc-ema-st/probe_live_failover.py
   workflow_dispatch:
 permissions:
   contents: read
