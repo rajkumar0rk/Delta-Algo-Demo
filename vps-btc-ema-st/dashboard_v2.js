@@ -105,9 +105,20 @@ function renderDetails(){
  if(s.pending||s.exit_pending)appendTextRow(position,"Pending execution / exit",s.pending?"Exchange order pending":"Paper exit waiting for valid bid","yellow");
  const config=clear("detail-config");
  appendTextRow(config,"Instrument",s.asset+"USD");
- appendTextRow(config,"Strategy timeframe",s.timeframe+" · closed candles only");
+ appendTextRow(config,"Strategy timeframe",s.timeframe+(s.profile==="BTC-LEAD-LAG-L1"?" · synchronized quotes":" · closed candles only"));
  appendTextRow(config,"Execution",(s.profile==="rsi14_momentum_retest_c"||s.profile?.startsWith("eth_rsi14_")||s.profile?.startsWith("btc_rsi14_"))?"Trade-stream PAPER":s.paper?"Quote-based PAPER":"Delta DEMO exchange orders");
- if(s.profile==="BTC-OI-EXPANSION-R6-FROZEN"){
+ if(s.profile?.startsWith("BTC-LEAD-LAG-")){
+  const m=s.lead_lag_metrics||{},sig=m.signal||{};
+  appendTextRow(config,"Signal source","Binance BTCUSDT futures");
+  appendTextRow(config,"Execution","Delta BTCUSD · observed L1 PAPER");
+  appendTextRow(config,"Entry / exit spread","100 / 25 points");
+  appendTextRow(config,"Sizing","5 lots (0.005 BTC) · 10× isolated · $100");
+  appendTextRow(config,"Fixed SL / TP","None · modeled liquidation protection");
+  appendTextRow(config,"Long / short spread",number(sig.long_spread)+" / "+number(sig.short_spread));
+  appendTextRow(config,"Completed candle pairs",number(m.completed_pairs));
+  appendTextRow(config,"Unfilled entries",number(m.unfilled));
+  appendTextRow(config,"Funding","Modeled; missing evidence not treated as zero");
+ }else if(s.profile==="BTC-OI-EXPANSION-R6-FROZEN"){
   appendTextRow(config,"Signal logic","OI +0.5% · prior 5M range breakout 0.05% · 15s evaluation");
   appendTextRow(config,"Execution","CRC-verified top 10 book · 250ms simulated delay");
   appendTextRow(config,"Stop / target","0.5% / 1.5%");
@@ -320,7 +331,7 @@ async function refresh(){
   const response=await fetch("/api/dashboard",{cache:"no-store"});
   if(!response.ok)throw Error("Server returned "+response.status);
   const data=await response.json();
-  if(!Array.isArray(data.lanes)||data.lanes.length!==data.bot_services||![8,10,11,12,13].includes(data.bot_services))throw Error("Unexpected trading bot count");
+  if(!Array.isArray(data.lanes)||data.lanes.length!==data.bot_services||![8,10,11,12,13,15].includes(data.bot_services))throw Error("Unexpected trading bot count");
   const init=model===null;model=data;
   if(init)initSelectors();
   $("error").classList.remove("visible");

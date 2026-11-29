@@ -1,4 +1,4 @@
-name: Deploy ETH RSI Version D only after historical parity
+name: Deploy read-only dashboard after historical parity
 on:
   push:
     branches: [main]
@@ -166,7 +166,6 @@ jobs:
             --exclude='__pycache__/' --exclude='.pytest_cache/' \
             ./ "$HOST:delta-algo-demo/releases/$GITHUB_SHA/"
           echo "Start independent ETH RSI D paper service after replay parity; preserve all existing bots"
-          ssh "${OPTS[@]}" "$HOST" "bash \$HOME/delta-algo-demo/releases/$GITHUB_SHA/deploy/activate_eth_rsi_d.sh '$GITHUB_SHA'"
           echo "Start independent dashboard preview and update ONLY dashboard systemd unit"
           ssh "${OPTS[@]}" "$HOST" \
             "bash \$HOME/delta-algo-demo/releases/$GITHUB_SHA/deploy/install_nine_lane_dashboard.sh '$GITHUB_SHA' "

@@ -22,6 +22,7 @@ from fastapi.responses import HTMLResponse,FileResponse,Response
 from exchange_trades import reconstruct_completed_round_trips
 from dashboard_v3_data import read_completed_trades,filtered_trades,performance_series
 from operational_assurance import lane_assurance,order_timeline,readiness_summary
+from dashboard_lead_lag import open_lane as lead_lag_db,IDS as LEAD_IDS
 
 APP_DIR=Path(__file__).resolve().parent
 STATE_ROOT=(APP_DIR/"state").resolve()/"demo"
@@ -72,11 +73,13 @@ BTC_RSI_LANES=(
 RSI_LANES=(RSI_LANE,)+BTC_RSI_LANES+ETH_RSI_LANES
 OI_ID="BTC-OI-EXPANSION-R6-FROZEN"
 OI_LANE=Lane(OI_ID,"BTC","futures","5M","futures_paper",OI_ID,"BTC · OI Expansion R6")
+LEAD_LANES=(Lane(LEAD_IDS[0],"BTC","futures","1M","futures_paper",LEAD_IDS[0],"BTC · Lead-Lag A · 1M"),Lane(LEAD_IDS[1],"BTC","futures","Live","futures_paper",LEAD_IDS[1],"BTC · Lead-Lag B · Bid/Ask"))
 RSI_BY_STATE={l.state_name:l for l in RSI_LANES+(OI_LANE,)}
 ETH_VARIANTS={l.id:v for l,v in zip(ETH_RSI_LANES,"ABCD")}
 BTC_VARIANTS={l.id:v for l,v in zip(BTC_RSI_LANES,"ABD")}
 if os.environ.get('DELTA_FUTURES_ONLY')=='1':
     LANES=tuple(l for l in LANES if l.market=='futures')+RSI_LANES+(OI_LANE,)
+if os.environ.get("DELTA_LEAD_LAG_DASHBOARD")=="1":LANES=LANES+LEAD_LANES
 BY_ID={l.id:l for l in LANES}
 SAFE_SETTINGS={
     "MODE","ASSET","MARKET","TRADING_ENABLED","FUTURES_PAPER_ENABLED",
@@ -135,6 +138,8 @@ def _only(data,allowed):
 
 def _readonly_db(directory):
     """Strict SQLite read-only URI: dashboard MUST NOT create/modify a journal."""
+    if directory.name in LEAD_IDS:
+        return lead_lag_db(STATE_ROOT.parent.parent/"lead-lag/state/lead_lag.sqlite3",directory.name)
     if directory.name in RSI_BY_STATE:
         return _rsi_readonly_db(directory)
     path=directory/"bot.sqlite3"
@@ -288,6 +293,8 @@ def _systemd():
 
 def _config(lane):
     """Allowlist only public runtime settings; never return credentials."""
+    if lane in LEAD_LANES:
+        return {"MODE":"demo","ASSET":"BTC","MARKET":"futures","TRADING_ENABLED":False,"FUTURES_PAPER_ENABLED":True,"FUTURES_STRATEGY_PROFILE":lane.id,"MARGIN_MODE":"isolated","PORTFOLIO_BUDGET_USD":100,"LEVERAGE":10,"FIXED_LOTS":5,"QUANTITY_BTC":.005,"AUTO_MARGIN_TOPUP":False,"COMPOUNDING":False,"ENTRY_SPREAD":100,"EXIT_SPREAD":25},STATE_ROOT/lane.state_name,None
     if lane==OI_LANE:
         return {"MODE":"demo","ASSET":"BTC","MARKET":"futures","TRADING_ENABLED":False,"FUTURES_PAPER_ENABLED":True,"FUTURES_STRATEGY_PROFILE":OI_ID,"MARGIN_MODE":"isolated","PORTFOLIO_BUDGET_USD":100,"LEVERAGE":1,"FIXED_LOTS":1,"QUANTITY_BTC":.001,"AUTO_MARGIN_TOPUP":False,"COMPOUNDING":False},STATE_ROOT/lane.state_name,None
     if lane in RSI_LANES:
@@ -342,6 +349,7 @@ def _config(lane):
 def _read_lane(lane,units,now):
     cfg,directory,config_error=_config(lane)
     service="delta-algo-demo-rsi14-version-c.service" if lane.id==RSI_LANE.id else ("delta-algo-demo-"+lane.id+".service" if lane in ETH_RSI_LANES+BTC_RSI_LANES+(OI_LANE,) else "delta-algo-demo@"+lane.id+".service")
+    if lane in LEAD_LANES:service="delta-algo-demo-btc-lead-lag.service"
     sysd=units.get(service)
     state=sysd["active"] if sysd else "unknown"
     result=dict(
@@ -487,6 +495,17 @@ def _read_lane(lane,units,now):
             result["stats_note"]="One-lot 1× L2 paper simulation; closed net includes modeled funding. No actual exchange fills or settlements. Single live book connection; gaps force recovery exit."
             result["oi_metrics"]={k:heart.get(k) for k in ("book_verified","oi","oi_age_s","funding_rate","index_price","sample_count","signal_ready","gaps","trades_observed")}
             result["observed_drawdown_pct"]=snap.get("observed_drawdown_pct")
+        if lane in LEAD_LANES:
+            result["lead_lag_metrics"]=heart.get("lead_lag_metrics")
+            result["paper_margin_used_usd"]=_get(conn,"lead_lag_margin_used")
+            result["paper_available_reserve_usd"]=cash-result["paper_margin_used_usd"] if cash is not None else None
+            result["unrealized_gross_mark_estimate_usd"]=_get(conn,"lead_lag_unrealized")
+            result["fee_model"]="Observed Delta L1; taker fees + GST; modeled funding"
+            result["stats_note"]="Binance signal, Delta simulated fills. USD/USDT parity assumed. Independent paper wallet."
+            if stats.get("unknown_net_trades"):
+                for k in ("closed_net_usd","closed_equity_usd","win_rate_pct","profit_factor","drawdown_pct"):result[k]=None
+                result["monthly"]=[]
+                result["stats_note"]+=" Missing funding evidence: net performance unavailable."
         if result["halted"]:
             result["state"]="halted"
         elif config_error:
@@ -672,7 +691,7 @@ def v3_performance(lane:str):
             baseline=stats.get("starting_balance_usd")
         result=performance_series(records,baseline=baseline,
                                   exchange=target.mode=="futures_order")
-        if target==OI_LANE:result["funding_included"]=True;result["funding_mode"]="modeled_public_proxy"
+        if target==OI_LANE or target in LEAD_LANES:result["funding_included"]=True;result["funding_mode"]="modeled_public_proxy"
         return result
     except (ValueError,TypeError,KeyError,sqlite3.Error) as exc:
         raise HTTPException(409,"Performance history is incomplete or invalid ("+
