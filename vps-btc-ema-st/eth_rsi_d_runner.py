@@ -12,6 +12,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from public_market import PublicMarket, _timestamp
+from rsi_transport import run_transport,transport_metrics
+from async_paper_journal import AsyncPaperJournal
 from paper_quote_feed import PRODUCTION_WS
 from rsi_version_c import Bar, EMA50, WilderRSI, VersionC, aggregate, PROFILE, PAPER_CONFIG
 from eth_rsi import EthRSI, WilderATR, ETH_IDS
@@ -42,52 +44,11 @@ def main():
         if not math.isclose(float(product["contract_value"]),EthVersionD.paper_config["contract_value_eth"],rel_tol=0,abs_tol=1e-12):
             raise RuntimeError("Contract value mismatch; refuse fixed-lot paper execution")
     finally:client.session.close()
-    journal=Journal(args.state_dir)
+    journal=AsyncPaperJournal(args.state_dir,factory=Journal)
     engine=EthVersionD(tick,copy.deepcopy(journal.saved),paper=True)
     with ThreadPoolExecutor(max_workers=1,thread_name_prefix="rsi-warmup") as pool:
         runner=MinuteStream(engine,journal,pool)
-        runner.disconnect()  # no setup replay after downtime; retain open position and stop
-        backoff=1
-        try:
-            while True:
-                ws=None
-                try:
-                    ws=websocket.create_connection(PRODUCTION_WS,timeout=8)
-                    ws.send(json.dumps({"type":"subscribe","payload":{"channels":[
-                        {"name":"trades","symbols":[symbol]}]}}))
-                    ws.settimeout(.25)
-                    last_trade=time.monotonic()
-                    runner.reorder=TradeReorder()
-                    while True:
-                        msg=None
-                        try:
-                            msg=json.loads(ws.recv())
-                        except websocket.WebSocketTimeoutException:
-                            pass
-                        now=time.time()
-                        if msg and msg.get("type")=="trades" and msg.get("sy")==symbol:
-                            at=_timestamp(msg["t"])
-                            result=runner.reorder.push(float(msg["p"]),at,now)
-                            if result=="accepted":
-                                last_trade=time.monotonic();backoff=1
-                            elif result=="late":
-                                runner.handle_late(now,at)
-                            elif result=="overflow":
-                                raise RuntimeError("trade reorder buffer overflow")
-                        for price,at in runner.reorder.ready(now):
-                            if not runner.trade(price,at,time.time()):
-                                runner.handle_late(time.time(),at)
-                        if time.monotonic()-last_trade>10:
-                            raise RuntimeError("trade feed stale")
-                except (KeyboardInterrupt,SystemExit):raise
-                except Exception as exc:
-                    engine.event("feed_interrupted",error_type=type(exc).__name__)
-                    runner.disconnect()
-                    time.sleep(backoff);backoff=min(30,backoff*2)
-                finally:
-                    if ws:
-                        try:ws.close(timeout=1)
-                        except Exception:pass
+        try:run_transport(engine,runner,symbol,websocket,TradeReorder)
         finally:journal.close()
 
 
