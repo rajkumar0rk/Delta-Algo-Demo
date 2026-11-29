@@ -4,6 +4,7 @@ Slow/disconnected subscribers are closed, never silently skip trades.
 """
 import asyncio,json,time
 from collections import Counter
+from host_public_budget import configured_budget
 from aiohttp import web,ClientSession,ClientTimeout,WSMsgType
 
 HOST="https://api.india.delta.exchange"
@@ -36,6 +37,7 @@ class Hub:
     def __init__(self):
         self.clients=set();self.health={k:dict(connected=False,last=0.,generation=0) for k in CHANNELS}
         self.last_by_symbol={};self.count=Counter();self.cache={};self.locks={};self.upstream=None
+        self.host_budget=configured_budget()
     async def upstream_loop(self,key):
         delay=1
         while True:
@@ -118,7 +120,7 @@ class Hub:
         # Same completed boundary shared across concurrent 1H / 15M callers.
         # Keep original request bounds; never return other ranges or partials.
         k=(path,tuple(sorted(params.items())))
-        ttl=300 if path.startswith("/v2/products/") else .5 if path.startswith("/v2/tickers/") else (60 if int(params["end"])<=int(time.time())//60*60 else 2)
+        ttl=300 if path.startswith("/v2/products/") else .5 if path.startswith("/v2/tickers/") else (60 if int(params["end"])<=int(time.time())//{"1m":60,"15m":900,"1h":3600}[params["resolution"]]*{"1m":60,"15m":900,"1h":3600}[params["resolution"]]-{"1m":60,"15m":900,"1h":3600}[params["resolution"]] else 2)
         self.count["rest_requests"]+=1
         if k not in self.locks and len(self.locks)>=MAX_CACHE:
             # Bound in-flight key count as well as cache memory.
@@ -132,6 +134,9 @@ class Hub:
             old=self.cache.get(k)
             if old and time.monotonic()-old[0]<=ttl:
                 self.count["rest_hits"]+=1;return web.json_response(old[1])
+            if self.host_budget is not None and not self.host_budget.admit():
+                self.count["rest_budget_rejected"]+=1
+                return web.Response(status=429,headers={"Retry-After":"1"})
             self.count["rest_upstream_requests"]+=1
             try:
                 async with self.upstream.get(HOST+path,params=params,allow_redirects=False) as response:
@@ -145,7 +150,7 @@ class Hub:
     async def status(self,request):
         now=time.time()
         return web.json_response(dict(upstream=self.health,local_clients=len(self.clients),counts=dict(self.count),
-            ages={k:round(now-v,3) for k,v in self.last_by_symbol.items()},cache_keys=len(self.cache)))
+            ages={k:round(now-v,3) for k,v in self.last_by_symbol.items()},cache_keys=len(self.cache),host_budget_enabled=self.host_budget is not None))
 
 async def lifecycle(app):
     hub=app["hub"];hub.upstream=ClientSession(timeout=ClientTimeout(total=12,connect=4))

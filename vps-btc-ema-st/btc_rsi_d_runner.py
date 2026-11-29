@@ -17,6 +17,7 @@ from async_paper_journal import AsyncPaperJournal
 from paper_quote_feed import PRODUCTION_WS
 from rsi_version_c import Bar, EMA50, WilderRSI, VersionC, aggregate, PROFILE, PAPER_CONFIG
 from eth_rsi import EthRSI, WilderATR, ETH_IDS
+from shared_candle_aggregate import aggregate_completed,metrics as candle_metrics
 from btc_rsi import BtcRSI, BTC_IDS
 from btc_rsi_d import VersionD, ID
 
@@ -70,11 +71,11 @@ class Indicators:
         end=bar.ts+60
         b15=None;prev_rsi=self.rsi_value;prev15=self.previous15
         if end%3600==0:
-            hour=aggregate(self.minutes[-60:],3600)
+            hour=aggregate_completed(self.minutes[-60:],3600)
             self.ema_value=self.ema.update(hour.c)
             self.add_hour(hour)
         if end%900==0:
-            b15=aggregate(self.minutes[-15:],900)
+            b15=aggregate_completed(self.minutes[-15:],900)
             self.rsi_value=self.rsi.update(b15.c)
             self.previous15=b15
             if self.atr:self.atr_value=self.atr.update(b15)
@@ -130,7 +131,7 @@ class MinuteStream(CommonMinuteStream):
                     setup=self.engine.state.get("setup"),
                     sizing_verified=self.engine.paper,funding_verified=False,liquidation_verified=False,
                     shared_indicator_hits=self.shared_indicator_hits,shared_indicator_misses=self.shared_indicator_misses,
-                    **metrics,**transport_metrics(self))
+                    **metrics,**candle_metrics(),**transport_metrics(self))
 
 
 def main():

@@ -7,7 +7,7 @@ from pathlib import Path
 from dataclasses import asdict
 from rsi_version_c import Bar
 
-VERSION="indicator-transition-v1"
+VERSION="indicator-transition-v2"
 MAX_FILES=256
 MAX_BYTES=131072
 
