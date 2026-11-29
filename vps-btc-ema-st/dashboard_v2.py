@@ -548,6 +548,7 @@ def _dashboard():
         fetched_at_utc=datetime.fromtimestamp(now,tz=timezone.utc).isoformat(),
         total_services=len(LANES)+1,bot_services=len(LANES),paper_services=sum(l.mode!='futures_order' for l in LANES),order_writing_services=2,
         active_bot_units=active,healthy_bots=healthy,alerts=alerts,
+        distinct_bot_processes=len({l["service"] for l in lanes}),
         dashboard_service={"unit":service,"state":dash_state},
         lanes=lanes,
         warnings=[

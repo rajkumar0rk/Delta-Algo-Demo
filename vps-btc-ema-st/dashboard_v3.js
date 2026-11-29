@@ -119,6 +119,9 @@ function v3LogicPanel(){
  if(s.profile==="BTC-OI-EXPANSION-R6-FROZEN"){
   v3Tag(left,"p","OI expansion ≥0.5%, prior 5M range breakout ≥0.05%, two 5M windows with at least 17 samples each. Max spread 0.02%.");
   v3Tag(right,"p","SL 0.5%; TP 1.5%; timeout 4h; 5m cooldown; gap recovery exit; 250ms modeled order latency. One lot, 1×, modeled funding.");
+ }else if(s.profile?.startsWith("BTC-LEAD-LAG-")){
+  v3Tag(left,"p","Binance BTCUSDT versus Delta BTCUSD: enter at ±100 points, exit at ±25. "+(s.profile==="BTC-LEAD-LAG-1M"?"Matched completed 1M candles.":"Synchronized executable quotes; experimental."));
+  v3Tag(right,"p","Five fixed lots, 10× isolated, independent $100 paper wallet. No fixed SL/TP. Observed L1 fills, modeled fees and funding, USD/USDT parity assumed.");
  }else if(s.profile==="eth_rsi14_swing_chandelier_d"){
   v3Tag(left,"p","RSI14 80/20: original 1M breakout retest OR confirmed 15M swing breakout. Swing only: 4H EMA50, directional 50% body and prior three-bar range ≤2 prior ATR. First valid wins; original wins ties.");
   v3Tag(right,"p","4 entry ATR SL; fee protection at 3 entry ATR; Chandelier at 12 entry ATR; 3 current completed ATR rounded up to tick. No continuation exit or fixed TP. 0.05 ETH, 10× isolated, paper only.");

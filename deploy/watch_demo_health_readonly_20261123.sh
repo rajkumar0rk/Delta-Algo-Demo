@@ -23,6 +23,8 @@ expected={"BTC_futures","ETH_futures","BTC_futures_paper15m","ETH_futures_paper1
 import subprocess
 if subprocess.run(["systemctl","--user","is-enabled","--quiet","delta-algo-demo-eth_rsi14_swing_chandelier_d.service"]).returncode==0:
     expected.add("eth_rsi14_swing_chandelier_d")
+if subprocess.run(["systemctl","--user","is-active","--quiet","delta-algo-demo-btc-lead-lag.service"]).returncode==0:
+    expected.update(("BTC-LEAD-LAG-1M","BTC-LEAD-LAG-L1"))
 if not isinstance(lanes,list) or {l.get("id") for l in lanes}!=expected:
     raise SystemExit("HEALTH_WATCH_FAILURE=unexpected_strategy_count")
 observed=datetime.fromisoformat(str(data["fetched_at_utc"]).replace("Z","+00:00"))

@@ -19,7 +19,7 @@ def dbread(path,query):
 ids=["BTC_rsi14_version_c_points","btc_rsi14_fixed_trailing","btc_rsi14_chandelier","btc_rsi14_swing_chandelier_d","eth_rsi14_fixed_trailing","eth_rsi14_chandelier","eth_rsi14_continuation","eth_rsi14_swing_chandelier_d"]
 lanes=get(8765,"/api/dashboard")["lanes"]
 print("AUDIT_BOTS",len(lanes),[(x["id"],x.get("state")) for x in lanes],flush=True)
-assert len(lanes)==13
+assert len(lanes) in (13,15)
 bad=[x["id"] for x in lanes if x.get("state")!="healthy" or x.get("halted")]
 for id in ids:
     db=root/"shared/state/demo"/id/"version_c.sqlite3"
@@ -91,7 +91,7 @@ for asset in ("BTC","ETH"):
         if dbread(db,"SELECT count(*) FROM intents WHERE status='submitted_or_unknown'")[0][0]:blockers.append(asset+"_"+suffix+":unresolved_intent")
 print("AUDIT_V3_UPGRADE_PREFLIGHT",{"journal_flat_and_inventory_known":not blockers,"blockers":sorted(set(blockers)),"authenticated_exchange_flatness":"requires_separate_live_read_before_restart","production_outage_authorized":False},flush=True)
 print("AUDIT_DISK_FREE_BYTES",shutil.disk_usage(root).free,flush=True)
-print("AUDIT_HEALTH",{"healthy":13-len(bad),"total":13,"unhealthy":bad},flush=True)
+print("AUDIT_HEALTH",{"healthy":len(lanes)-len(bad),"total":len(lanes),"unhealthy":bad},flush=True)
 if bad:raise SystemExit("AUDIT_HEALTH_FAILED")
 print("AUDIT_READ_ONLY_COMPLETE",flush=True)
 PY
