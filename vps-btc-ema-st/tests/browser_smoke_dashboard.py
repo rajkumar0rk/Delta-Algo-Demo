@@ -25,7 +25,7 @@ def wait_api(timeout=30):
         try:
             with urlopen(BASE+"/api/dashboard",timeout=1.5) as resp:
                 j=json.load(resp)
-            if j.get("total_services")==12 and len(j.get("lanes",[]))==11:
+            if j.get("total_services")==13 and len(j.get("lanes",[]))==12:
                 return
         except Exception:
             pass
@@ -64,6 +64,12 @@ def main():
     e.state["pending"]=[t,1,"entry"];e.book(t,[(79999.5,10)],[(80000.5,10)])
     e.book(t+NS,[(79590,10)],[(79591,10)]);e.book(t+2*NS,[(79590,10)],[(79591,10)])
     j.save(e,dict(now=now,market_data_status="healthy",market_data_source="india_production_public_l2",execution_transport="websocket",paper_account=e.snapshot(),book_verified=True,oi=100.,oi_age_s=1,signal_ready=False))
+    j.close()
+    from btc_rsi_d import VersionD,ID as D_ID
+    j=Journal(root/D_ID);e=VersionD(.5);e.refresh_atr(350)
+    e.state["pending_entry"]=dict(side=1,signal=at-60,open_at=at,source="swing-breakout")
+    e.price(60000,at,minute_open=True);e.price(59000,at+1)
+    j.save(e,dict(now=now,market_data_status="healthy",market_data_source="india_production_public_trades",execution_transport="websocket",paper_account=e.paper_snapshot(59000),current_atr=350,ema4=59000,tick_size=.5))
     j.close()
     env={**os.environ,"MODE":"demo","TRADING_ENABLED":"false","DELTA_FUTURES_ONLY":"1",
          "DELTA_DEMO_API_KEY":"","DELTA_DEMO_API_SECRET":""}
@@ -124,16 +130,16 @@ def main():
                     timeout=10000)
                 assert page.locator("#v4-show-positions").count()==1
                 page.wait_for_function(
-                    "() => document.querySelectorAll('#overview-paper .strategy-card').length === 9",
+                    "() => document.querySelectorAll('#overview-paper .strategy-card').length === 10",
                     timeout=10000)
                 assert page.locator("#overview-exchange .strategy-card").count()==2
-                assert page.locator("#overview-paper .strategy-card").count()==9
+                assert page.locator("#overview-paper .strategy-card").count()==10
                 assert page.locator("#overview-kpis .kpi").count()==4
                 page.locator("#v3-asset-filter").select_option("BTC")
                 assert page.locator("#overview-exchange .strategy-card:visible").count()==1
-                assert page.locator("#overview-paper .strategy-card:visible").count()==5
+                assert page.locator("#overview-paper .strategy-card:visible").count()==6
                 page.locator("#v3-asset-filter").select_option("all")
-                assert page.locator("#overview-paper .strategy-card:visible").count()==9
+                assert page.locator("#overview-paper .strategy-card:visible").count()==10
                 assert not page.locator("#boot-warning").is_visible()
                 assert "Connecting" not in page.locator("#last-updated").inner_text()
 
@@ -142,7 +148,7 @@ def main():
                 assert page.locator("#view-strategies").is_visible()
                 assert not page.locator("#view-overview").is_visible()
                 assert page.locator("#detail-kpis .kpi").count()==4
-                assert page.locator("#detail-select option").count()==11
+                assert page.locator("#detail-select option").count()==12
                 page.locator("#detail-select").select_option("BTC_rsi14_version_c")
                 assert "BTC · RSI14 Version C 15M" in page.locator("#details-title").inner_text()
                 assert "5 fixed lots" in page.locator("#detail-config").inner_text()
@@ -150,6 +156,9 @@ def main():
 
                 page.locator("#detail-select").select_option("BTC-OI-EXPANSION-R6-FROZEN")
                 assert "0.5% / 1.5%" in page.locator("#detail-config").inner_text()
+                page.locator("#detail-select").select_option("btc_rsi14_swing_chandelier_d")
+                assert "Confirmed swing breakout" in page.locator("#detail-config").inner_text()
+                assert "3 × current ATR" in page.locator("#detail-config").inner_text()
                 page.locator("#detail-select").select_option("btc_rsi14_chandelier")
                 assert "3 × current ATR" in page.locator("#detail-config").inner_text()
                 page.locator("#detail-select").select_option("btc_rsi14_fixed_trailing")
@@ -164,7 +173,7 @@ def main():
                 page.locator("#detail-select").select_option("BTC_rsi14_version_c")
                 page.locator('[data-nav="ledger"]').click()
                 assert page.locator("#view-ledger").is_visible()
-                assert page.locator("#ledger-select option").count()==11
+                assert page.locator("#ledger-select option").count()==12
                 assert page.locator("#ledger-kind").input_value()=="trades"
                 assert page.locator("#v3-ledger-tools").is_visible()
                 page.locator("#v3-search").fill("sample")
@@ -196,16 +205,16 @@ def main():
                 assert page.locator("#v3-profit-calendar button").count()>=28
                 page.locator('[data-nav="health"]').click()
                 assert page.locator("#view-health").is_visible()
-                assert page.locator("#health-body tr").count()==12
+                assert page.locator("#health-body tr").count()==13
                 page.locator('[data-nav="compare"]').click()
                 assert page.locator("#view-compare").is_visible()
-                page.wait_for_function("() => document.querySelectorAll('#v3-compare-body tr').length >= 11",timeout=10000)
+                page.wait_for_function("() => document.querySelectorAll('#v3-compare-body tr').length >= 12",timeout=10000)
                 page.locator('[data-nav="incidents"]').click()
                 assert page.locator("#view-incidents").is_visible()
                 page.wait_for_function("() => document.querySelector('#v3-incident-status').textContent.length > 0",timeout=10000)
                 page.locator('[data-nav="assurance"]').click()
                 assert page.locator("#view-assurance").is_visible()
-                assert page.locator("#v4-assurance-lane option").count()==11
+                assert page.locator("#v4-assurance-lane option").count()==12
                 page.wait_for_function(
                     "() => document.querySelector('#v4-readiness').textContent.includes('readiness')",
                     timeout=10000)
@@ -233,7 +242,7 @@ def main():
                 page.wait_for_timeout(200)
                 assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 2"), "V3 causes horizontal overflow on mobile"
                 assert not errors, "Browser JS / HTTP errors: "+repr(errors)
-                print("REAL_BROWSER_SMOKE_OK: 11 cards, 12 health rows, RSI ledgers,")
+                print("REAL_BROWSER_SMOKE_OK: 12 cards, 13 health rows, RSI ledgers,")
                 print("strategy selectors, ledger, monthly performance, refresh, pause;")
                 print("zero browser console/page/HTTP errors, CSP permits dashboard.js",flush=True)
             finally:

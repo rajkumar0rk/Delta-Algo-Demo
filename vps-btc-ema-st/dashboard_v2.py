@@ -66,13 +66,14 @@ ETH_RSI_LANES=(
 BTC_RSI_LANES=(
     Lane("btc_rsi14_fixed_trailing","BTC","futures","15M","futures_paper","btc_rsi14_fixed_trailing","BTC · RSI14 A · Fixed trailing"),
     Lane("btc_rsi14_chandelier","BTC","futures","15M","futures_paper","btc_rsi14_chandelier","BTC · RSI14 B · Chandelier"),
+    Lane("btc_rsi14_swing_chandelier_d","BTC","futures","15M","futures_paper","btc_rsi14_swing_chandelier_d","BTC · RSI14 D · Swing Chandelier"),
 )
 RSI_LANES=(RSI_LANE,)+BTC_RSI_LANES+ETH_RSI_LANES
 OI_ID="BTC-OI-EXPANSION-R6-FROZEN"
 OI_LANE=Lane(OI_ID,"BTC","futures","5M","futures_paper",OI_ID,"BTC · OI Expansion R6")
 RSI_BY_STATE={l.state_name:l for l in RSI_LANES+(OI_LANE,)}
 ETH_VARIANTS={l.id:v for l,v in zip(ETH_RSI_LANES,"ABC")}
-BTC_VARIANTS={l.id:v for l,v in zip(BTC_RSI_LANES,"AB")}
+BTC_VARIANTS={l.id:v for l,v in zip(BTC_RSI_LANES,"ABD")}
 if os.environ.get('DELTA_FUTURES_ONLY')=='1':
     LANES=tuple(l for l in LANES if l.market=='futures')+RSI_LANES+(OI_LANE,)
 BY_ID={l.id:l for l in LANES}
@@ -93,7 +94,7 @@ VISIBLE_POSITION_FIELDS={
     "stop_id","stop_order_id","best","trail_active","activation_points",
     "trailing_distance_points","distance_points","margin_usd","notional_usd",
     "preliq_stop","preliq_buffer","exchange_liquidation_price","liq_proxy",
-    "strategy_profile","paper_exit_pending","last_bid","last_bid_ts"
+    "strategy_profile","paper_exit_pending","last_bid","last_bid_ts","entry_source"
 }
 VISIBLE_SIGNAL_FIELDS={
     "side","bar_ts","signal_close","atr14","stop_distance_points",
@@ -189,6 +190,8 @@ def _rsi_readonly_db(directory):
         setup=state.get("setup") or state.get("pending_entry")
         signal=dict(side="buy" if setup["side"]==1 else "sell",bar_ts=setup["signal"],
                     reason=setup.get("phase"),signal_close=setup.get("level")) if setup else None
+        if lane.id=="btc_rsi14_swing_chandelier_d" and pos and state.get("current_atr") and heart.get("tick_size"):
+            tick=heart["tick_size"];pos["trailing_distance_points"]=math.ceil(3*state["current_atr"]/tick)*tick
         if oi and state.get("last_signal"):
             s=state["last_signal"];signal=dict(side="buy" if s["side"]==1 else "sell",bar_ts=s["at"],signal_close=s["mid"],reason="OI expansion")
         schema="""
@@ -215,7 +218,7 @@ def _rsi_readonly_db(directory):
                     'commissions_usd',(json_extract(payload,'$.entry_fee_gst_usd')+json_extract(payload,'$.exit_fee_gst_usd'))/1.18,
                     'gst_usd',(json_extract(payload,'$.entry_fee_gst_usd')+json_extract(payload,'$.exit_fee_gst_usd'))*0.18/1.18,
                     'margin_usd',json_extract(payload,'$.initial_margin_usd'),
-                    'reason',json_extract(payload,'$.reason'),'modeled_funding_usd',json_extract(payload,'$.modeled_funding_usd'),'market_data_source','india_production_public_trades') AS trade_json
+                    'reason',json_extract(payload,'$.reason'),'entry_source',json_extract(payload,'$.entry_source'),'modeled_funding_usd',json_extract(payload,'$.modeled_funding_usd'),'market_data_source','india_production_public_trades') AS trade_json
                 FROM main.events WHERE kind='trade_closed' AND json_type(payload,'$.net_pnl_usd') IN ('real','integer');
             CREATE TEMP TABLE intents(client_id TEXT,action TEXT,status TEXT,created_at INTEGER);
         """
@@ -465,6 +468,7 @@ def _read_lane(lane,units,now):
             result["stats_note"]="Forward quote-based paper fills; opening positions marked only when a fresh bid exists. Each paper wallet is independent; not actual exchange equity."
         if lane in RSI_LANES+(OI_LANE,):
             result["current_atr"]=heart.get("current_atr")
+            if lane.id=="btc_rsi14_swing_chandelier_d":result["ema4"]=heart.get("ema4")
             result["fee_model"]="0.05% fee + 18% GST per side (0.059% effective); simulated traded prices"
             result["stats_note"]="RSI fixed five-lot 10× isolated paper wallet. Trade-price equity estimate, not a bid or exchange fill. Funding and actual liquidation unverified; prior points-only records excluded."
             result["paper_account"]=_clean(_get(conn,"rsi_account"))

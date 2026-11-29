@@ -135,8 +135,14 @@ function renderDetails(){
   appendTextRow(config,"Signal logic","RSI14 80/20 · first 25% pullback · 1M breakout/retest · completed 1H EMA50");
   appendTextRow(config,"Initial stop","1,000 points");
   appendTextRow(config,"Fee protection","750 points · fee-inclusive breakeven");
-  appendTextRow(config,"Trailing",s.profile==="btc_rsi14_chandelier"?"3,000 activation · 3 × current ATR distance":"3,000 activation · 1,000 distance");
-  if(s.profile==="btc_rsi14_chandelier")appendTextRow(config,"Latest completed 15M Wilder ATR14",money(s.current_atr));
+  appendTextRow(config,"Trailing",(s.profile==="btc_rsi14_chandelier"||s.profile==="btc_rsi14_swing_chandelier_d")?"3,000 activation · 3 × current ATR distance":"3,000 activation · 1,000 distance");
+  if(s.profile==="btc_rsi14_chandelier"||s.profile==="btc_rsi14_swing_chandelier_d")appendTextRow(config,"Latest completed 15M Wilder ATR14",money(s.current_atr));
+  if(s.profile==="btc_rsi14_swing_chandelier_d"){
+   appendTextRow(config,"Entry B","Confirmed swing breakout · 50% body · 4H EMA50 · prior 3 candles ≤2 ATR");
+   appendTextRow(config,"Entry selection","First valid; original retest wins ties");
+   appendTextRow(config,"4H EMA50",money(s.ema4));
+   appendTextRow(config,"Trailing rounding","Distance rounded up to product tick");
+  }
   appendTextRow(config,"Continuation exit",s.profile==="rsi14_momentum_retest_c"?"After trail activation · first observed trade after confirmation":"Disabled");
   appendTextRow(config,"Sizing","5 fixed lots (0.005 BTC) · 10× isolated");
   appendTextRow(config,"Starting capital",money(s.config.PORTFOLIO_BUDGET_USD));
@@ -308,7 +314,7 @@ async function refresh(){
   const response=await fetch("/api/dashboard",{cache:"no-store"});
   if(!response.ok)throw Error("Server returned "+response.status);
   const data=await response.json();
-  if(!Array.isArray(data.lanes)||data.lanes.length!==data.bot_services||![8,10,11].includes(data.bot_services))throw Error("Unexpected trading bot count");
+  if(!Array.isArray(data.lanes)||data.lanes.length!==data.bot_services||![8,10,11,12].includes(data.bot_services))throw Error("Unexpected trading bot count");
   const init=model===null;model=data;
   if(init)initSelectors();
   $("error").classList.remove("visible");

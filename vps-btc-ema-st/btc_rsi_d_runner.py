@@ -117,7 +117,7 @@ class MinuteStream:
 
     def heartbeat(self,status):
         metrics=self.reorder.metrics() if self.reorder is not None else {}
-        return dict(now=time.time(),profile=ID,asset=self.engine.asset,symbol=self.engine.asset+"USD",variant=self.engine.variant,
+        return dict(now=time.time(),profile=ID,tick_size=self.engine.tick,asset=self.engine.asset,symbol=self.engine.asset+"USD",variant=self.engine.variant,
                     paper=True,points_only=not self.engine.paper,trading_enabled=False,
                     paper_account=self.engine.paper_snapshot(self.current.c if self.current else None),
                     market_data_source="india_production_public_trades",
