@@ -3,6 +3,11 @@ set -Eeuo pipefail
 umask 077
 SHA="${1:?commit}";[[ "$SHA" =~ ^[a-f0-9]{40}$ ]]
 ROOT="$HOME/delta-algo-demo";SRC="$ROOT/releases/$SHA/vps-btc-ema-st"
+# This was the revision-2 rollout. Revision 3 requires the separate all-flat
+# preflight and complete budget/candle activation. Do not install mixed code.
+if grep -q "runtime_revision=3" "$SRC/rsi_transport.py";then
+ echo "COMMON_V3_STAGED_NOT_ACTIVATED";exit 0
+fi
 PY="$ROOT/current/vps-btc-ema-st/.venv/bin/python"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
