@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+SHA="${1:?commit}";[[ "$SHA" =~ ^[a-f0-9]{40}$ ]]
+ROOT="$HOME/delta-algo-demo";SRC="$ROOT/releases/$SHA/vps-btc-ema-st"
+PY="$ROOT/current/vps-btc-ema-st/.venv/bin/python"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+exec 9>"$ROOT/shared/.common_rsi_runtime.lock";flock -n 9
+units="$HOME/.config/systemd/user"
+mkdir -p "$ROOT/shared/market-data/seed-cache"
+chmod 700 "$ROOT/shared/market-data/seed-cache"
+for port in 8770 8771;do
+ curl -fsS --max-time 4 "http://127.0.0.1:$port/health" | "$PY" -c 'import json,sys;d=json.load(sys.stdin);assert all(v["connected"] for v in d["upstream"].values());assert all(d["ages"].get("trades:"+s,999)<5 for s in ("BTCUSD","ETHUSD"));print("COMMON_HUB_READY",d["local_clients"])'
+done
+flat(){
+ "$PY" - "$1" <<'PY'
+import json,sqlite3,sys
+with sqlite3.connect("file:"+sys.argv[1]+"/version_c.sqlite3?mode=ro",uri=True,timeout=3) as c:
+    s=json.loads(c.execute("SELECT payload FROM state WHERE id=1").fetchone()[0])
+    assert not any(s.get(k) for k in ("position","pending_entry","pending_exit","setup"))
+    assert "paper_account" in s
+PY
+}
+health(){
+ "$PY" - "$1" "$2" <<'PY'
+import json,sqlite3,sys,time
+with sqlite3.connect("file:"+sys.argv[1]+"/version_c.sqlite3?mode=ro",uri=True,timeout=3) as c:
+    h=json.loads(c.execute("SELECT payload FROM heartbeat WHERE id=1").fetchone()[0])
+    assert h["now"]>=float(sys.argv[2]) and 0<=time.time()-h["now"]<10
+    assert h["market_data_status"]=="healthy" and h["trading_enabled"] is False
+    assert h["common_transport"] is True and h["resilient_public_feed"] is True
+PY
+}
+ids=(BTC_rsi14_version_c btc_rsi14_fixed_trailing btc_rsi14_chandelier btc_rsi14_swing_chandelier_d eth_rsi14_fixed_trailing eth_rsi14_chandelier eth_rsi14_continuation eth_rsi14_swing_chandelier_d)
+done_count=0;skipped=0
+for id in "${ids[@]}";do
+ lane="delta-algo-demo-$id.service";state="$ROOT/shared/state/demo/$id"
+ if [[ "$id" == BTC_rsi14_version_c ]];then lane=delta-algo-demo-rsi14-version-c.service;state="$ROOT/shared/state/demo/BTC_rsi14_version_c_points";fi
+ drop="$units/$lane.d/99-shared-public-feed.conf"
+ if [[ ! -f "$drop" ]] || ! systemctl --user is-active --quiet "$lane";then echo "COMMON_SKIP $id unexpected_runtime";skipped=$((skipped+1));continue;fi
+ if health "$state" 0 2>/dev/null;then echo "COMMON_ALREADY_VERIFIED $id";done_count=$((done_count+1));continue;fi
+ if ! flat "$state" 2>/dev/null;then echo "COMMON_SKIP $id busy";skipped=$((skipped+1));continue;fi
+ pid="$(systemctl --user show "$lane" -p MainPID --value)"
+ old="$(readlink -f "/proc/$pid/cwd")"
+ [[ "$old" == "$ROOT/shared/market-data/"* ]] || { echo "COMMON_SKIP $id unexpected_source";skipped=$((skipped+1));continue; }
+ target="$ROOT/shared/market-data/common-clients/$SHA/$id";mkdir -p "$target"
+ cp "$SRC/"*.py "$target/"
+ # Engines must be byte-identical to the currently deployed strategies.
+ for engine in rsi_version_c.py btc_rsi.py eth_rsi.py btc_rsi_d.py eth_rsi_d.py;do
+   if [[ -f "$old/$engine" ]];then cmp -s "$old/$engine" "$target/$engine" || { echo "COMMON_ENGINE_MISMATCH $id $engine";exit 6; };fi
+ done
+ if [[ -d "$old/websocket" ]];then ln -sfn "$(readlink -f "$old/websocket")" "$target/websocket";else "$PY" -m pip install --disable-pip-version-check --no-deps --target "$target" 'websocket-client>=1.8,<2';fi
+ "$PY" - "$pid" "$old" "$target" "$state" <<'PY'
+import sys
+from pathlib import Path
+pid,old,new,state=sys.argv[1:]
+args=Path("/proc/"+pid+"/cmdline").read_bytes().decode().rstrip("\0").split("\0")
+assert len(args)>=4 and args[1].startswith(old+"/") and args[2:4]==["--state-dir",state]
+assert Path(args[1]).name in ("rsi_version_c_runner.py","btc_rsi_d_runner.py","eth_rsi_d_runner.py")
+assert all(x and not any(c.isspace() or c in '"\\;%$' for c in x) for x in args)
+args[1]=str(Path(new)/Path(args[1]).name)
+(Path(new)/"execstart.txt").write_text(" ".join(args))
+PY
+ "$PY" -m compileall -q "$target"
+ backup="$drop.backup-$SHA";cp "$drop" "$backup"
+ rollback(){
+   trap - EXIT
+   systemctl --user stop "$lane" || true
+   cp "$backup" "$drop";systemctl --user daemon-reload || true;systemctl --user start "$lane" || true
+   echo "COMMON_ROLLBACK $id"
+ }
+ trap rollback EXIT
+ systemctl --user stop "$lane"
+ if ! flat "$state" 2>/dev/null;then trap - EXIT;systemctl --user start "$lane";echo "COMMON_SKIP $id state_changed";skipped=$((skipped+1));continue;fi
+ started="$(date +%s)"
+ cat > "$drop.tmp" <<EOF
+[Service]
+WorkingDirectory=$target
+ExecStart=
+ExecStart=$(cat "$target/execstart.txt")
+Environment=DELTA_RESILIENT_PUBLIC_FEED=1
+Environment=DELTA_SHARED_SEED_CACHE=$ROOT/shared/market-data/seed-cache
+EOF
+ chmod 644 "$drop.tmp";mv "$drop.tmp" "$drop"
+ systemctl --user daemon-reload;systemctl --user reset-failed "$lane"
+ ok=false
+ if systemctl --user start "$lane";then
+   for n in $(seq 1 100);do
+     if systemctl --user is-active --quiet "$lane" && health "$state" "$started" 2>/dev/null;then ok=true;break;fi
+     sleep 2
+   done
+ fi
+ if [[ "$ok" != true ]];then rollback;exit 5;fi
+ trap - EXIT
+ echo "COMMON_MIGRATION_VERIFIED $id";done_count=$((done_count+1))
+done
+echo "COMMON_MIGRATION_COUNTS migrated=$done_count skipped=$skipped"
+# Retry only previously skipped OI lane. Other four public-data lanes have
+# already been migrated; do not restart them or call private APIs again.
+for lane in delta-algo-demo@BTC_futures_paper15m.service delta-algo-demo@ETH_futures_paper15m.service delta-algo-demo@BTC_futures.service delta-algo-demo@ETH_futures.service;do
+ [[ -f "$units/$lane.d/99-resilient-public.conf" ]] || { echo "COMMON_OTHER_LANE_UNVERIFIED $lane";exit 7; }
+done
+bash "$ROOT/releases/$SHA/deploy/activate_remaining_public_feed.sh" "$SHA"
+curl -fsS http://127.0.0.1:8772/health | "$PY" -c 'import json,sys;d=json.load(sys.stdin);print("COMMON_RUNTIME_FINAL",{"risk":d["risk"],"indicators":{k:v["status"] for k,v in d["indicators"].items()}})'
