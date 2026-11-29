@@ -5,6 +5,9 @@ on:
     paths:
       - .github/workflows/deploy-common-rsi-runtime.yml
       - deploy/activate_common_rsi_runtime.sh
+      - vps-btc-ema-st/shared_seed_cache.py
+      - vps-btc-ema-st/rsi_transport.py
+      - vps-btc-ema-st/tests/test_shared_seed_cache.py
   workflow_dispatch:
 permissions:
   contents: read
