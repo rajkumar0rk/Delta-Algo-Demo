@@ -27,6 +27,8 @@ class AsyncPaperJournal:
                 if job is None:break
                 state,events,hb,done=job
                 try:j.save(SimpleNamespace(state=state,events=events),hb)
+                except BaseException as exc:
+                    self._error=exc;raise
                 finally:
                     if done:done.set()
         except BaseException as exc:self._error=exc;self._ready.set()

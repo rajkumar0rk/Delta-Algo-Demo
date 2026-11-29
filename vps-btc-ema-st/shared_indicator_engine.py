@@ -8,11 +8,11 @@ from rsi_version_c_runner import Indicators as Normal,TradeReorder
 from btc_rsi_d_runner import Indicators as Swing
 
 class SharedIndicators:
-    def __init__(self,asset,history15,history60,partial):
+    def __init__(self,asset,history15,history60,partial,cutoff=None):
         if asset not in ("BTC","ETH") or len(history60)<1024 or len(history15)<256:raise ValueError("insufficient verified history")
         self.normal=Normal(history15[-256:],history60[-256:],partial,asset,True)
         self.swing=Swing(history15[-256:],history60[-1024:],partial,asset,True)
-        self.current=None;self.last=None;self.valid=True;self.reorder=TradeReorder()
+        self.cutoff=cutoff;self.current=None;self.last=None;self.valid=True;self.reorder=TradeReorder()
         self.snapshot=None
     def invalidate(self):
         self.valid=False;self.current=None;self.snapshot=None
@@ -24,6 +24,8 @@ class SharedIndicators:
         self.last=at
         b=self.current
         if b is None:
+            if self.cutoff is not None and minute!=self.cutoff:
+                self.invalidate();return None
             self.current=Bar(minute,price,price,price,price);return None
         if b.ts==minute:
             self.current=Bar(minute,b.o,max(b.h,price),min(b.l,price),price);return None
