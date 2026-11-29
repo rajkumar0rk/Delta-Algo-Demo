@@ -19,3 +19,16 @@ def test_failover_rotation():
 def test_hub_budget():
     h=Hub()
     assert all(h.budget.admit() for _ in range(20)) and not h.budget.admit()
+
+def test_public_rest_failover_and_429(monkeypatch):
+    import requests
+    urls=[]
+    class Response:
+        def __init__(self,status):self.status_code=status
+    def request(self,method,url,**kwargs):
+        urls.append(url)
+        if len(urls)==1:raise requests.ConnectionError()
+        return Response(429)
+    monkeypatch.setattr(requests.Session,"request",request)
+    assert PublicSession().get("https://api.india.delta.exchange/v2/tickers/BTCUSD").status_code==429
+    assert len(urls)==2 and ":8771/" in urls[0] and ":8770/" in urls[1]

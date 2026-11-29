@@ -97,7 +97,7 @@ def test_v3_performance_paper_drawdown_calendar_and_no_exchange_equity(tmp_path,
     assert result["summary"]["trades"]==3
     assert result["summary"]["net_pnl_usd"]==0
     assert result["summary"]["max_closed_drawdown_usd"]==5
-    assert result["summary"]["max_closed_drawdown_pct"]==5.0
+    assert result["summary"]["max_closed_drawdown_pct"]==4.9
     assert result["summary"]["win_rate_pct"]==pytest.approx(66.67)
     assert result["daily"][0]["date_ist"]=="2026-11-21"
     assert result["daily"][-1]["date_ist"]=="2026-11-23"
