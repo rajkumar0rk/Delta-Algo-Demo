@@ -46,9 +46,14 @@ for id in "${ids[@]}";do
  [[ "$old" == "$ROOT/shared/market-data/"* ]] || { echo "COMMON_SKIP $id unexpected_source";skipped=$((skipped+1));continue; }
  target="$ROOT/shared/market-data/common-clients/$SHA/$id";mkdir -p "$target"
  cp "$SRC/"*.py "$target/"
- # Engines must be byte-identical to the currently deployed strategies.
+ # Preserve the exact pinned engine files instead of silently upgrading
+ # the strategy when an older service uses a different source revision.
  for engine in rsi_version_c.py btc_rsi.py eth_rsi.py btc_rsi_d.py eth_rsi_d.py;do
-   if [[ -f "$old/$engine" ]];then cmp -s "$old/$engine" "$target/$engine" || { echo "COMMON_ENGINE_MISMATCH $id $engine";exit 6; };fi
+   if [[ -f "$old/$engine" ]];then
+     cp "$old/$engine" "$target/$engine"
+     cmp -s "$old/$engine" "$target/$engine"
+     echo "COMMON_ENGINE_PRESERVED $id $engine"
+   fi
  done
  if [[ -d "$old/websocket" ]];then ln -sfn "$(readlink -f "$old/websocket")" "$target/websocket";else "$PY" -m pip install --disable-pip-version-check --no-deps --target "$target" 'websocket-client>=1.8,<2';fi
  "$PY" - "$pid" "$old" "$target" "$state" <<'PY'
@@ -63,6 +68,39 @@ args[1]=str(Path(new)/Path(args[1]).name)
 (Path(new)/"execstart.txt").write_text(" ".join(args))
 PY
  "$PY" -m compileall -q "$target"
+ # Validate the actual journal schema and frozen engine identity with a
+ # disposable in-memory instance. Read-only SQLite; never save or place orders.
+ if ! PYTHONPATH="$target" "$PY" - "$state" "$id" <<'PY'
+import json,sqlite3,sys,copy
+from pathlib import Path
+from rsi_version_c import VersionC
+from btc_rsi import BtcRSI
+from eth_rsi import EthRSI
+from rsi_version_c_runner import MinuteStream
+from btc_rsi_d import VersionD
+from btc_rsi_d_runner import MinuteStream as BtcDStream
+from eth_rsi_d import EthVersionD
+from eth_rsi_d_runner import MinuteStream as EthDStream
+path,lane=sys.argv[1:]
+with sqlite3.connect("file:"+path+"/version_c.sqlite3?mode=ro",uri=True,timeout=3) as db:
+    state=json.loads(db.execute("SELECT payload FROM state WHERE id=1").fetchone()[0])
+    hb=json.loads(db.execute("SELECT payload FROM heartbeat WHERE id=1").fetchone()[0])
+    cfg=state["paper_account"]["config"]
+    # Non-D journals may omit tick size in heartbeat. This is a constructor
+    # compatibility check only, not a substitute for live product verification.
+    tick=float(hb.get("tick_size") or (.05 if lane.startswith("eth") else .5))
+    variant=cfg.get("variant","C")
+    if lane=="BTC_rsi14_version_c":e=VersionC(tick,copy.deepcopy(state),paper=True);cls=MinuteStream
+    elif lane=="btc_rsi14_swing_chandelier_d":e=VersionD(tick,copy.deepcopy(state),paper=True);cls=BtcDStream
+    elif lane=="eth_rsi14_swing_chandelier_d":e=EthVersionD(tick,copy.deepcopy(state),paper=True);cls=EthDStream
+    elif lane.startswith("btc"):e=BtcRSI(tick,variant,copy.deepcopy(state));cls=MinuteStream
+    else:e=EthRSI(tick,variant,copy.deepcopy(state));cls=MinuteStream
+    assert e.paper and e.paper_config==cfg
+    runner=cls(e,None,None);assert runner.heartbeat("warming")["trading_enabled"] is False
+    assert runner.seed_spec()[1]==e.asset
+print("COMMON_PINNED_ENGINE_PREFLIGHT_OK",lane)
+PY
+ then echo "COMMON_SKIP $id incompatible_pinned_engine";skipped=$((skipped+1));continue;fi
  backup="$drop.backup-$SHA";cp "$drop" "$backup"
  rollback(){
    trap - EXIT
