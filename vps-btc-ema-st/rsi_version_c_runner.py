@@ -218,7 +218,7 @@ class MinuteStream:
                     setup=self.engine.state.get("setup"),
                     sizing_verified=self.engine.paper,funding_verified=False,liquidation_verified=False,
                     shared_indicator_hits=self.shared_indicator_hits,shared_indicator_misses=self.shared_indicator_misses,
-                    **metrics,**candle_metrics(),**transport_metrics(self))
+                    **metrics,**candle_metrics(),**(self.journal.metrics() if hasattr(self.journal,'metrics') else {}),**transport_metrics(self))
 
     def close_indicators(self,bar):
         import os

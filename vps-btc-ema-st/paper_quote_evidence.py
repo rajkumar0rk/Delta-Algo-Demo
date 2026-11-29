@@ -30,6 +30,15 @@ class QuoteEvidence:
         buying=(side==1)==entry
         if q["ask_size" if buying else "bid_size"]<contracts:return None
         return dict(q)
+    def latest_exit_quote(self,side,contracts,now):
+        if side not in (-1,1) or not isinstance(contracts,(int,float)) or not math.isfinite(contracts) or contracts<=0:return None
+        with self.lock:
+            eligible=[r for r in self.rows if 0<=now-r["at"]<=self.max_age and r["at"]<=r["observed_at"]<=now]
+        if not eligible:return None
+        row=max(eligible,key=lambda r:r["at"])
+        if row["bid_size" if side==1 else "ask_size"]<contracts:return None
+        return dict(row)
+
     def annotate(self,engine,now):
         if not getattr(engine,"paper",False):return
         account=engine.state.get("paper_account") or {};cfg=account.get("config") or {}
@@ -67,6 +76,8 @@ class QuoteEvidenceWorker:
     def close(self):self.stop.set();self.thread.join(3)
     def run(self):
         urls=("ws://127.0.0.1:8771/ws","ws://127.0.0.1:8770/ws")
+        import os
+        if os.environ.get("DELTA_PAPER_GAP_QUOTE_STOP")=="1":urls+=("wss://public-socket.india.delta.exchange",)
         index=0
         while not self.stop.is_set():
             ws=None

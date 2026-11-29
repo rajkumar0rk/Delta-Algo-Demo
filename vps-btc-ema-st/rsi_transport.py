@@ -5,7 +5,7 @@ import json,os,time
 from public_market import _timestamp
 from resilient_public_client import StreamFailover
 from runtime_safety import RiskObservation
-from paper_fast_stop import immediate_stop
+from paper_fast_stop import immediate_stop,gap_quote_stop
 from paper_quote_evidence import QuoteEvidenceWorker
 
 def run_transport(engine,runner,symbol,websocket,reorder_factory):
@@ -22,10 +22,13 @@ def _run_trades(engine,runner,symbol,websocket,reorder_factory):
     backoff=1
     fast_stop=os.environ.get('DELTA_PAPER_FAST_STOP')=='1'
     runner.fast_stop_enabled=fast_stop
+    gap_protection=os.environ.get('DELTA_PAPER_GAP_QUOTE_STOP')=='1'
+    runner.gap_quote_stop_enabled=gap_protection
+    runner.gap_quote_stops=0
     while True:
         ws=None
         try:
-            ws=feed.connect(websocket,timeout=8)
+            ws=feed.connect(websocket,timeout=2 if gap_protection else 8)
             ws.send(json.dumps({"type":"subscribe","payload":{"channels":[{"name":"trades","symbols":[symbol]}]}}))
             ws.settimeout(.25)
             last_trade=time.monotonic();runner.reorder=reorder_factory()
@@ -45,13 +48,25 @@ def _run_trades(engine,runner,symbol,websocket,reorder_factory):
                     elif result=="overflow":raise RuntimeError("trade reorder buffer overflow")
                 for price,at in runner.reorder.ready(now):
                     if not runner.trade(price,at,time.time()):runner.handle_late(time.time(),at)
+                if gap_protection and time.monotonic()-last_trade>3:
+                    if gap_quote_stop(engine,runner,now):runner.gap_quote_stops+=1
                 if time.monotonic()-last_trade>10:raise RuntimeError("trade feed stale")
         except (KeyboardInterrupt,SystemExit):raise
         except Exception as exc:
             engine.event("feed_interrupted",error_type=type(exc).__name__)
             runner.disconnect()
             feed.failed()
-            time.sleep(backoff);backoff=min(30,backoff*2)
+            if ws:
+                try:ws.close(timeout=1)
+                except Exception:pass
+                ws=None
+            if gap_protection:
+                end=time.monotonic()+backoff
+                while time.monotonic()<end:
+                    if gap_quote_stop(engine,runner,time.time()):runner.gap_quote_stops+=1
+                    time.sleep(min(.1,max(0,end-time.monotonic())))
+            else:time.sleep(backoff)
+            backoff=min(30,backoff*2)
         finally:
             if ws:
                 try:ws.close(timeout=1)
@@ -63,4 +78,4 @@ def transport_metrics(runner):
     quotes=getattr(runner,'quote_evidence',None)
     return dict(shared_public_feed=True,resilient_public_feed=True,public_feed_endpoint=feed.source,
         raw_stop_shadow_crossings=shadow.crossings,raw_stop_shadow_age_s=shadow.max_receive_age_s,
-        common_transport=True,runtime_revision=2,shared_live_indicators_enabled=bool(os.environ.get('DELTA_SHARED_INDICATOR_CACHE')),receive_time_stop_enabled=getattr(runner,'fast_stop_enabled',False),**(quotes.status() if quotes else {}))
+        common_transport=True,runtime_revision=3,gap_quote_stop_enabled=getattr(runner,"gap_quote_stop_enabled",False),gap_quote_stops=getattr(runner,"gap_quote_stops",0),shared_live_indicators_enabled=bool(os.environ.get('DELTA_SHARED_INDICATOR_CACHE')),receive_time_stop_enabled=getattr(runner,'fast_stop_enabled',False),**(quotes.status() if quotes else {}))
