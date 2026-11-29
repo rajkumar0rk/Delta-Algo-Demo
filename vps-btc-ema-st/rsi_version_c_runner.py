@@ -197,6 +197,7 @@ class MinuteStream:
         self.last_ts=0;self.last_heartbeat=0;self.cutoff=None
         self.reorder=None;self.last_late_notice=0.
         self.risk_hold_until=0.
+        self.shared_indicator_hits=0;self.shared_indicator_misses=0
 
     def disconnect(self):
         self.engine.gap()
@@ -215,7 +216,17 @@ class MinuteStream:
                     position=self.engine.state.get("position"),current_atr=self.engine.state.get("current_atr"),last_trade_price=self.current.c if self.current else None,last_trade_at=self.last_ts,
                     setup=self.engine.state.get("setup"),
                     sizing_verified=self.engine.paper,funding_verified=False,liquidation_verified=False,
+                    shared_indicator_hits=self.shared_indicator_hits,shared_indicator_misses=self.shared_indicator_misses,
                     **metrics,**transport_metrics(self))
+
+    def close_indicators(self,bar):
+        import os
+        root=os.environ.get("DELTA_SHARED_INDICATOR_CACHE")
+        if not root:return self.ind.close(bar)
+        from shared_indicator_cache import shared_close
+        values,hit=shared_close(self.ind,bar,root)
+        self.shared_indicator_hits+=int(hit);self.shared_indicator_misses+=int(not hit)
+        return values
 
     def finish_seed(self):
         if self.future is None or not self.future.done():return
@@ -223,7 +234,7 @@ class MinuteStream:
             self.ind=self.future.result()
             for bar in self.backlog:
                 # Catch-up updates indicators only. No retroactive signals, fills or exits.
-                self.ind.close(bar)
+                self.close_indicators(bar)
                 self.engine.state["last_close"]=bar.ts+60
             if hasattr(self.engine,"refresh_atr"):self.engine.refresh_atr(self.ind.atr_value)
             self.engine.event("indicator_warmup_completed",cutoff=self.cutoff)
@@ -265,7 +276,7 @@ class MinuteStream:
             if old is not None and self.full:
                 if self.ind is not None:
                     try:
-                        values=self.ind.close(old)
+                        values=self.close_indicators(old)
                         self.engine.completed_minute(old,busy=self.busy,allow_signals=old.ts>=self.risk_hold_until,**values)
                     except ValueError:
                         self.disconnect();old=None
@@ -294,6 +305,7 @@ class MinuteStream:
         if now-self.last_heartbeat>=2:
             hb=self.heartbeat("healthy" if self.ind is not None else "warming")
             self.last_heartbeat=now
+        if getattr(self,'quote_evidence',None):self.quote_evidence.annotate(self.engine,now)
         self.journal.save(self.engine,hb)
         return True
 

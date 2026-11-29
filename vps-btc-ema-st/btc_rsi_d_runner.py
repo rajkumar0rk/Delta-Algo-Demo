@@ -129,6 +129,7 @@ class MinuteStream(CommonMinuteStream):
                     position=self.engine.state.get("position"),current_atr=self.engine.state.get("current_atr"),ema4=self.ind.ema4_value if self.ind else None,last_trade_price=self.current.c if self.current else None,last_trade_at=self.last_ts,
                     setup=self.engine.state.get("setup"),
                     sizing_verified=self.engine.paper,funding_verified=False,liquidation_verified=False,
+                    shared_indicator_hits=self.shared_indicator_hits,shared_indicator_misses=self.shared_indicator_misses,
                     **metrics,**transport_metrics(self))
 
 

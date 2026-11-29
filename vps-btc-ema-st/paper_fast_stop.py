@@ -17,5 +17,6 @@ def immediate_stop(engine,runner,price,at,now):
     runner.risk_hold_until=max(getattr(runner,"risk_hold_until",0),int(at//60)*60+60)
     runner.busy=True
     engine.event("receive_time_stop",at=at,observed_at=now,reason=reason,entry_hold_until=runner.risk_hold_until)
+    if getattr(runner,'quote_evidence',None):runner.quote_evidence.annotate(engine,now)
     runner.journal.save(engine)
     return True
