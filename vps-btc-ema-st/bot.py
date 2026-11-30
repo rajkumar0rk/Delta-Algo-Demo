@@ -4,7 +4,7 @@ This is a forward-testing reference app, NOT audited production execution.
 Real exchange fills, funding, latency and mark-based liquidation differ from OHLC replay.
 """
 import fcntl,math,os,time,uuid,threading
-from execution_runtime import DemoMarkFeed, ReadJobs, trailing_step
+from execution_runtime import DemoMarkFeed, ReadJobs, trailing_step, AuditRetry, AuditStageError
 from datetime import datetime,timezone
 from pathlib import Path
 from delta import Delta,DeltaError,DeltaReadUnavailable
@@ -1065,17 +1065,25 @@ class Bot:
             return delay
 
     def runtime_audit(self):
-        """Dedicated REST session and SQLite connection, no order mutations."""
-        db=Store(self.cfg.state_dir)
-        delta=Delta(self.cfg)
+        """Dedicated authenticated GET session; never place or mutate orders."""
+        db=delta=None
+        stage="journal_open"
         try:
+            db=Store(self.cfg.state_dir)
+            delta=Delta(self.cfg)
+            stage="fills_sync"
             sync_fills(delta,db,self.pid,False)
+            stage="fill_attribution"
             db.set("fill_attribution",summarize_fills(db.fills(),self.value))
-            db.set("exchange_equity_usd",wallet_equity(delta.wallet()))
-            db.set("fills_last_poll",time.time())
+            stage="wallet_equity"
+            equity=wallet_equity(delta.wallet())
+            if not math.isfinite(equity):raise ValueError("nonfinite wallet equity")
+            db.set("exchange_equity_usd",equity)
+            stage="diagnostic_retention"
             if time.time()-db.get("execution_diagnostics_pruned_at",0)>86400:
                 db.prune_execution_diagnostics()
                 db.set("execution_diagnostics_pruned_at",time.time())
+            stage="wallet_history"
             if (db.get("wallet_last_attempt_schema")!=2 or
                     time.time()-db.get("wallet_last_attempt",0)>300):
                 db.set("wallet_last_attempt",time.time())
@@ -1083,13 +1091,37 @@ class Bot:
                 try:
                     sync_wallet_transactions(delta,db)
                 except Exception as exc:
-                    db.set("wallet_sync_status",{"status":"unavailable",
-                        "error_type":type(exc).__name__,"at":time.time()})
-                    db.event("WARN","wallet_transaction_sync_degraded",
-                             error_type=type(exc).__name__)
+                    detail=AuditStageError("wallet_history",exc).details()
+                    db.set("wallet_sync_status",{"status":"unavailable",**detail,"at":time.time()})
+                    db.event("WARN","wallet_transaction_sync_degraded",**detail)
+            stage="audit_commit"
+            db.set("fills_last_poll",time.time())
+        except Exception as exc:
+            raise AuditStageError(stage,exc) from exc
         finally:
-            delta.session.close()
-            db.close()
+            if delta is not None:delta.session.close()
+            if db is not None:db.close()
+
+    def poll_execution_audit(self,jobs):
+        if not hasattr(self,"_audit_retry"):self._audit_retry=AuditRetry()
+        retry=self._audit_retry
+        try:
+            ready,_=jobs.take("audit")
+            if ready:
+                recovered=retry.succeeded(time.monotonic())
+                self._runtime_audit_ok=True
+                if recovered:self.emit("INFO","async_execution_audit_recovered",prior_failures=recovered)
+        except Exception as exc:
+            self._runtime_audit_ok=False
+            info=exc.details() if isinstance(exc,AuditStageError) else AuditStageError("worker_result",exc).details()
+            delay=retry.failed(time.monotonic(),info)
+            self.emit("WARN","async_execution_audit_failed",**info,
+                      count=retry.failures,retry_after_s=delay)
+        if self.cfg.key and self.cfg.secret and retry.due(time.monotonic()):
+            self._runtime_audit_ok=False
+            retry.started()
+            jobs.submit("audit",self.runtime_audit)
+        return retry.snapshot(time.monotonic())
 
     def runtime_public_read(self):
         market=PublicMarket()
@@ -1146,15 +1178,7 @@ class Bot:
             self.emit("WARN","async_public_read_failed",category=category(exc))
         jobs.submit("ticker",self.runtime_public_read)
 
-        try:
-            ready,_=jobs.take("audit")
-            if ready:self._runtime_audit_ok=True
-        except Exception as exc:
-            self._runtime_audit_ok=False
-            self.emit("WARN","async_execution_audit_failed",error_type=type(exc).__name__)
-        if self.cfg.key and self.cfg.secret and time.time()-self.db.get("fills_last_poll",0)>60:
-            self._runtime_audit_ok=False
-            jobs.submit("audit",self.runtime_audit)
+        audit_status=self.poll_execution_audit(jobs)
 
         last=self.db.get("processed_bar")
         duration=self.strategy_bar_seconds
@@ -1185,7 +1209,7 @@ class Bot:
             "mark":mark,"market_data_source":"india_production_public",
             "execution_source":"delta_demo","execution_transport":source,
             "market_data_status":"healthy" if fresh else "degraded",
-            "entries_paused":self._runtime_entry_guard,"active":self.db.get("active"),
+            "entries_paused":self._runtime_entry_guard,"execution_audit":audit_status,"active":self.db.get("active"),
             "asset":self.cfg.asset,"market":self.cfg.market,"symbol":self.cfg.symbol})
 
     def tick_once(self):

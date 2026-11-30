@@ -134,3 +134,52 @@ def test_retention_preserves_trade_evidence(tmp_path):
     db.prune_execution_diagnostics()
     assert [e["kind"] for e in db.latest_events()]==["trailing_activated"]
     db.close()
+
+
+def test_audit_retry_backoff_and_recovery():
+    from execution_runtime import AuditRetry,AuditStageError
+    from delta import DeltaReadUnavailable
+    r=AuditRetry();t=100.
+    assert r.due(t)
+    error=AuditStageError("wallet_equity",DeltaReadUnavailable("HTTP_504"))
+    assert error.details()==dict(stage="wallet_equity",error_type="DeltaReadUnavailable",reason="HTTP_504")
+    for delay in (15,30,60,120,240,300,300):
+        assert r.due(t);r.started();assert not r.due(t+999)
+        assert r.failed(t,error.details())==delay
+        assert not r.due(t+delay-.01)
+        assert r.snapshot(t)["status"]=="degraded"
+        t+=delay
+    r.started();assert r.succeeded(t)==7
+    assert r.snapshot(t)["status"]=="healthy" and r.due(t+60)
+    bad=AuditStageError("fills_sync",RuntimeError("secret raw response"))
+    assert "secret" not in str(bad.details())
+
+def test_audit_worker_keeps_guard_closed_during_retry(tmp_path,monkeypatch):
+    from delta import DeltaReadUnavailable
+    from execution_runtime import AuditStageError
+    cfg=SimpleNamespace(asset="BTC",symbol="BTCUSD",market="futures",
+        state_dir=tmp_path,mode="demo",trading=True,key="demo",secret="demo",
+        futures_paper=False,futures_strategy_profile="ema20_st_1h_100_50")
+    b=Bot(cfg);clock=[100.]
+    monkeypatch.setattr("bot.time.monotonic",lambda:clock[0])
+    class Jobs:
+        result=None
+        submissions=0
+        def take(self,name):
+            x=self.result;self.result=None
+            if isinstance(x,Exception):raise x
+            return (x is True,None)
+        def submit(self,name,fn):self.submissions+=1
+    jobs=Jobs()
+    assert b.poll_execution_audit(jobs)["status"]=="running"
+    assert jobs.submissions==1 and not b._runtime_audit_ok
+    jobs.result=AuditStageError("wallet_equity",DeltaReadUnavailable("HTTP_504"))
+    assert b.poll_execution_audit(jobs)["status"]=="degraded"
+    assert not b._runtime_audit_ok
+    clock[0]=114.
+    b.poll_execution_audit(jobs);assert jobs.submissions==1
+    clock[0]=115.
+    b.poll_execution_audit(jobs);assert jobs.submissions==2
+    jobs.result=True
+    assert b.poll_execution_audit(jobs)["status"]=="healthy" and b._runtime_audit_ok
+    b.db.close()

@@ -127,3 +127,41 @@ def trailing_step(side, entry, best, active, mark, activation, distance, tick):
     best = max(best,mark) if side==1 else min(best,mark)
     target = quantize_stop(best-side*distance,tick,"buy" if side==1 else "sell")
     return best, True, target
+
+
+class AuditStageError(RuntimeError):
+    """Sanitized diagnostics; raw authenticated response/exception never logged."""
+    def __init__(self,stage,exc):
+        self.stage=stage
+        self.error_type=type(exc).__name__
+        reason=getattr(exc,"reason",None)
+        import re
+        self.reason=(reason if isinstance(reason,str) and re.fullmatch(
+            r"HTTP_(429|500|502|503|504)|DEMO_READ_TIMEOUT_OR_NETWORK",reason)
+            else "AUDIT_READ_OR_VALIDATION_FAILED")
+        super().__init__(stage+"_"+self.reason)
+    def details(self):
+        return dict(stage=self.stage,error_type=self.error_type,reason=self.reason)
+
+
+class AuditRetry:
+    """Monotonic retry schedule, no overlapping jobs and no stale success."""
+    def __init__(self):
+        self.failures=0;self.next_attempt=0.;self.inflight=False
+        self.last_error=None;self.last_success=None
+    def due(self,now):return not self.inflight and now>=self.next_attempt
+    def started(self):self.inflight=True
+    def failed(self,now,detail):
+        self.inflight=False;self.failures+=1;self.last_error=dict(detail)
+        delay=min(300,15*2**min(5,self.failures-1))
+        self.next_attempt=now+delay
+        return delay
+    def succeeded(self,now):
+        prior=self.failures
+        self.inflight=False;self.failures=0;self.last_error=None
+        self.last_success=now;self.next_attempt=now+60
+        return prior
+    def snapshot(self,now):
+        return dict(status="running" if self.inflight else "degraded" if self.failures else "healthy" if self.last_success is not None else "starting",
+                    failures=self.failures,retry_after_s=None if self.inflight else max(0,self.next_attempt-now),
+                    last_error=self.last_error,last_success_age_s=None if self.last_success is None else max(0,now-self.last_success))
