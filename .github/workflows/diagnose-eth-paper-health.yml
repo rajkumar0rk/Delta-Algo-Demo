@@ -55,7 +55,7 @@ jobs:
               d=get(8765,"/api/dashboard")
               print("VPS_DASHBOARD",[(l["id"],l["state"],l.get("heartbeat_age_s")) for l in d["lanes"]],flush=True)
               d=get(8765,"/api/dashboard/v4/assurance")
-              print("VPS_ASSURANCE",[(l.get("id",l.get("lane")),l.get("alerts")) for l in d["lanes"]],flush=True)
+              print("VPS_ASSURANCE",[(l.get("id",l.get("lane")),l.get("alerts")) for l in (d["lanes"].values() if isinstance(d["lanes"],dict) else d["lanes"]) if isinstance(l,dict)],flush=True)
           except Exception as e:print("VPS_DASHBOARD_ERROR",type(e).__name__,flush=True)
           for id in ("ETH-OI-EXPANSION-R6-FROZEN","ETH-FLOW-REVERSAL-R19-FROZEN","ETH-FLOW-REVERSAL-R23-FROZEN"):
               print("ETH_UNIT",id,unit("delta-algo-demo-"+id+".service"),flush=True)

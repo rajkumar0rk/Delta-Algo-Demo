@@ -55,6 +55,13 @@ create(){
    [[ "$prior" == "$ROOT/shared/eth-microstructure/releases/"* && -f "$prior/$runner" ]]
    grep -Fxq "WorkingDirectory=$prior" "$file"
    grep -Fxq "ExecStart=$PY $prior/$runner --state-dir $state" "$file"
+   if [[ "$prior" != "$STAGE" ]] && systemctl --user is-active --quiet "$unit";then
+      same=true
+      for src in "$SRC/"*.py;do
+        if ! cmp -s "$src" "$prior/${src##*/}";then same=false;break;fi
+      done
+      if [[ "$same" == true ]];then echo "ETH_RUNTIME_ALREADY_CURRENT=$id";return;fi
+   fi
    if [[ "$prior" != "$STAGE" ]];then
       # Verify journal identity and flatness twice; never interrupt a paper position.
       check_flat(){
@@ -137,8 +144,8 @@ for id in ("ETH-OI-EXPANSION-R6-FROZEN","ETH-FLOW-REVERSAL-R19-FROZEN","ETH-FLOW
         assert h["profile"]==id and h["symbol"]=="ETHUSD" and h["paper"] and h["trading_enabled"] is False
         assert cfg["quantity_eth"]==.01 and cfg["contracts"]==1 and cfg["leverage"]==1
         if not (-1<=time.time()-h["now"]<=10 and h["book_verified"] and h["market_data_status"]=="healthy"):
-        print("ETH_FEED_NOT_READY",id,{k:h.get(k) for k in ("market_data_status","book_verified","oi","oi_age_s","funding_rate","index_price","gaps","sample_count")},flush=True)
-        raise SystemExit(1)
+            print("ETH_FEED_NOT_READY",id,{k:h.get(k) for k in ("market_data_status","book_verified","oi","oi_age_s","funding_rate","index_price","gaps","sample_count")},flush=True)
+            raise SystemExit(1)
         print("ETH_L2_VERIFIED",id,{"signal_ready":h["signal_ready"],"sample_count":h["sample_count"]},flush=True)
 with urllib.request.urlopen("http://127.0.0.1:8775/health",timeout=3) as r:h=json.load(r)
 assert h["paper_only"] and not h["trading_enabled"] and {x["id"] for x in h["lanes"]}=={"ETH-LEAD-LAG-1M","ETH-LEAD-LAG-L1"}
