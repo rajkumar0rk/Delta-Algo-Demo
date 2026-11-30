@@ -388,7 +388,8 @@ def _read_lane(lane,units,now):
     try:
         heart=_get(conn,"heartbeat") or {}
         ts=heart.get("now")
-        age=round(now-float(ts),1) if ts is not None else None
+        # Lead-lag heartbeats are obtained after this dashboard request begins.
+        age=round((time.time() if lane in LEAD_LANES else now)-float(ts),1) if ts is not None else None
         result["heartbeat_age_seconds"]=age
         result["last_heartbeat_utc"]=(
             datetime.fromtimestamp(float(ts),tz=timezone.utc).isoformat() if ts else None)

@@ -273,5 +273,16 @@ for id in BTC-LEAD-LAG-1M BTC-LEAD-LAG-L1;do
  curl -fsS --max-time 5 "http://127.0.0.1:8765/api/dashboard/v3/performance?lane=$id" | "$APP/.venv/bin/python" -c 'import json,sys;assert json.load(sys.stdin)["source"]=="paper_closed"'
 done
 [[ "$(systemctl --user show "$lead_unit" -p MainPID --value)" == "$lead_pid" ]]
-curl -fsS --max-time 5 http://127.0.0.1:8765/api/dashboard | "$APP/.venv/bin/python" -c 'import json,sys;d=json.load(sys.stdin);a=[x for x in d["lanes"] if x["id"].startswith("BTC-LEAD-LAG-")];assert len(a)==2 and all(x["paper"] and not x["order_writes"] and x["paper_cash_usd"] is not None and x["state"]=="healthy" for x in a);print("LEAD_LAG_DASHBOARD_VERIFIED",[(x["id"],x["state"],x["paper_cash_usd"],x["trades_count"]) for x in a])'
+# Require three consecutive genuinely healthy observations, not a single
+# transient sample. Keep every original market freshness limit unchanged.
+healthy_streak=0
+for attempt in $(seq 1 30);do
+ if curl -fsS --max-time 5 http://127.0.0.1:8765/api/dashboard | "$APP/.venv/bin/python" -c 'import json,sys;d=json.load(sys.stdin);a=[x for x in d["lanes"] if x["id"].startswith("BTC-LEAD-LAG-")];print("LEAD_LAG_HEALTH_SAMPLE",[(x["id"],x["state"],x["heartbeat_age_seconds"],(x.get("lead_lag_metrics") or {}).get("health_reasons")) for x in a]);assert len(a)==2 and all(x["paper"] and not x["order_writes"] and x["paper_cash_usd"] is not None and x["state"]=="healthy" and x["heartbeat_age_seconds"]>=0 for x in a)';then
+  healthy_streak=$((healthy_streak+1))
+  if [[ "$healthy_streak" -ge 3 ]];then echo "LEAD_LAG_DASHBOARD_VERIFIED three consecutive healthy samples";break;fi
+ else healthy_streak=0
+ fi
+ sleep 2
+done
+[[ "$healthy_streak" -ge 3 ]] || { echo "LEAD_LAG_HEALTH_UNVERIFIED";exit 7; }
 ok=true

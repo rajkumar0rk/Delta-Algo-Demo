@@ -35,3 +35,30 @@ def test_healthy_feed_and_wallet(tmp_path):
         assert get("heartbeat")["market_data_status"]=="healthy"
         assert get("paper_wallet")==100 and get("paper_equity_bid_estimate")==100
         c.close()
+
+
+@pytest.mark.parametrize("delay,expected",[(.2,"healthy"),(2.1,"degraded")])
+def test_snapshot_time_after_fetch_and_stale_rejection(tmp_path,monkeypatch,delay,expected):
+    import dashboard_lead_lag as adapter
+    path=tmp_path/"lead_lag.sqlite3";l=LeadLagLedger(path,120);l.close()
+    clock=[120.]
+    def fetch():
+        # The snapshot arrives after the request starts, with a new quote.
+        clock[0]=121.+delay
+        return dict(loop_age_s=.1,connected=dict(delta=True,delta_funding=True,binance_book=True),market=dict(quote_age_s=.1,mark_age_s=.1,funding_age_s=10,product_age_s=30),latest_live=dict(delta_bid=60000,delta_ask=60001,signal_observed_at=121.))
+    monkeypatch.setattr(adapter,"health",fetch)
+    monkeypatch.setattr(adapter.time,"time",lambda:clock[0])
+    c=adapter.open_lane(path,LIVE)
+    h=json.loads(c.execute("SELECT value FROM kv WHERE key='heartbeat'").fetchone()[0])
+    assert h["market_data_status"]==expected
+    assert bool(h["lead_lag_metrics"]["health_reasons"])==(expected=="degraded")
+    assert h["now"]<=clock[0]
+    c.close()
+
+def test_disconnected_feed_stays_degraded(tmp_path):
+    path=tmp_path/"lead_lag.sqlite3";l=LeadLagLedger(path,120);l.close()
+    c=open_lane(path,LIVE,h=dict(loop_age_s=.1,connected=dict(delta=True,delta_funding=True,binance_book=False),market=dict(quote_age_s=.1,mark_age_s=.1,funding_age_s=10,product_age_s=30),latest_live=dict(delta_bid=60000,delta_ask=60001,signal_observed_at=120)),now=120.2)
+    h=json.loads(c.execute("SELECT value FROM kv WHERE key='heartbeat'").fetchone()[0])
+    assert h["market_data_status"]=="degraded"
+    assert "binance_book_disconnected" in h["lead_lag_metrics"]["health_reasons"]
+    c.close()

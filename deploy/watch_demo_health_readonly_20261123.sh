@@ -39,7 +39,8 @@ for l in lanes:
         unsafe.append(f"{l['id']}:{state}")
     print("BOT_HEALTH",l.get("id"),"status="+str(state),
           "heartbeat_age_s="+str(l.get("heartbeat_age_seconds")),
-          "data_source="+str(l.get("market_data_source")),flush=True)
+          "data_source="+str(l.get("market_data_source")),
+          "health_reasons="+str((l.get("lead_lag_metrics") or {}).get("health_reasons")),flush=True)
 if data.get("dashboard_service",{}).get("state")!="active":
     unsafe.append("dashboard:inactive")
 try:
