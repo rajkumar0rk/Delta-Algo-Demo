@@ -1,4 +1,4 @@
-name: Guarded November 30 Demo 1H audit recovery
+name: Guarded November 30 independent Demo 1H recovery
 on:
   push:
     branches: [main]
@@ -62,6 +62,7 @@ jobs:
           ssh "${opts[@]}" "$host" "mkdir -p -m 700 ~/delta-algo-demo/shared/operations-v4/$GITHUB_SHA/analysis"
           tar -C analysis -czf - . | ssh "${opts[@]}" "$host" \
             "tar -C ~/delta-algo-demo/shared/operations-v4/$GITHUB_SHA/analysis -xzf -"
+          ssh "${opts[@]}" "$host" "cd ~/delta-algo-demo/shared/operations-v4/$GITHUB_SHA/vps-btc-ema-st && ~/delta-algo-demo/current/vps-btc-ema-st/.venv/bin/python -m pip install --disable-pip-version-check --target . 'aiohttp>=3.11,<4'"
           ssh "${opts[@]}" "$host" "bash -s -- '$GITHUB_SHA'" \
             < deploy/stage_demo_v4_order_assurance.sh
           ssh "${opts[@]}" "$host" "bash -s -- '$GITHUB_SHA'" \

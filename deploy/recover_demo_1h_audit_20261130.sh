@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Guarded recovery of ONLY the two Delta Demo 1H order-writing futures bots.
-# Requires both products FLAT, zero open orders, known halt reasons, no unresolved
-# intents, matching account/profile, fresh market ticker. No order writes here;
+# Requires matching position, verified native protection (if open), known halt,
+# no unresolved intents, matching account/profile and fresh market ticker. No order writes here;
 # the existing bot may begin Demo trading after each verified service start.
 set -Eeuo pipefail
 umask 077
@@ -24,8 +24,7 @@ for asset in BTC ETH;do
   [[ -f "$prior/bot.py" && -f "$drop" ]]
   grep -Fxq "WorkingDirectory=$prior" "$drop"
   grep -Fq "$prior/app.py" "$drop"
-  [[ "$(systemctl --user show "$unit" -p MainPID --value)" == 0 ]]
-  if systemctl --user is-active --quiet "$unit";then echo "RECOVERY_BLOCKED=already_running_$asset";exit 3;fi
+  if [[ "$(systemctl --user show "$unit" -p MainPID --value)" != 0 ]] || systemctl --user is-active --quiet "$unit";then echo "RECOVERY_SKIP=already_running_$asset";continue;fi
   old[$asset]="$prior"
 done
 mapfile -t existing < <(systemctl --user list-units --type=service --state=running --no-legend --plain 'delta-algo-demo*' | awk '{print $1}')
@@ -118,8 +117,8 @@ for asset in (("BTC","ETH") if scope=="all" else (scope,)):
                     "unexpected_halt_reason_"+asset)
         require(get("strategy_profile")=="ema20_st_1h_100_50",
                 "journal_profile_mismatch_"+asset)
-        require(not get("active") and not get("pending") and not get("exit_pending"),
-                "journal_has_unresolved_position_"+asset)
+        active=get("active")
+        require(not get("pending") and not get("exit_pending"),"journal_has_unresolved_intent_"+asset)
         unknown=db.execute("SELECT COUNT(*) FROM intents WHERE status='submitted_or_unknown'").fetchone()[0]
         require(unknown==0,"unresolved_intents_"+asset)
         account=get("strategy_exchange_account_id")
@@ -143,9 +142,30 @@ for asset in (("BTC","ETH") if scope=="all" else (scope,)):
     product=stage(asset+"_product",lambda:api.product(asset+"USD"))
     pid=int(product["id"])
     require(product.get("symbol")==asset+"USD","wrong_exchange_product_"+asset)
-    current=stage(asset+"_position",lambda:position_size(api.position(pid)))
+    pos=stage(asset+"_position",lambda:api.position(pid))
+    current=position_size(pos)
     orders=stage(asset+"_orders",lambda:result_list(api.open_orders(pid)))
-    require(current==0 and len(orders)==0,"exchange_exposure_or_open_orders_"+asset)
+    print("RECOVERY_POSITION_EVIDENCE",asset,{"journal_open":bool(active),"exchange_size":current,"open_orders":len(orders)},flush=True)
+    if current:
+        require(isinstance(active,dict) and int(active["size"])==current,"exchange_position_ownership_mismatch_"+asset)
+        require(isinstance(pos,dict) and int(pos.get("product_id",pid))==pid,"position_schema_unverified_"+asset)
+        tick_size=float(product["tick_size"])
+        require(math.isfinite(tick_size) and tick_size>0,"tick_invalid_"+asset)
+        require(abs(float(pos["entry_price"])-float(active["entry"]))<=tick_size/2,"position_entry_mismatch_"+asset)
+        require(len(orders)==1,"unexpected_open_orders_"+asset)
+        o=orders[0]
+        expected_side="sell" if current>0 else "buy"
+        require(active.get("side")==("buy" if current>0 else "sell"),"journal_side_mismatch_"+asset)
+        require(int(o["id"])==int(active["stop_id"]) and int(o["product_id"])==pid
+                and o.get("side")==expected_side and o.get("reduce_only") is True
+                and o.get("stop_order_type")=="stop_loss_order" and o.get("stop_trigger_method")=="mark_price"
+                and int(o["size"])==abs(current) and o.get("state") in ("open","pending")
+                and math.isfinite(float(o["stop_price"])) and abs(float(o["stop_price"])-float(active["stop"]))<=tick_size/2,
+                "native_stop_unverified_"+asset)
+        print("RECOVERY_NATIVE_STOP_VERIFIED",asset,flush=True)
+    else:
+        require(len(orders)==0,"flat_with_orphan_or_external_orders_"+asset)
+        if active:print("RECOVERY_STALE_JOURNAL_POSITION",asset,"normal bot reconciliation only, no manual clearing",flush=True)
     # Validate the exact staged configuration, not only the journal metadata.
     env=os.environ.copy()
     try:
@@ -165,7 +185,7 @@ for asset in (("BTC","ETH") if scope=="all" else (scope,)):
             stage(asset+"_fills",lambda:sync_fills(api,store,pid,True))
             require(store.get("halted")==old_halt,"new_liquidation_fill_"+asset)
             stats=stage(asset+"_fill_attribution",lambda:summarize_fills(store.fills(),float(product["contract_value"])))
-            require(stats["net_inventory_contracts"]==0,"unmatched_fill_inventory_"+asset)
+            require(stats["net_inventory_contracts"]==current,"unmatched_fill_inventory_"+asset)
         finally:store.close()
     market=PublicMarket()
     try:stage(asset+"_public_ticker",lambda:validate_underlying(market.ticker(asset+"USD"),asset+"USD",15))
@@ -178,20 +198,24 @@ for asset in (("BTC","ETH") if scope=="all" else (scope,)):
     age=time.time()-stamp
     require(math.isfinite(mark) and mark>0 and -8<=age<=12,
             "market_data_not_fresh_"+asset)
-    print(f"RECOVERY_PREFLIGHT_OK phase={phase} asset={asset} position=0 orders=0 "
+    if current:
+        require((current>0 and mark>float(active["stop"])) or (current<0 and mark<float(active["stop"])),"mark_beyond_native_stop_"+asset)
+    print(f"RECOVERY_PREFLIGHT_OK phase={phase} asset={asset} position={current} orders={len(orders)} "
           f"unresolved=0 ticker_age_s={age:.1f}",flush=True)
 PY
 }
 
-# Both must pass first, then recheck the untouched account after each halt reset.
-preflight before
+# Independent preflight: a blocked BTC position must not prevent safe ETH recovery.
+blocked=0
 for ASSET in BTC ETH; do
+  if [[ -z "${old[$ASSET]:-}" ]];then blocked=$((blocked+1));continue;fi
+  if ! preflight before "$ASSET";then echo "RECOVERY_LANE_BLOCKED=$ASSET";blocked=$((blocked+1));continue;fi
   SERVICE="delta-algo-demo@${ASSET}_futures.service"
   if systemctl --user is-active --quiet "$SERVICE"; then
     echo "RECOVERY_BLOCKED=unexpected_running_${ASSET}"; exit 4;
   fi
   # Account and exchange must still be flat, even if another actor traded.
-  preflight during "$ASSET"
+  if ! preflight during "$ASSET";then echo "RECOVERY_LANE_BLOCKED=$ASSET";blocked=$((blocked+1));continue;fi
   DROP="$HOME/.config/systemd/user/$SERVICE.d/80-hybrid-public.conf"
   PRIOR="${old[$ASSET]}"
   cp -p "$DROP" "$DROP.pre-$SHA"
@@ -270,6 +294,8 @@ done
 for u in "${existing[@]}";do
   [[ "$(systemctl --user show "$u" -p MainPID --value)" == "${before[$u]}" ]] || { echo "OTHER_SERVICE_PID_CHANGED=$u";exit 8; }
 done
+echo "RECOVERY_BLOCKED_LANES=$blocked"
+if [[ "$blocked" != 0 ]];then exit 9;fi
 echo "BOTH_DEMO_1H_RECOVERY=SUCCESS"
 echo "OTHER_BOTS_TOUCHED=none"
 echo "EXCHANGE_ORDERS_CHANGED_BY_RECOVERY_SCRIPT=no"
