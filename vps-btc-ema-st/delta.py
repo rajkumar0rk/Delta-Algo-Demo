@@ -5,6 +5,10 @@ import requests
 
 class DeltaError(RuntimeError):pass
 
+class DeltaOrderNotFound(DeltaError):
+    """Explicit exchange response for the original client-ID lookup only."""
+    pass
+
 
 class DeltaReadUnavailable(DeltaError):
     """Only a known transient failure from a read-only GET, never a write."""
@@ -46,6 +50,12 @@ class Delta:
                             time.sleep(.25*2**attempt)
                             continue
                         raise DeltaReadUnavailable("HTTP_"+str(r.status_code))
+                    if method=="GET" and path.startswith("/v2/orders/client_order_id/") and r.status_code in (400,404):
+                        try:
+                            error=r.json().get("error")
+                            if isinstance(error,dict) and error.get("code")=="order_not_found":
+                                raise DeltaOrderNotFound("order_not_found")
+                        except (ValueError,AttributeError):pass
                     raise DeltaError("HTTP "+str(r.status_code)+" "+r.text[:320])
                 data=r.json()
                 if not isinstance(data,dict):

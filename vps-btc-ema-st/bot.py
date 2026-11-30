@@ -7,7 +7,8 @@ import fcntl,math,os,time,uuid,threading
 from execution_runtime import DemoMarkFeed, ReadJobs, trailing_step, AuditRetry, AuditStageError
 from datetime import datetime,timezone
 from pathlib import Path
-from delta import Delta,DeltaError,DeltaReadUnavailable
+from delta import Delta,DeltaError,DeltaReadUnavailable,DeltaOrderNotFound
+from native_exit_recovery import eligible as native_exit_eligible, observe as observe_native_exit, finalize as finalize_native_exit
 from public_market import PublicMarket, MarketDataError, validate_underlying, category
 from store import Store
 from audit import sync_fills,summarize_fills
@@ -366,6 +367,14 @@ class Bot:
                 self.db.intent_status(client_id,"exchange_confirmed")
                 self.emit("WARN","reconciled_order",action=action,client_id=client_id)
                 return order
+            except DeltaOrderNotFound:
+                active=self.db.get("active");pending=self.db.get("exit_pending")
+                if (self.cfg.mode=="demo" and action=="reduce_only_close"
+                        and native_exit_eligible(active,pending,self.db.unresolved(),self.pid)):
+                    self.db.set("native_exit_wait",{"client_id":client_id,"since":time.time()})
+                    self.emit("WARN","native_exit_awaiting_exchange_evidence",client_id=client_id)
+                    return None
+                self.halt("Order result ambiguous; reconcile exchange manually",action=action,client_id=client_id)
             except Exception:
                 self.halt("Order result ambiguous; reconcile exchange manually",action=action,client_id=client_id)
         if not isinstance(order,dict) or not order.get("id"):
@@ -476,7 +485,8 @@ class Bot:
                  "side":"sell" if active["size"]>0 else "buy",
                  "order_type":"market_order","reduce_only":True,
                  "client_order_id":oid("x")}
-        self.place("reduce_only_close",payload)
+        result=self.place("reduce_only_close",payload)
+        if result is None and self.db.get("native_exit_wait"):return
         self.emit("WARN" if emergency else "INFO",
                   "emergency_close_sent" if emergency else "strategy_close_sent",
                   reason=reason,entry_oid=active.get("entry_oid"),
@@ -495,6 +505,21 @@ class Bot:
 
     def reconcile(self,mark):
         if not self.cfg.trading:return
+        if self.db.get("native_exit_wait"):
+            active=self.db.get("active");pending=self.db.get("exit_pending");intents=self.db.unresolved()
+            state=observe_native_exit(self.delta,active,pending,intents,self.pid,self.tick)
+            if state=="closed":
+                finalize_native_exit(self.db,active,pending,intents,self.pid)
+                self._runtime_audit_ok=False
+                self.emit("INFO","native_exit_recovered")
+                return
+            if state in ("protected_pending","awaiting_fill"):
+                # Do not issue another close or admit new entries; the native
+                # order is verified, or the account is flat awaiting its fill.
+                if state=="protected_pending":
+                    self.db.set("native_stop_verification",{"status":"verified","verified_at":time.time(),"side":active["side"],"size":int(active["size"]),"stop_price":float(active["stop"]),"stop_id":int(active["stop_id"]),"product_id":int(self.pid)})
+                return
+            self.halt("Native exit evidence unresolved; manual reconciliation required")
         ps=self.exchange_position()
         size=position_size(ps)
         active=self.db.get("active")
@@ -1194,7 +1219,7 @@ class Bot:
                 jobs.submit("candles",self.runtime_candle_read)
         quote=getattr(self,"_runtime_quote",None)
         fresh=bool(quote and 0<=time.time()-quote[2]<=self.cfg.staleness)
-        self._runtime_entry_guard=not (fresh and getattr(self,"_runtime_audit_ok",False))
+        self._runtime_entry_guard=not (fresh and getattr(self,"_runtime_audit_ok",False)) or bool(self.db.get("native_exit_wait"))
         frame=getattr(self,"_runtime_frame",None)
         if fresh and frame is not None:
             # Never execute a stale queued signal following a long data gap.
