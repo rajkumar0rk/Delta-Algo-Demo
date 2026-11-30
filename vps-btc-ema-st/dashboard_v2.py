@@ -23,6 +23,7 @@ from exchange_trades import reconstruct_completed_round_trips
 from dashboard_v3_data import read_completed_trades,filtered_trades,performance_series
 from operational_assurance import lane_assurance,order_timeline,readiness_summary
 from dashboard_lead_lag import open_lane as lead_lag_db,IDS as LEAD_IDS
+from dashboard_eth_lead_lag import open_lane as eth_lead_lag_db,IDS as ETH_LEAD_IDS
 
 APP_DIR=Path(__file__).resolve().parent
 STATE_ROOT=(APP_DIR/"state").resolve()/"demo"
@@ -78,7 +79,14 @@ R19_ID="BTC-FLOW-REVERSAL-R19-FROZEN"
 R19_LANE=Lane(R19_ID,"BTC","futures","15s","futures_paper",R19_ID,"BTC · Flow Reversal R19")
 R23_ID="BTC-FLOW-REVERSAL-R23-FROZEN"
 R23_LANE=Lane(R23_ID,"BTC","futures","15s","futures_paper",R23_ID,"BTC · Flow Reversal R23")
-RSI_BY_STATE={l.state_name:l for l in RSI_LANES+(OI_LANE,R19_LANE,R23_LANE)}
+ETH_OI_LANE=Lane("ETH-OI-EXPANSION-R6-FROZEN","ETH","futures","5M","futures_paper","ETH-OI-EXPANSION-R6-FROZEN","ETH · OI Expansion R6")
+ETH_R19_LANE=Lane("ETH-FLOW-REVERSAL-R19-FROZEN","ETH","futures","15s","futures_paper","ETH-FLOW-REVERSAL-R19-FROZEN","ETH · Flow Reversal R19")
+ETH_R23_LANE=Lane("ETH-FLOW-REVERSAL-R23-FROZEN","ETH","futures","15s","futures_paper","ETH-FLOW-REVERSAL-R23-FROZEN","ETH · Flow Reversal R23")
+ETH_LEAD_LANES=(Lane(ETH_LEAD_IDS[0],"ETH","futures","1M","futures_paper",ETH_LEAD_IDS[0],"ETH · Lead-Lag A · 1M"),Lane(ETH_LEAD_IDS[1],"ETH","futures","Live","futures_paper",ETH_LEAD_IDS[1],"ETH · Lead-Lag B · Bid/Ask"))
+FLOW_LANES=(R19_LANE,R23_LANE,ETH_R19_LANE,ETH_R23_LANE)
+MICRO_LANES=(OI_LANE,ETH_OI_LANE)+FLOW_LANES
+ALL_LEAD_LANES=LEAD_LANES+ETH_LEAD_LANES
+RSI_BY_STATE={l.state_name:l for l in RSI_LANES+MICRO_LANES}
 ETH_VARIANTS={l.id:v for l,v in zip(ETH_RSI_LANES,"ABCD")}
 BTC_VARIANTS={l.id:v for l,v in zip(BTC_RSI_LANES,"ABD")}
 if os.environ.get('DELTA_FUTURES_ONLY')=='1':
@@ -86,6 +94,7 @@ if os.environ.get('DELTA_FUTURES_ONLY')=='1':
 if os.environ.get("DELTA_LEAD_LAG_DASHBOARD")=="1":LANES=LANES+LEAD_LANES
 if os.environ.get("DELTA_R19_DASHBOARD")=="1":LANES=LANES+(R19_LANE,)
 if os.environ.get("DELTA_R23_DASHBOARD")=="1":LANES=LANES+(R23_LANE,)
+if os.environ.get("DELTA_ETH_MICROSTRUCTURE_DASHBOARD")=="1":LANES=LANES+(ETH_OI_LANE,)+ETH_LEAD_LANES+(ETH_R19_LANE,ETH_R23_LANE)
 BY_ID={l.id:l for l in LANES}
 SAFE_SETTINGS={
     "MODE","ASSET","MARKET","TRADING_ENABLED","FUTURES_PAPER_ENABLED",
@@ -146,6 +155,8 @@ def _readonly_db(directory):
     """Strict SQLite read-only URI: dashboard MUST NOT create/modify a journal."""
     if directory.name in LEAD_IDS:
         return lead_lag_db(STATE_ROOT.parent.parent/"lead-lag/state/lead_lag.sqlite3",directory.name)
+    if directory.name in ETH_LEAD_IDS:
+        return eth_lead_lag_db(STATE_ROOT/"eth-lead-lag/lead_lag.sqlite3",directory.name)
     if directory.name in RSI_BY_STATE:
         return _rsi_readonly_db(directory)
     path=directory/"bot.sqlite3"
@@ -163,8 +174,8 @@ def _rsi_readonly_db(directory):
     lane=RSI_BY_STATE[directory.name]
     asset=lane.asset
     eth=asset=="ETH"
-    r19=lane in (R19_LANE,R23_LANE)
-    oi=lane in (OI_LANE,R19_LANE,R23_LANE)
+    r19=lane in FLOW_LANES
+    oi=lane in MICRO_LANES
     variant=ETH_VARIANTS.get(lane.id) or BTC_VARIANTS.get(lane.id)
     quantity_key="quantity_eth" if eth else "quantity_btc"
     path=directory/"version_c.sqlite3"
@@ -181,10 +192,10 @@ def _rsi_readonly_db(directory):
         cfg=account.get("config") or {}
         if account and (cfg.get("starting_capital_usd")!=100 or cfg.get("contracts")!=(1 if oi else 5)
                         or cfg.get("leverage")!=(1 if oi else 10) or cfg.get("margin_mode")!="isolated"
-                        or cfg.get(quantity_key)!=(.001 if oi else .05 if eth else .005) or cfg.get("auto_margin_topup") is not False
+                        or cfg.get(quantity_key)!=((.01 if eth else .001) if oi else .05 if eth else .005) or cfg.get("auto_margin_topup") is not False
                         or cfg.get("compounding") is not False):
             raise ValueError("Version C paper account settings mismatch")
-        if eth and account and (state.get("eth_variant")!=variant or cfg.get("variant")!=variant or cfg.get("asset")!="ETH"):
+        if eth and not oi and account and (state.get("eth_variant")!=variant or cfg.get("variant")!=variant or cfg.get("asset")!="ETH"):
             raise ValueError("ETH strategy journal identity mismatch")
         if lane in BTC_RSI_LANES and account and (state.get("btc_variant")!=variant or cfg.get("variant")!=variant or cfg.get("asset")!="BTC"):
             raise ValueError("BTC strategy journal identity mismatch")
@@ -206,7 +217,7 @@ def _rsi_readonly_db(directory):
         if lane.id in ("btc_rsi14_swing_chandelier_d","eth_rsi14_swing_chandelier_d") and pos and state.get("current_atr") and heart.get("tick_size"):
             tick=heart["tick_size"];pos["trailing_distance_points"]=math.ceil(3*state["current_atr"]/tick)*tick
         if oi and state.get("last_signal"):
-            s=state["last_signal"];signal=dict(side="buy" if s["side"]==1 else "sell",bar_ts=s["at"],signal_close=s["mid"],reason="Flow reversal "+("R23" if lane==R23_LANE else "R19") if r19 else "OI expansion")
+            s=state["last_signal"];signal=dict(side="buy" if s["side"]==1 else "sell",bar_ts=s["at"],signal_close=s["mid"],reason="Flow reversal "+("R23" if lane in (R23_LANE,ETH_R23_LANE) else "R19") if r19 else "OI expansion")
         schema="""
             CREATE TEMP TABLE kv(key TEXT PRIMARY KEY,value TEXT);
             CREATE TEMP VIEW events AS SELECT id,
@@ -305,10 +316,12 @@ def _systemd():
 
 def _config(lane):
     """Allowlist only public runtime settings; never return credentials."""
-    if lane in LEAD_LANES:
-        return {"MODE":"demo","ASSET":"BTC","MARKET":"futures","TRADING_ENABLED":False,"FUTURES_PAPER_ENABLED":True,"FUTURES_STRATEGY_PROFILE":lane.id,"MARGIN_MODE":"isolated","PORTFOLIO_BUDGET_USD":100,"LEVERAGE":10,"FIXED_LOTS":5,"QUANTITY_BTC":.005,"AUTO_MARGIN_TOPUP":False,"COMPOUNDING":False,"ENTRY_SPREAD":100,"EXIT_SPREAD":25},STATE_ROOT/lane.state_name,None
-    if lane in (OI_LANE,R19_LANE,R23_LANE):
-        return {"MODE":"demo","ASSET":"BTC","MARKET":"futures","TRADING_ENABLED":False,"FUTURES_PAPER_ENABLED":True,"FUTURES_STRATEGY_PROFILE":lane.id,"MARGIN_MODE":"isolated","PORTFOLIO_BUDGET_USD":100,"LEVERAGE":1,"FIXED_LOTS":1,"QUANTITY_BTC":.001,"AUTO_MARGIN_TOPUP":False,"COMPOUNDING":False},STATE_ROOT/lane.state_name,None
+    if lane in ALL_LEAD_LANES:
+        eth=lane.asset=="ETH"
+        return {"MODE":"demo","ASSET":lane.asset,"MARKET":"futures","TRADING_ENABLED":False,"FUTURES_PAPER_ENABLED":True,"FUTURES_STRATEGY_PROFILE":lane.id,"MARGIN_MODE":"isolated","PORTFOLIO_BUDGET_USD":100,"LEVERAGE":10,"FIXED_LOTS":5,("QUANTITY_ETH" if eth else "QUANTITY_BTC"):(.05 if eth else .005),"AUTO_MARGIN_TOPUP":False,"COMPOUNDING":False,"ENTRY_SPREAD":.00125 if eth else 100,"EXIT_SPREAD":.0003125 if eth else 25,"SPREAD_UNITS":"fraction_of_delta_price" if eth else "USD_points"},STATE_ROOT/lane.state_name,None
+    if lane in MICRO_LANES:
+        eth=lane.asset=="ETH"
+        return {"MODE":"demo","ASSET":lane.asset,"MARKET":"futures","TRADING_ENABLED":False,"FUTURES_PAPER_ENABLED":True,"FUTURES_STRATEGY_PROFILE":lane.id,"MARGIN_MODE":"isolated","PORTFOLIO_BUDGET_USD":100,"LEVERAGE":1,"FIXED_LOTS":1,("QUANTITY_ETH" if eth else "QUANTITY_BTC"):(.01 if eth else .001),"AUTO_MARGIN_TOPUP":False,"COMPOUNDING":False},STATE_ROOT/lane.state_name,None
     if lane in RSI_LANES:
         eth=lane.asset=="ETH"
         return {"MODE":"demo","ASSET":lane.asset,"MARKET":"futures","TRADING_ENABLED":False,
@@ -360,8 +373,8 @@ def _config(lane):
 
 def _read_lane(lane,units,now):
     cfg,directory,config_error=_config(lane)
-    service="delta-algo-demo-rsi14-version-c.service" if lane.id==RSI_LANE.id else ("delta-algo-demo-"+lane.id+".service" if lane in ETH_RSI_LANES+BTC_RSI_LANES+(OI_LANE,R19_LANE,R23_LANE) else "delta-algo-demo@"+lane.id+".service")
-    if lane in LEAD_LANES:service="delta-algo-demo-btc-lead-lag.service"
+    service="delta-algo-demo-rsi14-version-c.service" if lane.id==RSI_LANE.id else ("delta-algo-demo-"+lane.id+".service" if lane in ETH_RSI_LANES+BTC_RSI_LANES+MICRO_LANES else "delta-algo-demo@"+lane.id+".service")
+    if lane in ALL_LEAD_LANES:service="delta-algo-demo-"+lane.asset.lower()+"-lead-lag.service"
     sysd=units.get(service)
     state=sysd["active"] if sysd else "unknown"
     result=dict(
@@ -401,7 +414,7 @@ def _read_lane(lane,units,now):
         heart=_get(conn,"heartbeat") or {}
         ts=heart.get("now")
         # Lead-lag heartbeats are obtained after this dashboard request begins.
-        age=round((time.time() if lane in LEAD_LANES else now)-float(ts),1) if ts is not None else None
+        age=round((time.time() if lane in ALL_LEAD_LANES else now)-float(ts),1) if ts is not None else None
         result["heartbeat_age_seconds"]=age
         result["last_heartbeat_utc"]=(
             datetime.fromtimestamp(float(ts),tz=timezone.utc).isoformat() if ts else None)
@@ -490,7 +503,7 @@ def _read_lane(lane,units,now):
                 "ROUND(SUM(gst_usd),4) AS gst "
                 "FROM paper_trades GROUP BY substr(closed_at_utc,1,7) ORDER BY month DESC LIMIT 24")
             result["stats_note"]="Forward quote-based paper fills; opening positions marked only when a fresh bid exists. Each paper wallet is independent; not actual exchange equity."
-        if lane in RSI_LANES+(OI_LANE,R19_LANE,R23_LANE):
+        if lane in RSI_LANES+MICRO_LANES:
             result["current_atr"]=heart.get("current_atr")
             if lane.id in ("btc_rsi14_swing_chandelier_d","eth_rsi14_swing_chandelier_d"):result["ema4"]=heart.get("ema4")
             result["fee_model"]="0.05% fee + 18% GST per side (0.059% effective); simulated traded prices"
@@ -503,21 +516,21 @@ def _read_lane(lane,units,now):
             result["execution_transport"]=heart.get("execution_transport")
             result["reorder_window_s"]=heart.get("reorder_window_s")
             result["max_emission_age_s"]=heart.get("max_emission_age_s")
-        if lane==OI_LANE:
+        if lane in (OI_LANE,ETH_OI_LANE):
             result["fee_model"]="0.059% per side; modeled 8h public funding, adverse 1% cap if missing"
             result["stats_note"]="One-lot 1× L2 paper simulation; closed net includes modeled funding. No actual exchange fills or settlements. Single live book connection; gaps force recovery exit."
             result["oi_metrics"]={k:heart.get(k) for k in ("book_verified","oi","oi_age_s","funding_rate","index_price","sample_count","signal_ready","gaps","trades_observed")}
             result["observed_drawdown_pct"]=snap.get("observed_drawdown_pct")
-        if lane in (R19_LANE,R23_LANE):
+        if lane in FLOW_LANES:
             result["fee_model"]="0.059% per side; modeled causal funding; missing funding unknown"
-            result["stats_note"]=("Frozen R23" if lane==R23_LANE else "Frozen R19")+": full displayed L2 depth, 250ms latency, no fixed SL/TP. Warm-up is separate from feed health. No actual fills or liquidation model."
+            result["stats_note"]=("Frozen R23" if lane in (R23_LANE,ETH_R23_LANE) else "Frozen R19")+": full displayed L2 depth, 250ms latency, no fixed SL/TP. Warm-up is separate from feed health. No actual fills or liquidation model."
             result["flow_metrics"]=_clean(heart.get("flow_metrics"))
             result["r19_daily"]=_rows(conn,"SELECT date(closed_at_utc,'+330 minutes') AS day,COUNT(*) AS trades,CASE WHEN COUNT(net_pnl_usd)=COUNT(*) THEN SUM(net_pnl_usd) END AS net,SUM(json_extract(trade_json,'$.gross_pnl_usd')) AS gross,SUM(commissions_usd+gst_usd) AS fees,CASE WHEN COUNT(json_extract(trade_json,'$.modeled_funding_usd'))=COUNT(*) THEN SUM(json_extract(trade_json,'$.modeled_funding_usd')) END AS funding FROM paper_trades GROUP BY day ORDER BY day DESC LIMIT 90")
             if stats.get("unknown_net_trades"):
                 for k in ("closed_net_usd","closed_equity_usd","win_rate_pct","profit_factor","drawdown_pct"):result[k]=None
                 result["monthly"]=[]
                 result["stats_note"]+=" Funding missing: wallet and complete net P&L unknown; new entries blocked."
-        if lane in LEAD_LANES:
+        if lane in ALL_LEAD_LANES:
             result["lead_lag_metrics"]=heart.get("lead_lag_metrics")
             result["paper_margin_used_usd"]=_get(conn,"lead_lag_margin_used")
             result["paper_available_reserve_usd"]=cash-result["paper_margin_used_usd"] if cash is not None else None
@@ -714,7 +727,7 @@ def v3_performance(lane:str):
             baseline=stats.get("starting_balance_usd")
         result=performance_series(records,baseline=baseline,
                                   exchange=target.mode=="futures_order")
-        if target in (OI_LANE,R19_LANE,R23_LANE) or target in LEAD_LANES:result["funding_included"]=True;result["funding_mode"]="modeled_public_proxy"
+        if target in MICRO_LANES or target in ALL_LEAD_LANES:result["funding_included"]=True;result["funding_mode"]="modeled_public_proxy"
         return result
     except (ValueError,TypeError,KeyError,sqlite3.Error) as exc:
         raise HTTPException(409,"Performance history is incomplete or invalid ("+

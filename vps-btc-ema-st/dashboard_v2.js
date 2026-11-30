@@ -105,9 +105,9 @@ function renderDetails(){
  if(s.pending||s.exit_pending)appendTextRow(position,"Pending execution / exit",s.pending?"Exchange order pending":"Paper exit waiting for valid bid","yellow");
  const config=clear("detail-config");
  appendTextRow(config,"Instrument",s.asset+"USD");
- appendTextRow(config,"Strategy timeframe",s.timeframe+(["BTC-FLOW-REVERSAL-R19-FROZEN","BTC-FLOW-REVERSAL-R23-FROZEN"].includes(s.profile)?" · receive-time book samples":s.profile==="BTC-LEAD-LAG-L1"?" · synchronized quotes":" · closed candles only"));
+ appendTextRow(config,"Strategy timeframe",s.timeframe+(/^(BTC|ETH)-FLOW-REVERSAL-R(19|23)-FROZEN$/.test(s.profile)?" · receive-time book samples":/^(BTC|ETH)-LEAD-LAG-L1$/.test(s.profile)?" · synchronized quotes":" · closed candles only"));
  appendTextRow(config,"Execution",(s.profile==="rsi14_momentum_retest_c"||s.profile?.startsWith("eth_rsi14_")||s.profile?.startsWith("btc_rsi14_"))?"Trade-stream PAPER":s.paper?"Quote-based PAPER":"Delta DEMO exchange orders");
- if(["BTC-FLOW-REVERSAL-R19-FROZEN","BTC-FLOW-REVERSAL-R23-FROZEN"].includes(s.profile)){
+ if(/^(BTC|ETH)-FLOW-REVERSAL-R(19|23)-FROZEN$/.test(s.profile)){
   const f=s.flow_metrics||{};
   appendTextRow(config,"Signal logic","Frozen large-impact order-flow reversal");
   appendTextRow(config,"Warm-up",number(f.sample_count)+" / 261 · "+(f.signal_ready?"Ready":"Warming"));
@@ -117,11 +117,11 @@ function renderDetails(){
   appendTextRow(config,"Spread (%)",number(f.spread_pct));
   appendTextRow(config,"Next eligible entry",f.next_eligible_entry?new Date(f.next_eligible_entry*1000).toLocaleString():"Now");
   appendTextRow(config,"Remaining hold (seconds)",number(f.remaining_hold_s));
-  appendTextRow(config,"Sizing","1 lot (0.001 BTC) · 1× isolated · $100");
+  appendTextRow(config,"Sizing",s.asset==="ETH"?"1 lot (0.01 ETH) · 1× isolated · $100":"1 lot (0.001 BTC) · 1× isolated · $100");
   appendTextRow(config,"SL / TP / trail","Disabled");
   appendTextRow(config,"Execution","CRC-verified L2 · 250ms · market PAPER");
   appendTextRow(config,"Funding","Public proxy; missing remains unknown");
-  if(s.profile==="BTC-FLOW-REVERSAL-R23-FROZEN"){
+  if(/^(BTC|ETH)-FLOW-REVERSAL-R23-FROZEN$/.test(s.profile)){
    appendTextRow(config,"Volatility warm-up",number(f.volatility_history_count)+" / 144 minimum · "+number((f.volatility_elapsed_s||0)/3600)+" / 24 hours");
    appendTextRow(config,"Prior mean 5m RV (bps)",number(f.volatility_bps));
    appendTextRow(config,"Volatility rank",f.volatility_rank==null?"—":number(100*f.volatility_rank)+"%");
@@ -132,24 +132,24 @@ function renderDetails(){
   }
   appendTextRow(config,"Feed health",f.book_verified?"Verified":"Unavailable");
   for(const d of (s.r19_daily||[]).slice(0,7))appendTextRow(config,"Daily "+d.day,"Net "+money(d.net)+" · gross "+money(d.gross)+" · fees "+money(d.fees)+" · funding "+money(d.funding));
- }else if(s.profile?.startsWith("BTC-LEAD-LAG-")){
+ }else if(/^(BTC|ETH)-LEAD-LAG-/.test(s.profile)){
   const m=s.lead_lag_metrics||{},sig=m.signal||{};
-  appendTextRow(config,"Signal source","Binance BTCUSDT futures");
-  appendTextRow(config,"Execution","Delta BTCUSD · observed L1 PAPER");
-  appendTextRow(config,"Entry / exit spread","100 / 25 points");
-  appendTextRow(config,"Sizing","5 lots (0.005 BTC) · 10× isolated · $100");
+  appendTextRow(config,"Signal source","Binance "+s.asset+"USDT futures");
+  appendTextRow(config,"Execution","Delta "+s.asset+"USD · observed L1 PAPER");
+  appendTextRow(config,"Entry / exit spread",s.asset==="ETH"?"0.125% / 0.03125% (candidate)":"100 / 25 points");
+  appendTextRow(config,"Sizing",s.asset==="ETH"?"5 lots (0.05 ETH) · 10× isolated · $100":"5 lots (0.005 BTC) · 10× isolated · $100");
   appendTextRow(config,"Fixed SL / TP","None · modeled liquidation protection");
-  appendTextRow(config,"Long / short spread",number(sig.long_spread)+" / "+number(sig.short_spread));
+  appendTextRow(config,"Long / short spread",s.asset==="ETH"?(sig.long_spread==null?"—":number(100*sig.long_spread)+"%")+" / "+(sig.short_spread==null?"—":number(100*sig.short_spread)+"%"):number(sig.long_spread)+" / "+number(sig.short_spread));
   appendTextRow(config,"Completed candle pairs",number(m.completed_pairs));
   appendTextRow(config,"Unfilled entries",number(m.unfilled));
   appendTextRow(config,"Funding","Modeled; missing evidence not treated as zero");
- }else if(s.profile==="BTC-OI-EXPANSION-R6-FROZEN"){
+ }else if(/^(BTC|ETH)-OI-EXPANSION-R6-FROZEN$/.test(s.profile)){
   appendTextRow(config,"Signal logic","OI +0.5% · prior 5M range breakout 0.05% · 15s evaluation");
   appendTextRow(config,"Execution","CRC-verified top 10 book · 250ms simulated delay");
   appendTextRow(config,"Stop / target","0.5% / 1.5%");
   appendTextRow(config,"Max hold / cooldown","4h / 5m");
   appendTextRow(config,"Maximum spread","0.02%");
-  appendTextRow(config,"Sizing","1 lot (0.001 BTC) · 1× · $100");
+  appendTextRow(config,"Sizing",s.asset==="ETH"?"1 lot (0.01 ETH) · 1× · $100":"1 lot (0.001 BTC) · 1× · $100");
   appendTextRow(config,"OI",number(s.oi_metrics?.oi));
   appendTextRow(config,"Window ready",s.oi_metrics?.signal_ready?"Yes":"Warming");
   appendTextRow(config,"Valid samples",number(s.oi_metrics?.sample_count));
@@ -356,7 +356,7 @@ async function refresh(){
   const response=await fetch("/api/dashboard",{cache:"no-store"});
   if(!response.ok)throw Error("Server returned "+response.status);
   const data=await response.json();
-  if(!Array.isArray(data.lanes)||data.lanes.length!==data.bot_services||![8,10,11,12,13,15,16,17].includes(data.bot_services))throw Error("Unexpected trading bot count");
+  if(!Array.isArray(data.lanes)||data.lanes.length!==data.bot_services||![8,10,11,12,13,15,16,17,22].includes(data.bot_services))throw Error("Unexpected trading bot count");
   const init=model===null;model=data;
   if(init)initSelectors();
   $("error").classList.remove("visible");

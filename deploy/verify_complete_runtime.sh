@@ -19,7 +19,7 @@ def dbread(path,query):
 ids=["BTC_rsi14_version_c_points","btc_rsi14_fixed_trailing","btc_rsi14_chandelier","btc_rsi14_swing_chandelier_d","eth_rsi14_fixed_trailing","eth_rsi14_chandelier","eth_rsi14_continuation","eth_rsi14_swing_chandelier_d"]
 lanes=get(8765,"/api/dashboard")["lanes"]
 print("AUDIT_BOTS",len(lanes),[(x["id"],x.get("state")) for x in lanes],flush=True)
-assert len(lanes) in (13,15,16,17)
+assert len(lanes) in (13,15,16,17,22)
 bad=[x["id"] for x in lanes if x.get("state")!="healthy" or x.get("halted")]
 for id in ids:
     db=root/"shared/state/demo"/id/"version_c.sqlite3"

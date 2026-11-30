@@ -29,6 +29,9 @@ if subprocess.run(["systemctl","--user","is-enabled","--quiet","delta-algo-demo-
     expected.add("BTC-FLOW-REVERSAL-R19-FROZEN")
 if subprocess.run(["systemctl","--user","is-enabled","--quiet","delta-algo-demo-BTC-FLOW-REVERSAL-R23-FROZEN.service"]).returncode==0:
     expected.add("BTC-FLOW-REVERSAL-R23-FROZEN")
+eth_micro_units={"ETH-OI-EXPANSION-R6-FROZEN":"delta-algo-demo-ETH-OI-EXPANSION-R6-FROZEN.service","ETH-FLOW-REVERSAL-R19-FROZEN":"delta-algo-demo-ETH-FLOW-REVERSAL-R19-FROZEN.service","ETH-FLOW-REVERSAL-R23-FROZEN":"delta-algo-demo-ETH-FLOW-REVERSAL-R23-FROZEN.service","ETH-LEAD-LAG-1M":"delta-algo-demo-eth-lead-lag.service","ETH-LEAD-LAG-L1":"delta-algo-demo-eth-lead-lag.service"}
+if isinstance(lanes,list) and any(l.get("id") in eth_micro_units for l in lanes):
+    expected.update(eth_micro_units)
 if not isinstance(lanes,list) or {l.get("id") for l in lanes}!=expected:
     raise SystemExit("HEALTH_WATCH_FAILURE=unexpected_strategy_count")
 observed=datetime.fromisoformat(str(data["fetched_at_utc"]).replace("Z","+00:00"))
