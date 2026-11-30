@@ -1,0 +1,106 @@
+name: Read-only async execution audit diagnosis
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/diagnose-async-execution-audit.yml
+permissions:
+  contents: read
+jobs:
+  audit-diagnosis:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reproduce exact installed audit against isolated journal copy
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          for v in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS";do
+            [[ -n "$v" ]] || exit 2
+          done
+          key="$RUNNER_TEMP/inspect_eth_key";known="$RUNNER_TEMP/inspect_eth_hosts"
+          printf '%s\n' "$VPS_SSH_KEY" > "$key";printf '%s\n' "$VPS_KNOWN_HOSTS" > "$known"
+          chmod 600 "$key" "$known"
+          trap 'rm -f "$key" "$known"' EXIT
+          ssh -i "$key" -p "${VPS_PORT:-22}" -o StrictHostKeyChecking=yes \
+            -o "UserKnownHostsFile=$known" -o IdentitiesOnly=yes \
+            -o BatchMode=yes -o ConnectTimeout=15 \
+            "$VPS_USER@$VPS_HOST" 'bash -s' <<'REMOTE'
+          set -Eeuo pipefail
+          ROOT="$HOME/delta-algo-demo"
+          APP="$ROOT/current/vps-btc-ema-st"
+          export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          for asset in BTC ETH;do
+            unit="delta-algo-demo@${asset}_futures.service"
+            active="$(systemctl --user show "$unit" -p WorkingDirectory --value)"
+            [[ "$active" == "$ROOT/"* && -f "$active/bot.py" ]]
+            PYTHONPATH="$active" "$APP/.venv/bin/python" - "$ROOT" "$asset" "$active" <<'PY'
+          import collections,json,sys,time,sqlite3,tempfile,traceback,re
+          from pathlib import Path
+          from types import SimpleNamespace
+          from dotenv import dotenv_values
+          from delta import Delta
+          from bot import wallet_equity
+          from audit import sync_fills,summarize_fills
+          from wallet_audit import sync_wallet_transactions
+          from store import Store
+          root=Path(sys.argv[1]);asset=sys.argv[2];active=sys.argv[3]
+          settings=dotenv_values(root/"shared/.env")
+          cfg=SimpleNamespace(base_url="https://cdn-ind.testnet.deltaex.org",key=settings["DELTA_DEMO_API_KEY"],secret=settings["DELTA_DEMO_API_SECRET"])
+          api=Delta(cfg)
+          # Explicitly disallow every non-GET request in this diagnostic.
+          original=api.request
+          def get_only(method,*args,**kw):
+              if method!="GET":raise RuntimeError("read-only diagnostic")
+              return original(method,*args,**kw)
+          api.request=get_only
+          path=root/"shared/state/demo"/f"{asset}_futures_exchange/bot.sqlite3"
+          with tempfile.TemporaryDirectory() as temp:
+              with sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=5) as src:
+                  src.row_factory=sqlite3.Row
+                  def get(k):
+                      row=src.execute("SELECT value FROM kv WHERE key=?",(k,)).fetchone()
+                      return json.loads(row[0]) if row else None
+                  events=src.execute("SELECT time_utc,data_json FROM events WHERE kind='async_execution_audit_failed' ORDER BY id DESC LIMIT 100").fetchall()
+                  counts=collections.Counter(json.loads(x["data_json"]).get("error_type","unknown") for x in events)
+                  h=get("heartbeat") or {}
+                  print("AUDIT_DIAG_HISTORY",asset,{"recent_count":len(events),"types":dict(counts),"latest":events[0]["time_utc"] if events else None,"last_poll_age_s":time.time()-(get("fills_last_poll") or 0),"entries_paused":h.get("entries_paused"),"journal_position_open":bool(get("active")),"pending":bool(get("pending") or get("exit_pending")),"runtime":Path(active).parent.name},flush=True)
+                  with sqlite3.connect(Path(temp)/"bot.sqlite3") as dest:src.backup(dest)
+              db=Store(temp)
+              def stage(name,fn):
+                  try:
+                      value=fn()
+                      print("AUDIT_DIAG_STAGE",asset,name,"PASS",flush=True)
+                      return value
+                  except Exception as exc:
+                      # Never print raw response bodies, account data, or secrets.
+                      msg=str(exc)
+                      allowed={"Wallet net_equity absent; cannot enforce daily drawdown","Malformed fills response; refusing to infer","Received fill for wrong instrument","Missing critical fill fields","Fill cursor repeated; reconcile manually","Fill history exceeded safe pagination cap","Invalid stored fill","database is locked"}
+                      safe=msg if msg in allowed or re.fullmatch(r"HTTP_[0-9]{3}|DEMO_READ_TIMEOUT_OR_NETWORK",msg) else None
+                      print("AUDIT_DIAG_STAGE",asset,name,"FAIL",type(exc).__name__,safe,[(Path(f.filename).name,f.lineno,f.name) for f in traceback.extract_tb(exc.__traceback__)],flush=True)
+                      return None
+              product=stage("product",lambda:api.product(asset+"USD"))
+              if product:
+                  stage("sync_fills",lambda:sync_fills(api,db,int(product["id"]),False))
+                  stage("summarize_fills",lambda:summarize_fills(db.fills(),float(product["contract_value"])))
+              def wallet():
+                  data=api.wallet()
+                  print("AUDIT_DIAG_WALLET_SHAPE",asset,{"type":type(data).__name__,"keys":sorted(data) if isinstance(data,dict) else [],"meta_keys":sorted(data.get("meta") or {}) if isinstance(data,dict) and isinstance(data.get("meta"),dict) else [],"net_equity_type":type((data.get("meta") or {}).get("net_equity")).__name__ if isinstance(data,dict) and isinstance(data.get("meta"),dict) else None},flush=True)
+                  return wallet_equity(data)
+              stage("wallet_equity",wallet)
+              stage("prune",lambda:db.prune_execution_diagnostics())
+              stage("wallet_transactions",lambda:sync_wallet_transactions(api,db))
+              db.close()
+          api.session.close()
+          PY
+          done
+          REMOTE
