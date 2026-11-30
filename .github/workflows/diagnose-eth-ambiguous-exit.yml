@@ -1,0 +1,119 @@
+name: Read-only ETH ambiguous exit and native stop diagnosis
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/diagnose-eth-ambiguous-exit.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit-diagnosis:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Inspect original exit client ID, exchange position, orders and fills
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          for v in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS";do
+            [[ -n "$v" ]] || exit 2
+          done
+          key="$RUNNER_TEMP/inspect_eth_key";known="$RUNNER_TEMP/inspect_eth_hosts"
+          printf '%s\n' "$VPS_SSH_KEY" > "$key";printf '%s\n' "$VPS_KNOWN_HOSTS" > "$known"
+          chmod 600 "$key" "$known"
+          trap 'rm -f "$key" "$known"' EXIT
+          ssh -i "$key" -p "${VPS_PORT:-22}" -o StrictHostKeyChecking=yes \
+            -o "UserKnownHostsFile=$known" -o IdentitiesOnly=yes \
+            -o BatchMode=yes -o ConnectTimeout=15 \
+            "$VPS_USER@$VPS_HOST" 'bash -s' <<'REMOTE'
+          set -Eeuo pipefail
+          ROOT="$HOME/delta-algo-demo"
+          APP="$ROOT/current/vps-btc-ema-st"
+          export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          unit="delta-algo-demo@ETH_futures.service"
+          active="$(systemctl --user show "$unit" -p WorkingDirectory --value)"
+          [[ "$active" == "$ROOT/"* && -f "$active/bot.py" ]]
+          systemctl --user show "$unit" -p ActiveState -p SubState -p MainPID
+          PYTHONPATH="$active" "$APP/.venv/bin/python" - "$ROOT" <<'PY'
+          import json,sys,sqlite3,re,time,tempfile,math
+          from pathlib import Path
+          from types import SimpleNamespace
+          from dotenv import dotenv_values
+          from delta import Delta
+          from bot import position_size,result_list
+          from store import Store
+          from audit import sync_fills,summarize_fills
+          root=Path(sys.argv[1]);p=root/"shared/state/demo/ETH_futures_exchange/bot.sqlite3"
+          settings=dotenv_values(root/"shared/.env")
+          api=Delta(SimpleNamespace(base_url="https://cdn-ind.testnet.deltaex.org",key=settings["DELTA_DEMO_API_KEY"],secret=settings["DELTA_DEMO_API_SECRET"]))
+          original=api.request
+          def get_only(method,*a,**kw):
+              if method!="GET":raise RuntimeError("GET only")
+              return original(method,*a,**kw)
+          api.request=get_only
+          def safe_error(e):
+              msg=str(e)
+              http=re.search(r"HTTP[_ ]([0-9]{3})",msg)
+              codes=re.findall(r"['\"]code['\"]\s*:\s*['\"]([a-zA-Z0-9_]{1,80})['\"]",msg)
+              return {"type":type(e).__name__,"http":http.group(1) if http else None,"codes":codes[:3]}
+          def stage(name,fn):
+              try:
+                  value=fn();print("ETH_DIAG_API",name,"PASS",flush=True);return value
+              except Exception as e:
+                  print("ETH_DIAG_API",name,"FAIL",safe_error(e),flush=True);return None
+          with sqlite3.connect(p.as_uri()+"?mode=ro",uri=True,timeout=5) as db:
+              def get(k):
+                  r=db.execute("SELECT value FROM kv WHERE key=?",(k,)).fetchone()
+                  return json.loads(r[0]) if r else None
+              active=get("active") or {};pending=get("exit_pending") or {}
+              print("ETH_DIAG_HALT",get("halted"),flush=True)
+              print("ETH_DIAG_JOURNAL",{"active":{k:active.get(k) for k in ("side","size","entry","stop","stop_id","entry_time")},"exit":{k:pending.get(k) for k in ("reason","time")},"entry_pending":bool(get("pending"))},flush=True)
+              bound=get("strategy_exchange_account_id")
+              intents=db.execute("SELECT client_id,action,created_at,payload_json FROM intents WHERE status='submitted_or_unknown'").fetchall()
+              for kind,stamp,raw in db.execute("SELECT kind,time_utc,data_json FROM events ORDER BY id DESC LIMIT 40"):
+                  d=json.loads(raw)
+                  fields={k:d[k] for k in ("category","reason","error_type","stage","status") if k in d and isinstance(d[k],str) and len(d[k])<120}
+                  if "error" in d:fields["error"]=safe_error(Exception(str(d["error"])))
+                  print("ETH_DIAG_EVENT",kind,stamp,fields,flush=True)
+              identity=stage("identity",api.account_identity)
+              if not identity or str(identity.get("user_id"))!=str(bound) or identity.get("margin_mode")!="portfolio":raise SystemExit("ETH_DIAG_ACCOUNT_UNVERIFIED")
+              product=stage("product",lambda:api.product("ETHUSD"))
+              if not product:raise SystemExit("ETH_DIAG_PRODUCT_UNVERIFIED")
+              pid=int(product["id"])
+              pos=stage("position",lambda:api.position(pid))
+              orders=stage("orders",lambda:result_list(api.open_orders(pid)))
+              print("ETH_DIAG_EXCHANGE",{"position":position_size(pos) if pos is not None else None,"orders":len(orders) if orders is not None else None},flush=True)
+              for o in orders or []:
+                  print("ETH_DIAG_OPEN_ORDER",{k:o.get(k) for k in ("id","product_id","side","size","state","order_type","stop_order_type","stop_trigger_method","stop_price","reduce_only")},flush=True)
+              for cid,action,created,raw in intents:
+                  q=json.loads(raw)
+                  print("ETH_DIAG_INTENT",{"action":action,"created":created,"payload":{k:q.get(k) for k in ("product_id","side","size","reduce_only","order_type")}},flush=True)
+                  o=stage("original_client_id_lookup",lambda:api.order_by_client_id(cid))
+                  if isinstance(o,dict):
+                      print("ETH_DIAG_ORIGINAL_ORDER",{k:o.get(k) for k in ("id","product_id","side","size","unfilled_size","state","reduce_only","order_type","cancellation_reason")}, "client_matches",o.get("client_order_id")==cid,flush=True)
+              with tempfile.TemporaryDirectory() as tmp:
+                  with sqlite3.connect(Path(tmp)/"bot.sqlite3") as dst:db.backup(dst)
+                  store=Store(tmp)
+                  try:
+                      n=stage("fills",lambda:sync_fills(api,store,pid,False))
+                      if n is not None:
+                          stats=summarize_fills(store.fills(),float(product["contract_value"]))
+                          print("ETH_DIAG_FILL_INVENTORY",stats["net_inventory_contracts"],"liquidations",stats["liquidation_fills"],flush=True)
+                          for row in store.fills()[-8:]:
+                              d=json.loads(row["raw_json"])
+                              print("ETH_DIAG_FILL",{k:d.get(k) for k in ("order_id","side","size","created_at","fill_type")},flush=True)
+                  finally:store.close()
+          api.session.close()
+          print("ETH_DIAG_COMPLETE",flush=True)
+          PY
+          REMOTE
