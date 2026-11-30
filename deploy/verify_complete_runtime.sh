@@ -19,7 +19,7 @@ def dbread(path,query):
 ids=["BTC_rsi14_version_c_points","btc_rsi14_fixed_trailing","btc_rsi14_chandelier","btc_rsi14_swing_chandelier_d","eth_rsi14_fixed_trailing","eth_rsi14_chandelier","eth_rsi14_continuation","eth_rsi14_swing_chandelier_d"]
 lanes=get(8765,"/api/dashboard")["lanes"]
 print("AUDIT_BOTS",len(lanes),[(x["id"],x.get("state")) for x in lanes],flush=True)
-assert len(lanes) in (13,15)
+assert len(lanes) in (13,15,16)
 bad=[x["id"] for x in lanes if x.get("state")!="healthy" or x.get("halted")]
 for id in ids:
     db=root/"shared/state/demo"/id/"version_c.sqlite3"
@@ -55,6 +55,12 @@ for group in wallet_groups.values():
         if row[2]=="funding":funding[row[4]]=funding.get(row[4],0)+1
     print("AUDIT_DEDUPLICATED_DEMO_WALLET",{"lanes":group["lanes"],"unique_transactions":len(rows),"funding_records_by_currency":funding,"conflicts":group["conflicts"],"history_complete":False,"strategy_attribution_verified":False},flush=True)
 
+r19=root/"shared/state/demo/BTC-FLOW-REVERSAL-R19-FROZEN/version_c.sqlite3"
+if r19.is_file():
+    h19=json.loads(dbread(r19,"SELECT payload FROM heartbeat WHERE id=1")[0][0])
+    print("AUDIT_R19",{"paper_only":h19.get("paper") is True and h19.get("trading_enabled") is False,"profile":h19.get("profile"),"book_verified":h19.get("book_verified"),"flow":h19.get("flow_metrics")},flush=True)
+    assert h19["profile"]=="BTC-FLOW-REVERSAL-R19-FROZEN" and h19["paper"] and h19["trading_enabled"] is False
+    assert 0<=time.time()-h19["now"]<=10 and h19["book_verified"]
 for port in (8770,8771):
     h=get(port,"/health")
     print("AUDIT_HUB",port,{"clients":h["local_clients"],"upstream":{k:v["connected"] for k,v in h["upstream"].items()},"counts":h["counts"],"ages":h["ages"]},flush=True)
