@@ -1,0 +1,53 @@
+name: R6 Nov 29 paper journal read-only audit
+on:
+  push:
+    branches: [research/r6-nov29-bot-audit]
+    paths: [.github/workflows/audit-r6-nov29-paper.yml]
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - name: Read only the frozen R6 paper ledger
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          for v in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS"; do
+            [[ -n "$v" ]] || { echo "VPS connection unavailable"; exit 2; }
+          done
+          key="$RUNNER_TEMP/audit.key"
+          known="$RUNNER_TEMP/audit.hosts"
+          printf '%s\n' "$VPS_SSH_KEY" > "$key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$known"
+          trap 'rm -f "$key" "$known"' EXIT
+          ssh -i "$key" -p "${VPS_PORT:-22}" -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$known" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 "$VPS_USER@$VPS_HOST" 'python3 -' <<'PY'
+          import sqlite3,json,datetime,collections
+          from pathlib import Path
+          ist=datetime.timezone(datetime.timedelta(hours=5,minutes=30))
+          lo=datetime.datetime(2026,11,29,tzinfo=ist).timestamp()
+          hi=lo+86400
+          path=Path.home()/'delta-algo-demo/shared/state/demo/BTC-OI-EXPANSION-R6-FROZEN/version_c.sqlite3'
+          db=sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=5)
+          db.execute('PRAGMA query_only=ON')
+          db.execute('BEGIN')
+          events=[json.loads(p) for (p,) in db.execute("SELECT payload FROM events WHERE kind='trade_closed' ORDER BY id")]
+          trades=[p for p in events if lo<=float(p['exit_at'])<hi]
+          counts=dict(db.execute("SELECT kind,count(*) FROM events WHERE observed_at>=? AND observed_at<? GROUP BY kind",(lo,hi)))
+          state=json.loads(db.execute('SELECT payload FROM state WHERE id=1').fetchone()[0])
+          h=json.loads(db.execute('SELECT payload FROM heartbeat WHERE id=1').fetchone()[0])
+          sums=lambda key:sum(float(t.get(key,0)) for t in trades)
+          out=dict(window='2026-11-29 IST',profile=state['profile'],trades=len(trades),wins=sum(t['net_pnl_usd']>0 for t in trades),losses=sum(t['net_pnl_usd']<0 for t in trades),gross=sums('gross_pnl_usd'),fees=sums('entry_fee_gst_usd')+sums('exit_fee_gst_usd'),funding=sums('modeled_funding_usd'),net=sums('net_pnl_usd'),funding_missing=sums('funding_estimated_missing'),carry_in=sum(t['entry_at']<lo for t in trades),reasons=dict(collections.Counter(t['reason'] for t in trades)),counts=counts,config=state['paper_account']['config'],heartbeat_at=h.get('now'),journal_total_trades=len(events),first_close=min((t['exit_at'] for t in events),default=None))
+          print('R6_BOT_SUMMARY',json.dumps(out))
+          for t in trades:
+              print('R6_BOT_TRADE',json.dumps({k:t.get(k) for k in ('entry_at','exit_at','side','entry','exit','reason','gross_pnl_usd','entry_fee_gst_usd','exit_fee_gst_usd','modeled_funding_usd','funding_estimated_missing','net_pnl_usd')}))
+          db.close()
+          PY
