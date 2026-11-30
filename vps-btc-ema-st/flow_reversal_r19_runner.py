@@ -7,16 +7,16 @@ from rsi_version_c_runner import Journal
 from public_market import PublicMarket
 from paper_quote_feed import PRODUCTION_WS
 
-def main():
+def main(engine_class=Engine,profile=ID):
     import websocket
     p=argparse.ArgumentParser();p.add_argument("--state-dir",type=Path,required=True);args=p.parse_args()
-    if args.state_dir.name!=ID or os.environ.get("TRADING_ENABLED","false").lower()!="false":raise RuntimeError("paper only")
+    if args.state_dir.name!=profile or os.environ.get("TRADING_ENABLED","false").lower()!="false":raise RuntimeError("paper only")
     c=PublicMarket()
     try:
         product=c.product("BTCUSD")
         if product["symbol"]!="BTCUSD" or product["contract_type"]!="perpetual_futures" or float(product["contract_value"])!=.001:raise ValueError("lot mismatch")
     finally:c.session.close()
-    j=Journal(args.state_dir);e=Engine(j.saved);e.gap(time.time_ns(),"restart")
+    j=Journal(args.state_dir);e=engine_class(j.saved);e.gap(time.time_ns(),"restart")
     channels=[dict(name=n,symbols=["BTCUSD"]) for n in ("ob_updates","trades","funding_rate")]+[dict(name="spot_price",symbols=[".DEXBTUSD"])]
     last_hb=0.;delay=1
     def heartbeat():
@@ -24,7 +24,8 @@ def main():
         rate=e.state.get("funding_rate");idx=e.state.get("index");pos=e.state["position"]
         f=metrics(e.rows,*e.quote) if e.quote else dict(sample_count=0,signal_ready=False)
         f.update(book_verified=fresh,gaps=e.gaps,trades_observed=e.trade_count,next_eligible_entry=e.state["cool"]/NS,remaining_hold_s=max(0,(pos["entry_ns"]+HOLD-t)/NS) if pos else None,funding_rate=rate[1] if rate and 0<=t-rate[0]<=300*NS else None,index_price=idx[1] if idx and 0<=t-idx[0]<=300*NS else None)
-        return dict(now=t/NS,profile=ID,asset="BTC",symbol="BTCUSD",paper=True,trading_enabled=False,market_data_status="healthy" if fresh else "degraded",market_data_source="india_production_public_l2",execution_transport="websocket",book_verified=fresh,flow_metrics=f,last_trade_price=sum(e.quote)/2 if e.quote else None,last_trade_at=e.last/NS if e.last else None,best_bid=e.quote[0] if e.quote else None,best_ask=e.quote[1] if e.quote else None,paper_account=e.snapshot(),sample_count=len(e.rows),signal_ready=f["signal_ready"],trades_observed=e.trade_count)
+        f.update(e.extra_metrics(t))
+        return dict(now=t/NS,profile=profile),asset="BTC",symbol="BTCUSD",paper=True,trading_enabled=False,market_data_status="healthy" if fresh else "degraded",market_data_source="india_production_public_l2",execution_transport="websocket",book_verified=fresh,flow_metrics=f,last_trade_price=sum(e.quote)/2 if e.quote else None,last_trade_at=e.last/NS if e.last else None,best_bid=e.quote[0] if e.quote else None,best_ask=e.quote[1] if e.quote else None,paper_account=e.snapshot(),sample_count=len(e.rows),signal_ready=f["signal_ready"],trades_observed=e.trade_count)
     j.save(e,heartbeat())
     try:
         while True:

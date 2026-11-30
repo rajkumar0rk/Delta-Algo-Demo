@@ -24,9 +24,14 @@ def metrics(rows,bid,ask):
     return out
 
 class Engine:
+    profile=ID
+    config=CONFIG
+    def on_sample(self,t,bp,ap,signal):pass
+    def allow_scheduled_entry(self,t,signal):return True
+    def extra_metrics(self,t):return {}
     def __init__(self,state=None):
-        self.state=state if state is not None else dict(profile=ID,position=None,pending=None,cool=0,paper_account=dict(config=CONFIG.copy(),wallet_usd=100.,realized_net_usd=0.,known_net_usd=0.,trades=0,unknown_net_trades=0,peak_wallet_usd=100.,max_realized_drawdown_usd=0.),funding_rate=None,index=None,last_signal=None)
-        if self.state["profile"]!=ID or self.state["paper_account"]["config"]!=CONFIG:raise ValueError("R19 journal mismatch")
+        self.state=state if state is not None else dict(profile=self.profile,position=None,pending=None,cool=0,paper_account=dict(config=self.config.copy(),wallet_usd=100.,realized_net_usd=0.,known_net_usd=0.,trades=0,unknown_net_trades=0,peak_wallet_usd=100.,max_realized_drawdown_usd=0.),funding_rate=None,index=None,last_signal=None)
+        if self.state["profile"]!=self.profile or self.state["paper_account"]["config"]!=self.config:raise ValueError("R19 journal mismatch")
         self.rows=collections.deque(maxlen=261);self.events=[];self.last=self.sample=None;self.signed=0.;self.quote=None;self.gaps=0;self.trade_count=0;self.evaluations=0
     def event(self,kind,**kw):self.events.append(dict(kind=kind,**kw))
     def gap(self,t,reason):
@@ -80,6 +85,7 @@ class Engine:
         elif t-self.sample>=15*NS:
             self.rows.append((t,mid,self.signed));self.sample=t;self.signed=0.;self.evaluations+=1
             sig=metrics(self.rows,bp,ap)["side"]
+            self.on_sample(t,bp,ap,sig)
         self.funding(t)
         p=self.state["position"];account=self.state["paper_account"]
         if p and p["gap"] and self.state["pending"] is None:self.state["pending"]=[t+LAT,-p["side"],"gap_recovery"]
@@ -120,5 +126,6 @@ class Engine:
         if sig and t>=self.state["cool"]:
             self.state["cool"]=t+COOL;self.state["last_signal"]=dict(side=sig,at=t/NS,mid=mid)
             if p or self.state["pending"]:self.event("busy_skip",side=sig)
+            elif not self.allow_scheduled_entry(t,sig):pass
             elif account["wallet_usd"] is None:self.event("entry_rejected",reason="unknown_funding_balance")
             else:self.state["pending"]=[t+LAT,sig,"entry"];self.event("entry_requested",side=sig)
