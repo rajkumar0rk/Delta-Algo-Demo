@@ -15,15 +15,28 @@ exec 9>"$ROOT/shared/.recover_both_1h_poll_failure.lock"
 flock -n 9 || { echo "RECOVERY_BLOCKED=another_attempt_running"; exit 3; }
 [[ -L "$ROOT/current" && -x "$APP/.venv/bin/python" && -L "$APP/.env" && -L "$APP/state" && -L "$APP/lane-env" ]] || { echo "RECOVERY_BLOCKED=staged_release_missing";exit 3; }
 grep -Fq 'def poll_execution_audit' "$APP/bot.py"
-declare -A old before
+declare -A old before drops
 for asset in BTC ETH;do
   unit="delta-algo-demo@${asset}_futures.service"
   prior="$(systemctl --user show "$unit" -p WorkingDirectory --value)"
-  drop="$HOME/.config/systemd/user/$unit.d/80-hybrid-public.conf"
-  case "$prior" in "$ROOT"/shared/operations-v4/*/vps-btc-ema-st|"$ROOT"/shared/native-stop-fix/*/vps-btc-ema-st|"$ROOT"/shared/operations/*/vps-btc-ema-st) ;; *) echo "RECOVERY_BLOCKED=unexpected_runtime_$asset";exit 3;; esac
-  [[ -f "$prior/bot.py" && -f "$drop" ]]
-  grep -Fxq "WorkingDirectory=$prior" "$drop"
-  grep -Fq "$prior/app.py" "$drop"
+  # The November 29 public-feed migration superseded 80-hybrid-public.
+  # Verify its exact immutable release and per-instrument directory.
+  drop="$HOME/.config/systemd/user/$unit.d/99-resilient-public.conf"
+  expected="$ROOT/shared/public-rollout/06a7fad81b5c31b0d60dc0c9891870eed88f9550/exchange-$asset"
+  case "$prior" in
+    "$expected") ;;
+    "$ROOT"/shared/operations-v4/*/vps-btc-ema-st)
+      drop="$HOME/.config/systemd/user/$unit.d/80-hybrid-public.conf";;
+    *) echo "RECOVERY_BLOCKED=unexpected_runtime_$asset";continue;;
+  esac
+  if [[ ! -f "$prior/bot.py" || ! -f "$drop" ]] || ! grep -Fxq "WorkingDirectory=$prior" "$drop" || ! grep -Fq "$prior/app.py" "$drop";then
+    echo "RECOVERY_BLOCKED=runtime_dropin_mismatch_$asset";continue
+  fi
+  if [[ "$prior" == "$expected" ]] && ! grep -Fxq "Environment=DELTA_RESILIENT_PUBLIC_FEED=1" "$drop";then
+    echo "RECOVERY_BLOCKED=public_feed_setting_mismatch_$asset";continue
+  fi
+  drops[$asset]="$drop"
+  echo "RECOVERY_RUNTIME_VERIFIED $asset ${prior#"$ROOT/"} ${drop##*/}"
   if [[ "$(systemctl --user show "$unit" -p MainPID --value)" != 0 ]] || systemctl --user is-active --quiet "$unit";then echo "RECOVERY_SKIP=already_running_$asset";continue;fi
   old[$asset]="$prior"
 done
@@ -216,7 +229,7 @@ for ASSET in BTC ETH; do
   fi
   # Account and exchange must still be flat, even if another actor traded.
   if ! preflight during "$ASSET";then echo "RECOVERY_LANE_BLOCKED=$ASSET";blocked=$((blocked+1));continue;fi
-  DROP="$HOME/.config/systemd/user/$SERVICE.d/80-hybrid-public.conf"
+  DROP="${drops[$ASSET]}"
   PRIOR="${old[$ASSET]}"
   cp -p "$DROP" "$DROP.pre-$SHA"
   "$APP/.venv/bin/python" - "$DROP" "$PRIOR" "$APP" <<'PY'

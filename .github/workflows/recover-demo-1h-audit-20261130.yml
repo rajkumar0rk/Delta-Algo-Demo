@@ -1,4 +1,4 @@
-name: Guarded November 30 independent Demo 1H recovery
+name: Guarded Demo 1H recovery from public-feed runtime
 on:
   push:
     branches: [main]
