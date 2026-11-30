@@ -70,10 +70,7 @@ def test_binance_parsers():
     assert binance_close(k,120.1)==Close(120,100,120.1)
 
 
-def test_sparse_funding_timeout_does_not_relax_other_streams_or_entry_freshness(tmp_path):
-    from lead_lag_service import stream_receive_timeout
-    assert stream_receive_timeout("delta_funding")==90
-    assert all(stream_receive_timeout(name)==15 for name in ("delta","binance_book","binance_kline"))
+def test_funding_heartbeat_does_not_relax_entry_freshness(tmp_path):
     l=LeadLagLedger(tmp_path/"ledger.db",500)
     m=market(500);m["rate_at"]=199
     s=live_signal(q(500,90151,90152),q(500,90000,90001),500)
@@ -81,3 +78,25 @@ def test_sparse_funding_timeout_does_not_relax_other_streams_or_entry_freshness(
     assert l.lane(LIVE)["state"]["position"] is None
     assert l.lane(LIVE)["state"]["unfilled"]==1
     l.close()
+
+
+def test_funding_connection_heartbeat_and_subscription():
+    from lead_lag_service import FundingConnection
+    c=FundingConnection(100)
+    assert not c.subscribed
+    assert c.control({"type":"subscriptions","channels":[{"name":"funding_rate","symbols":["BTCUSD"]}]},101)
+    assert c.subscribed
+    assert c.control({"type":"heartbeat"},130)
+    assert c.control({"type":"heartbeat"},160)
+    assert c.remaining(190)==5
+    assert not c.control({"type":"funding_rate"},191)
+    with pytest.raises(RuntimeError,match="funding_heartbeat_missing"):c.remaining(195)
+
+def test_funding_subscription_must_be_confirmed():
+    from lead_lag_service import FundingConnection
+    c=FundingConnection(100)
+    c.control({"type":"heartbeat"},130)
+    with pytest.raises(RuntimeError,match="funding_subscription_unconfirmed"):c.remaining(135)
+    c=FundingConnection(100)
+    with pytest.raises(RuntimeError,match="funding_subscription_rejected"):
+        c.control({"type":"subscriptions","channels":[{"name":"funding_rate","symbols":["ETHUSD"]}]},101)

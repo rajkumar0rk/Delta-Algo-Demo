@@ -14,10 +14,35 @@ BINANCE_KLINE="wss://fstream.binance.com/market/ws/btcusdt@kline_1m"
 DELTA="wss://public-socket.india.delta.exchange"
 HUBS=("ws://127.0.0.1:8771/ws","ws://127.0.0.1:8770/ws",DELTA)
 
-def stream_receive_timeout(name):
-    # Funding is a sparse channel; a quote-stream timeout can disconnect it
-    # between normal updates. Heartbeat still detects dead connections.
-    return 90 if name=="delta_funding" else 15
+class FundingConnection:
+    """Delta application heartbeat and subscription, independent of data cadence."""
+    def __init__(self,now):
+        self.heartbeat_at=now
+        self.ack_deadline=now+35
+        self.subscribed=False
+        self.heartbeats=0
+    def remaining(self,now):
+        deadline=self.heartbeat_at+35
+        if not self.subscribed:deadline=min(deadline,self.ack_deadline)
+        remaining=deadline-now
+        if remaining<=0:
+            raise RuntimeError("funding_heartbeat_missing" if self.subscribed else "funding_subscription_unconfirmed")
+        return remaining
+    def control(self,obj,now):
+        self.remaining(now)
+        if obj.get("type")=="heartbeat":
+            self.heartbeat_at=now;self.heartbeats+=1
+            return True
+        if obj.get("type")=="subscriptions":
+            channels=obj.get("channels")
+            if not isinstance(channels,list) or not any(
+                isinstance(c,dict) and c.get("name")=="funding_rate"
+                and not c.get("error") and isinstance(c.get("symbols"),list)
+                and "BTCUSD" in c["symbols"] for c in channels):
+                raise RuntimeError("funding_subscription_rejected")
+            self.subscribed=True
+            return True
+        return False
 
 def binance_book(obj,now,previous=None):
     try:
@@ -53,7 +78,7 @@ class Service:
         self.connected={k:False for k in ("binance_book","binance_kline","delta","delta_funding")}
         self.errors={};self.pairs=0;self.latest_pair=None;self.last_live=None;self.last_loop=0.;self.last_live_reject=0.
         self.session=None;self.last_trade_at=0.;self.last_kline_at=0.
-        self.funding_stream=dict(accepted=0,rejected=0,disconnects=0,last_message_at=None,last_error=None)
+        self.funding_stream=dict(accepted=0,rejected=0,disconnects=0,last_message_at=None,last_error=None,subscribed=False,heartbeats=0,connection_accepted=0,max_message_gap_s=None,last_reject_age_s=None)
         self.ledger.db.execute("CREATE TABLE IF NOT EXISTS funding_evidence(due TEXT PRIMARY KEY,payload TEXT NOT NULL)")
         self.ledger.db.commit()
         for row in self.ledger.db.execute("SELECT due,payload FROM funding_evidence WHERE CAST(due AS INTEGER)>?",(time.time()-7*86400,)):
@@ -66,7 +91,7 @@ class Service:
         n=0
         while True:
             try:
-                async with self.session.ws_connect(urls[n],heartbeat=20,receive_timeout=stream_receive_timeout(name),max_msg_size=2**20) as ws:
+                async with self.session.ws_connect(urls[n],heartbeat=20,receive_timeout=15,max_msg_size=2**20) as ws:
                     if channels:await ws.send_json(dict(type="subscribe",payload=dict(channels=channels)))
                     self.connected[name]=True;self.errors.pop(name,None)
                     async for msg in ws:
@@ -90,23 +115,63 @@ class Service:
                                 if result in ("late","overflow"):raise RuntimeError("trade continuity lost")
                                 if result=="accepted":self.last_trade_at=now
                             else:self.market.accept(obj,now)
-                        elif obj.get("type")=="funding_rate" and obj.get("sy")=="BTCUSD":
-                            self.funding_stream["last_message_at"]=now
-                            accepted=self.market.accept(obj,now)
-                            self.funding_stream["accepted" if accepted else "rejected"]+=1
             except asyncio.CancelledError:raise
-            except Exception as exc:
-                self.errors[name]=type(exc).__name__
-                if name=="delta_funding":self.funding_stream["last_error"]=type(exc).__name__
+            except Exception as exc:self.errors[name]=type(exc).__name__
             finally:
                 self.connected[name]=False
                 if name=="binance_book":self.bquote=None
                 elif name=="binance_kline":self.bclose=None;self.last_kline_at=0.
                 elif name=="delta":self.reset_delta()
-                else:
-                    self.market.latest_rate=None
-                    self.funding_stream["disconnects"]+=1
             n=(n+1)%len(urls);await asyncio.sleep(2)
+    async def funding(self):
+        name="delta_funding";d=self.funding_stream
+        while True:
+            delay=2
+            d.update(subscribed=False,heartbeats=0,connection_accepted=0,max_message_gap_s=None)
+            last_message_mono=None
+            try:
+                async with self.session.ws_connect(DELTA,heartbeat=20,receive_timeout=None,max_msg_size=2**20) as ws:
+                    c=FundingConnection(time.monotonic())
+                    await ws.send_json({"type":"enable_heartbeat"})
+                    await ws.send_json(dict(type="subscribe",payload=dict(channels=[dict(name="funding_rate",symbols=["BTCUSD"])])))
+                    while True:
+                        try:msg=await ws.receive(timeout=c.remaining(time.monotonic()))
+                        except asyncio.TimeoutError:
+                            c.remaining(time.monotonic())
+                            raise RuntimeError("funding_receive_timeout")
+                        if msg.type!=WSMsgType.TEXT:raise RuntimeError("funding_socket_closed")
+                        mono=time.monotonic();c.remaining(mono)
+                        try:obj=json.loads(msg.data)
+                        except ValueError:continue
+                        if not isinstance(obj,dict):continue
+                        if c.control(obj,mono):
+                            d.update(subscribed=c.subscribed,heartbeats=c.heartbeats)
+                            self.connected[name]=c.subscribed
+                            if c.subscribed:self.errors.pop(name,None)
+                            continue
+                        if obj.get("type")!="funding_rate" or obj.get("sy")!="BTCUSD" or not c.subscribed:continue
+                        now=time.time();d["last_message_at"]=now
+                        if last_message_mono is not None:
+                            gap=mono-last_message_mono
+                            d["max_message_gap_s"]=max(d["max_message_gap_s"] or 0,gap)
+                        last_message_mono=mono
+                        if self.market.accept(obj,now):
+                            d["accepted"]+=1;d["connection_accepted"]+=1
+                        else:
+                            d["rejected"]+=1
+                            try:d["last_reject_age_s"]=round(now-_timestamp(obj["ts"]),3)
+                            except (KeyError,ValueError,TypeError,RuntimeError):d["last_reject_age_s"]=None
+            except asyncio.CancelledError:raise
+            except Exception as exc:
+                safe={"funding_heartbeat_missing","funding_subscription_unconfirmed","funding_subscription_rejected","funding_receive_timeout","funding_socket_closed"}
+                reason=str(exc) if isinstance(exc,RuntimeError) and str(exc) in safe else type(exc).__name__
+                if getattr(exc,"status",None)==429:
+                    reason="HTTP_429";delay=300
+                self.errors[name]=reason;d["last_error"]=reason
+            finally:
+                self.connected[name]=False;d["subscribed"]=False
+                self.market.latest_rate=None;d["disconnects"]+=1
+            await asyncio.sleep(delay)
     async def products(self):
         while True:
             try:
@@ -157,7 +222,7 @@ class Service:
 
 async def life(app):
     s=app["service"];s.session=ClientSession(timeout=ClientTimeout(total=15,connect=5))
-    jobs=[asyncio.create_task(s.stream("binance_book",(BINANCE_BOOK,))),asyncio.create_task(s.stream("binance_kline",(BINANCE_KLINE,))),asyncio.create_task(s.stream("delta",HUBS,[dict(name="trades",symbols=["BTCUSD"]),dict(name="ob_l1",symbols=["BTCUSD"]),dict(name="mark_price",symbols=["MARK:BTCUSD"])])),asyncio.create_task(s.stream("delta_funding",(DELTA,),[dict(name="funding_rate",symbols=["BTCUSD"])])),asyncio.create_task(s.products()),asyncio.create_task(s.loop())]
+    jobs=[asyncio.create_task(s.stream("binance_book",(BINANCE_BOOK,))),asyncio.create_task(s.stream("binance_kline",(BINANCE_KLINE,))),asyncio.create_task(s.stream("delta",HUBS,[dict(name="trades",symbols=["BTCUSD"]),dict(name="ob_l1",symbols=["BTCUSD"]),dict(name="mark_price",symbols=["MARK:BTCUSD"])])),asyncio.create_task(s.funding()),asyncio.create_task(s.products()),asyncio.create_task(s.loop())]
     # Surface a failed processing task, rather than running a healthy-looking
     # HTTP process with dead execution. The systemd restart preserves journals.
     async def supervise():
