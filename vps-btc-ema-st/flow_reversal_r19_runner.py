@@ -25,7 +25,7 @@ def main(engine_class=Engine,profile=ID):
         f=metrics(e.rows,*e.quote) if e.quote else dict(sample_count=0,signal_ready=False)
         f.update(book_verified=fresh,gaps=e.gaps,trades_observed=e.trade_count,next_eligible_entry=e.state["cool"]/NS,remaining_hold_s=max(0,(pos["entry_ns"]+HOLD-t)/NS) if pos else None,funding_rate=rate[1] if rate and 0<=t-rate[0]<=300*NS else None,index_price=idx[1] if idx and 0<=t-idx[0]<=300*NS else None)
         f.update(e.extra_metrics(t))
-        return dict(now=t/NS,profile=profile),asset="BTC",symbol="BTCUSD",paper=True,trading_enabled=False,market_data_status="healthy" if fresh else "degraded",market_data_source="india_production_public_l2",execution_transport="websocket",book_verified=fresh,flow_metrics=f,last_trade_price=sum(e.quote)/2 if e.quote else None,last_trade_at=e.last/NS if e.last else None,best_bid=e.quote[0] if e.quote else None,best_ask=e.quote[1] if e.quote else None,paper_account=e.snapshot(),sample_count=len(e.rows),signal_ready=f["signal_ready"],trades_observed=e.trade_count)
+        return dict(now=t/NS,profile=profile,asset="BTC",symbol="BTCUSD",paper=True,trading_enabled=False,market_data_status="healthy" if fresh else "degraded",market_data_source="india_production_public_l2",execution_transport="websocket",book_verified=fresh,flow_metrics=f,last_trade_price=sum(e.quote)/2 if e.quote else None,last_trade_at=e.last/NS if e.last else None,best_bid=e.quote[0] if e.quote else None,best_ask=e.quote[1] if e.quote else None,paper_account=e.snapshot(),sample_count=len(e.rows),signal_ready=f["signal_ready"],trades_observed=e.trade_count)
     j.save(e,heartbeat())
     try:
         while True:
