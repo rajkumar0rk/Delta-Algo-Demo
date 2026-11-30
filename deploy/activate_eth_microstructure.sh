@@ -12,11 +12,21 @@ exec 9>"$ROOT/shared/.eth_microstructure.lock";flock -n 9
 headroom(){ awk '/^MemAvailable:/{print $2}' /proc/meminfo; }
 echo "ETH_RESOURCE_BEFORE_KIB=$(headroom)"
 # Avoid resource exhaustion; stop rollout rather than disturbing existing bots.
-[[ "$(headroom)" -ge 262144 ]] || { echo "ETH_DEPLOY_BLOCKED=insufficient_memory_headroom";exit 3; }
+# Replacing the three already-running ETH-only L2 paper processes adds no
+# persistent process count. New deployments retain the original 256 MiB guard.
+repair=0
+if systemctl --user is-active --quiet delta-algo-demo-ETH-OI-EXPANSION-R6-FROZEN.service &&
+   systemctl --user is-active --quiet delta-algo-demo-ETH-FLOW-REVERSAL-R19-FROZEN.service &&
+   systemctl --user is-active --quiet delta-algo-demo-ETH-FLOW-REVERSAL-R23-FROZEN.service &&
+   systemctl --user is-active --quiet delta-algo-demo-eth-lead-lag.service;then repair=1;fi
+min_kib=262144
+if [[ "$repair" == 1 ]];then min_kib=196608;fi
+[[ "$(headroom)" -ge "$min_kib" ]] || { echo "ETH_DEPLOY_BLOCKED=insufficient_memory_headroom";exit 3; }
 [[ "$(df -Pk "$ROOT" | awk 'END{print $4}')" -ge 524288 ]] || { echo "ETH_DEPLOY_BLOCKED=insufficient_disk";exit 3; }
 declare -A before
 mapfile -t existing < <(systemctl --user list-units --type=service --state=running --no-legend --plain 'delta-algo-demo*' | awk '{print $1}')
 for u in "${existing[@]}";do before[$u]="$(systemctl --user show "$u" -p MainPID --value)";done
+declare -A replaced=()
 mkdir -p -m 700 "$STAGE" "$HOME/.config/systemd/user"
 cp "$SRC/"*.py "$STAGE/"
 "$PY" -m pip install --disable-pip-version-check --target "$STAGE" 'aiohttp>=3.11,<4' 'websocket-client>=1.8,<2'
@@ -37,6 +47,46 @@ create(){
  [[ "$(headroom)" -ge 131072 ]] || { echo "ETH_DEPLOY_BLOCKED=memory_headroom_before_$id";exit 3; }
  if [[ -e "$file" ]];then
    [[ ! -L "$file" ]] && grep -Fxq 'Environment=TRADING_ENABLED=false' "$file" && grep -Fq -- "--state-dir $state" "$file" && grep -Fq "$ROOT/shared/eth-microstructure/releases/" "$file"
+   # Lead-Lag is already healthy; never restart it for a book-only fix.
+   if [[ "$runner" == eth_lead_lag_service.py ]];then
+      systemctl --user is-active --quiet "$unit";echo "ETH_LEAD_LAG_PRESERVED";return
+   fi
+   prior="$(systemctl --user show "$unit" -p WorkingDirectory --value)"
+   [[ "$prior" == "$ROOT/shared/eth-microstructure/releases/"* && -f "$prior/$runner" ]]
+   grep -Fxq "WorkingDirectory=$prior" "$file"
+   grep -Fxq "ExecStart=$PY $prior/$runner --state-dir $state" "$file"
+   if [[ "$prior" != "$STAGE" ]];then
+      # Verify journal identity and flatness twice; never interrupt a paper position.
+      check_flat(){
+       "$PY" - "$state/version_c.sqlite3" "$id" <<'PY'
+import json,sqlite3,sys
+from pathlib import Path
+with sqlite3.connect(Path(sys.argv[1]).as_uri()+"?mode=ro",uri=True,timeout=3) as db:
+    st=json.loads(db.execute("select payload from state where id=1").fetchone()[0])
+    h=json.loads(db.execute("select payload from heartbeat where id=1").fetchone()[0])
+    assert st["profile"]==sys.argv[2] and h["trading_enabled"] is False and h["symbol"]=="ETHUSD"
+    assert not st.get("position") and not st.get("pending")
+PY
+      }
+      check_flat
+      systemctl --user stop "$unit"
+      if ! check_flat;then systemctl --user start "$unit";echo "ETH_REPAIR_BLOCKED=journal_changed_$id";exit 4;fi
+      cp -p "$file" "$file.pre-$SHA"
+      "$PY" - "$file" "$prior" "$STAGE" <<'PY'
+import os,sys
+from pathlib import Path
+p=Path(sys.argv[1]);old,new=sys.argv[2:]
+s=p.read_text()
+if s.count(old)!=2:raise SystemExit("unexpected unit layout")
+tmp=p.with_suffix(".tmp");tmp.write_text(s.replace(old,new));tmp.chmod(p.stat().st_mode&0o777);os.replace(tmp,p)
+PY
+      systemctl --user daemon-reload
+      if ! systemctl --user start "$unit";then
+        cp -p "$file.pre-$SHA" "$file";systemctl --user daemon-reload;systemctl --user start "$unit";exit 4
+      fi
+      replaced[$unit]=1
+      echo "ETH_BOOK_RUNTIME_UPGRADED=$id"
+   fi
  else
    [[ ! -e "$state/version_c.sqlite3" && ! -e "$state/lead_lag.sqlite3" ]]
    mkdir -p -m 700 "$state"
@@ -86,7 +136,9 @@ for id in ("ETH-OI-EXPANSION-R6-FROZEN","ETH-FLOW-REVERSAL-R19-FROZEN","ETH-FLOW
         cfg=h["paper_account"]["config"]
         assert h["profile"]==id and h["symbol"]=="ETHUSD" and h["paper"] and h["trading_enabled"] is False
         assert cfg["quantity_eth"]==.01 and cfg["contracts"]==1 and cfg["leverage"]==1
-        assert -1<=time.time()-h["now"]<=10 and h["book_verified"] and h["market_data_status"]=="healthy"
+        if not (-1<=time.time()-h["now"]<=10 and h["book_verified"] and h["market_data_status"]=="healthy"):
+        print("ETH_FEED_NOT_READY",id,{k:h.get(k) for k in ("market_data_status","book_verified","oi","oi_age_s","funding_rate","index_price","gaps","sample_count")},flush=True)
+        raise SystemExit(1)
         print("ETH_L2_VERIFIED",id,{"signal_ready":h["signal_ready"],"sample_count":h["sample_count"]},flush=True)
 with urllib.request.urlopen("http://127.0.0.1:8775/health",timeout=3) as r:h=json.load(r)
 assert h["paper_only"] and not h["trading_enabled"] and {x["id"] for x in h["lanes"]}=={"ETH-LEAD-LAG-1M","ETH-LEAD-LAG-L1"}
@@ -100,9 +152,10 @@ PY
  sleep 3
 done
 for u in "${existing[@]}";do
+ [[ "${replaced[$u]:-0}" == 1 ]] && continue
  [[ "$(systemctl --user show "$u" -p MainPID --value)" == "${before[$u]}" ]] || { echo "EXISTING_PID_CHANGED=$u";exit 8; }
 done
 [[ "$ok" == true ]] || { echo "ETH_FEED_VERIFICATION_INCOMPLETE";exit 5; }
 echo "ETH_RESOURCE_AFTER_KIB=$(headroom)"
 echo "ETH_FIVE_PAPER_LANES_VERIFIED=YES"
-echo "EXISTING_SERVICES_UNCHANGED=${#existing[@]}"
+echo "ETH_REPAIR_COMPLETE; existing non-replaced service PIDs verified"

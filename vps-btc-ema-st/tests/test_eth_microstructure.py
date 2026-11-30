@@ -62,3 +62,14 @@ def test_lead_lag_eth_fraction_threshold_and_isolation(tmp_path):
 def test_eth_binance_wrong_symbol_rejected():
     assert binance_book({"e":"bookTicker","s":"BTCUSDT"},time.time()) is None
     assert binance_close({"e":"kline","s":"BTCUSDT"},time.time()) is None
+
+@pytest.mark.parametrize("runner",["eth_oi_expansion_runner","eth_flow_reversal_r19_runner"])
+def test_eth_runner_actual_book_factory(runner):
+    import importlib,zlib
+    from oi_book import BadBook
+    book=importlib.import_module(runner).new_book()
+    msg=dict(type="ob_updates",sy="ETHUSD",action="snapshot",seq=1,a=[["1700.05","10"]],b=[["1700.0","20"]])
+    msg["cs"]=zlib.crc32(b"1700.05:10|1700.0:20") & 0xffffffff
+    assert book.update(msg)==1
+    assert book.levels()==([(1700.,20.)],[(1700.05,10.)])
+    with pytest.raises(BadBook):book.update(dict(msg,sy="BTCUSD"))

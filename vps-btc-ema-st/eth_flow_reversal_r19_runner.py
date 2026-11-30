@@ -7,6 +7,9 @@ from rsi_version_c_runner import Journal
 from public_market import PublicMarket
 from paper_quote_feed import PRODUCTION_WS
 
+def new_book():
+    return DeltaBook("ETHUSD")
+
 def main(engine_class=Engine,profile=ID):
     import websocket
     p=argparse.ArgumentParser();p.add_argument("--state-dir",type=Path,required=True);args=p.parse_args()
@@ -29,7 +32,7 @@ def main(engine_class=Engine,profile=ID):
     j.save(e,heartbeat())
     try:
         while True:
-            ws=None;book=DeltaBook();connected=time.monotonic()
+            ws=None;book=new_book();connected=time.monotonic()
             try:
                 ws=websocket.create_connection(PRODUCTION_WS,timeout=8);ws.send(json.dumps({"type":"subscribe","payload":{"channels":channels}}));ws.send('{"type":"enable_heartbeat"}');ws.settimeout(.25)
                 while True:
@@ -54,7 +57,7 @@ def main(engine_class=Engine,profile=ID):
                     elif e.events:j.save(e)
             except (KeyboardInterrupt,SystemExit):raise
             except Exception as ex:
-                e.gap(time.time_ns(),type(ex).__name__);j.save(e,heartbeat());time.sleep(delay);delay=min(30,delay*2)
+                e.gap(time.time_ns(),type(ex).__name__+":"+str(ex)[:100] if isinstance(ex,BadBook) else type(ex).__name__);j.save(e,heartbeat());time.sleep(delay);delay=min(30,delay*2)
             finally:
                 if ws:
                     try:ws.close(timeout=1)

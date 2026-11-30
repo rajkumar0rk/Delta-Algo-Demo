@@ -73,6 +73,15 @@ jobs:
               h=get(8775,"/health")
               print("ETH_LEAD_HEALTH",{k:h.get(k) for k in ("paper_only","connected","errors","funding_stream","market","completed_pairs","loop_age_s")},flush=True)
           except Exception as e:print("ETH_LEAD_ERROR",type(e).__name__,flush=True)
+          for id in ("BTC_rsi14_version_c_points","btc_rsi14_fixed_trailing","btc_rsi14_chandelier","btc_rsi14_swing_chandelier_d","eth_rsi14_fixed_trailing","eth_rsi14_chandelier","eth_rsi14_continuation","eth_rsi14_swing_chandelier_d"):
+              try:
+                  with sqlite3.connect((state/id/"version_c.sqlite3").as_uri()+"?mode=ro",uri=True,timeout=3) as db:
+                      h=json.loads(db.execute("select payload from heartbeat where id=1").fetchone()[0])
+                      print("RSI_HEALTH",id,{k:v for k,v in h.items() if k in ("market_data_status","public_feed_endpoint","shared_indicator_hits","shared_indicator_misses","last_trade_at","max_emission_age_s","max_durable_commit_s") or "reorder" in k or "candle" in k},flush=True)
+                      for kind,raw in db.execute("select kind,payload from events where kind in ('indicator_warmup_failed','indicator_warmup_completed','trade_beyond_reorder_window','feed_interrupted','market_data_gap') order by id desc limit 12"):
+                          e=json.loads(raw)
+                          print("RSI_EVENT",id,kind,{k:e.get(k) for k in ("reason","error_type","detail","age_s","reorder","cutoff") if k in e},flush=True)
+              except Exception as e:print("RSI_DIAG_ERROR",id,type(e).__name__,flush=True)
           for port in (8770,8771):
               try:
                   h=get(port,"/health");print("VPS_HUB",port,h["upstream"],h["ages"],flush=True)

@@ -106,11 +106,12 @@ r23_pid="$(systemctl --user show "$r23_unit" -p MainPID --value)"
 systemctl --user is-active --quiet "$lead_unit"
 ETH_MICRO=0
 eth_micro_units=(delta-algo-demo-ETH-OI-EXPANSION-R6-FROZEN.service delta-algo-demo-ETH-FLOW-REVERSAL-R19-FROZEN.service delta-algo-demo-ETH-FLOW-REVERSAL-R23-FROZEN.service delta-algo-demo-eth-lead-lag.service)
-declare -A eth_micro_pids
+declare -A eth_micro_pids=()
+eth_micro_count=0
 for u in "${eth_micro_units[@]}";do
-  if systemctl --user is-active --quiet "$u";then eth_micro_pids[$u]="$(systemctl --user show "$u" -p MainPID --value)";fi
+  if systemctl --user is-active --quiet "$u";then eth_micro_pids[$u]="$(systemctl --user show "$u" -p MainPID --value)";eth_micro_count=$((eth_micro_count+1));fi
 done
-if [[ "${#eth_micro_pids[@]}" == 4 ]];then ETH_MICRO=1;fi
+if [[ "$eth_micro_count" == 4 ]];then ETH_MICRO=1;fi
 export DELTA_ETH_MICROSTRUCTURE_DASHBOARD="$ETH_MICRO"
 echo "PREFLIGHT: existing bots and lead-lag service active"
 echo "CURRENT_RELEASE $old_current"

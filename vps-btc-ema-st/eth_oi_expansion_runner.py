@@ -9,6 +9,9 @@ from rsi_version_c_runner import Journal
 from public_market import PublicMarket
 from paper_quote_feed import PRODUCTION_WS
 
+def new_book():
+    return DeltaBook("ETHUSD")
+
 def poll_oi():
     # Keep the frozen cadence and independent sequence-validated L2 feed.
     # Only the public product and OI REST reads use the resilient hub.
@@ -54,7 +57,7 @@ def main():
     try:
         with ThreadPoolExecutor(max_workers=1) as pool:
             while True:
-                ws=None;book=DeltaBook();connected=time.monotonic()
+                ws=None;book=new_book();connected=time.monotonic()
                 try:
                     ws=websocket.create_connection(PRODUCTION_WS,timeout=8);ws.send(json.dumps({"type":"subscribe","payload":{"channels":channels}}));ws.send('{"type":"enable_heartbeat"}');ws.settimeout(.25)
                     while True:
