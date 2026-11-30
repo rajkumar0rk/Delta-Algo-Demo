@@ -128,8 +128,12 @@ if [[ ! -x "$APP/.venv/bin/python" ]]; then python3 -m venv "$APP/.venv"; fi
 (
     cd "$APP"
     "$APP/.venv/bin/python" -m compileall -q dashboard_v2.py dashboard_v3_data.py operational_assurance.py
-    MODE=demo TRADING_ENABLED=false DELTA_DEMO_API_KEY='' DELTA_DEMO_API_SECRET='' \
+    # Default-layout fixtures must not inherit production feature flags.
+    env -u DELTA_FUTURES_ONLY -u DELTA_LEAD_LAG_DASHBOARD -u DELTA_R19_DASHBOARD -u DELTA_R23_DASHBOARD -u DELTA_ETH_MICROSTRUCTURE_DASHBOARD \
+      MODE=demo TRADING_ENABLED=false DELTA_DEMO_API_KEY='' DELTA_DEMO_API_SECRET='' \
       "$APP/.venv/bin/python" -m pytest -q tests/test_dashboard_v2.py tests/test_dashboard_v3.py tests/test_operational_assurance.py
+    DELTA_FUTURES_ONLY=1 DELTA_LEAD_LAG_DASHBOARD=1 DELTA_R19_DASHBOARD=1 DELTA_R23_DASHBOARD=1 DELTA_ETH_MICROSTRUCTURE_DASHBOARD=1 \
+      "$APP/.venv/bin/python" -c 'import dashboard_v2 as d;assert len(d.LANES)==22 and len(d.BY_ID)==22;assert sum(l.mode=="futures_order" for l in d.LANES)==2;print("ETH_EXPANDED_LAYOUT_VERIFIED")'
 )
 
 # Test the EXACT new code on loopback port 8766 before touching the existing
