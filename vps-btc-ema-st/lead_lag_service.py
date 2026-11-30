@@ -14,6 +14,11 @@ BINANCE_KLINE="wss://fstream.binance.com/market/ws/btcusdt@kline_1m"
 DELTA="wss://public-socket.india.delta.exchange"
 HUBS=("ws://127.0.0.1:8771/ws","ws://127.0.0.1:8770/ws",DELTA)
 
+def stream_receive_timeout(name):
+    # Funding is a sparse channel; a quote-stream timeout can disconnect it
+    # between normal updates. Heartbeat still detects dead connections.
+    return 90 if name=="delta_funding" else 15
+
 def binance_book(obj,now,previous=None):
     try:
         if obj["e"]!="bookTicker" or obj["s"]!="BTCUSDT":return None
@@ -48,6 +53,7 @@ class Service:
         self.connected={k:False for k in ("binance_book","binance_kline","delta","delta_funding")}
         self.errors={};self.pairs=0;self.latest_pair=None;self.last_live=None;self.last_loop=0.;self.last_live_reject=0.
         self.session=None;self.last_trade_at=0.;self.last_kline_at=0.
+        self.funding_stream=dict(accepted=0,rejected=0,disconnects=0,last_message_at=None,last_error=None)
         self.ledger.db.execute("CREATE TABLE IF NOT EXISTS funding_evidence(due TEXT PRIMARY KEY,payload TEXT NOT NULL)")
         self.ledger.db.commit()
         for row in self.ledger.db.execute("SELECT due,payload FROM funding_evidence WHERE CAST(due AS INTEGER)>?",(time.time()-7*86400,)):
@@ -60,7 +66,7 @@ class Service:
         n=0
         while True:
             try:
-                async with self.session.ws_connect(urls[n],heartbeat=20,receive_timeout=15,max_msg_size=2**20) as ws:
+                async with self.session.ws_connect(urls[n],heartbeat=20,receive_timeout=stream_receive_timeout(name),max_msg_size=2**20) as ws:
                     if channels:await ws.send_json(dict(type="subscribe",payload=dict(channels=channels)))
                     self.connected[name]=True;self.errors.pop(name,None)
                     async for msg in ws:
@@ -84,15 +90,22 @@ class Service:
                                 if result in ("late","overflow"):raise RuntimeError("trade continuity lost")
                                 if result=="accepted":self.last_trade_at=now
                             else:self.market.accept(obj,now)
-                        else:self.market.accept(obj,now)
+                        elif obj.get("type")=="funding_rate" and obj.get("sy")=="BTCUSD":
+                            self.funding_stream["last_message_at"]=now
+                            accepted=self.market.accept(obj,now)
+                            self.funding_stream["accepted" if accepted else "rejected"]+=1
             except asyncio.CancelledError:raise
-            except Exception as exc:self.errors[name]=type(exc).__name__
+            except Exception as exc:
+                self.errors[name]=type(exc).__name__
+                if name=="delta_funding":self.funding_stream["last_error"]=type(exc).__name__
             finally:
                 self.connected[name]=False
                 if name=="binance_book":self.bquote=None
                 elif name=="binance_kline":self.bclose=None;self.last_kline_at=0.
                 elif name=="delta":self.reset_delta()
-                else:self.market.latest_rate=None
+                else:
+                    self.market.latest_rate=None
+                    self.funding_stream["disconnects"]+=1
             n=(n+1)%len(urls);await asyncio.sleep(2)
     async def products(self):
         while True:
@@ -134,7 +147,7 @@ class Service:
             await asyncio.sleep(.05)
     async def health(self,request):
         now=time.time();d=self.ledger.report()
-        d.update(service="BTC-cross-exchange-lead-lag",paper_only=True,trading_enabled=False,config=CONFIG,entry_spread=100,exit_spread=25,connected=self.connected,errors=self.errors,completed_pairs=self.pairs,latest_pair=self.latest_pair,latest_live=self.last_live,market=self.market.status(now),binance_book_age_s=now-self.bquote.at if self.bquote else None,binance_kline_age_s=now-self.last_kline_at if self.last_kline_at else None,delta_trade_age_s=now-self.last_trade_at if self.last_trade_at else None,loop_age_s=now-self.last_loop if self.last_loop else None,fee_policy="public taker rate plus 18% GST; no unverified promotion",execution="Delta observed L1 modeled fills; no submitted orders",usd_usdt_parity_assumed=True)
+        d.update(service="BTC-cross-exchange-lead-lag",paper_only=True,trading_enabled=False,config=CONFIG,entry_spread=100,exit_spread=25,connected=self.connected,errors=self.errors,funding_stream=self.funding_stream,completed_pairs=self.pairs,latest_pair=self.latest_pair,latest_live=self.last_live,market=self.market.status(now),binance_book_age_s=now-self.bquote.at if self.bquote else None,binance_kline_age_s=now-self.last_kline_at if self.last_kline_at else None,delta_trade_age_s=now-self.last_trade_at if self.last_trade_at else None,loop_age_s=now-self.last_loop if self.last_loop else None,fee_policy="public taker rate plus 18% GST; no unverified promotion",execution="Delta observed L1 modeled fills; no submitted orders",usd_usdt_parity_assumed=True)
         return web.json_response(d)
     async def history(self,request):
         lane=request.query.get("lane")

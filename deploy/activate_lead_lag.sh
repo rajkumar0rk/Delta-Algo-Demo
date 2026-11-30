@@ -20,9 +20,51 @@ cp "$SRC/"*.py "$STAGE/"
 PYTHONPATH="$STAGE" "$PY" -c 'import lead_lag_service'
 units="$HOME/.config/systemd/user";mkdir -p "$units";file="$units/$unit"
 if [[ -f "$file" ]];then
-  # A rerun must not restart or replace a running paper position.
+  # Upgrade only the dedicated paper service and only when both journals are flat.
   grep -Fxq 'Environment=TRADING_ENABLED=false' "$file"
-  echo "LEAD_LAG_EXISTING_UNIT_PRESERVED"
+  grep -Fxq 'Environment=MODE=demo' "$file"
+  prior="$(systemctl --user show "$unit" -p WorkingDirectory --value)"
+  case "$prior" in "$ROOT"/shared/lead-lag/releases/*) ;; *) echo "LEAD_LAG_UNEXPECTED_RUNTIME";exit 3;; esac
+  prior_sha="${prior##*/}"
+  [[ "$prior_sha" =~ ^[a-f0-9]{40}$ && -f "$prior/lead_lag_service.py" ]]
+  if [[ "$prior" != "$STAGE" ]];then
+    flat() {
+      "$PY" - "$STATE/lead_lag.sqlite3" <<'PY'
+import json,sqlite3,sys
+with sqlite3.connect("file:"+sys.argv[1]+"?mode=ro",uri=True,timeout=5) as db:
+    rows=db.execute("SELECT id,state FROM lanes").fetchall()
+    if {r[0] for r in rows}!={"BTC-LEAD-LAG-1M","BTC-LEAD-LAG-L1"} or any(json.loads(r[1])["position"] is not None for r in rows):
+        raise SystemExit("LEAD_LAG_UPGRADE_BLOCKED_OPEN_OR_UNKNOWN_POSITION")
+print("LEAD_LAG_BOTH_JOURNALS_FLAT")
+PY
+    }
+    flat
+    grep -Fxq "WorkingDirectory=$prior" "$file"
+    grep -Fxq "ExecStart=$PY $prior/lead_lag_service.py --state-dir $STATE" "$file"
+    backup="$file.pre-$SHA"
+    cp -p "$file" "$backup"
+    systemctl --user stop "$unit"
+    if ! flat;then
+      systemctl --user start "$unit"
+      echo "LEAD_LAG_UPGRADE_ABORTED_POSITION_CHANGED";exit 4
+    fi
+    # Preserve the exact existing unit, changing only its immutable release.
+    if ! "$PY" - "$file" "$prior" "$STAGE" <<'PY'
+import os,pathlib,sys
+p=pathlib.Path(sys.argv[1]);old,new=sys.argv[2:]
+s=p.read_text()
+if s.count(old)!=2:raise SystemExit("unexpected unit paths")
+tmp=p.with_suffix(".tmp");tmp.write_text(s.replace(old,new));tmp.chmod(p.stat().st_mode & 0o777);os.replace(tmp,p)
+PY
+    then systemctl --user start "$unit";exit 5;fi
+    systemctl --user daemon-reload
+    if ! systemctl --user start "$unit";then
+      cp -p "$backup" "$file";systemctl --user daemon-reload;systemctl --user start "$unit";exit 5
+    fi
+    echo "LEAD_LAG_PAPER_RUNTIME_UPGRADED=$SHA"
+  else
+    echo "LEAD_LAG_EXISTING_UNIT_PRESERVED"
+  fi
 else
   [[ ! -e "$STATE/lead_lag.sqlite3" ]]
   cat > "$file.tmp" <<EOF
@@ -50,7 +92,7 @@ fi
 systemctl --user daemon-reload;systemctl --user enable --now "$unit"
 ok=false
 for n in $(seq 1 100);do
- if curl -fsS --max-time 3 http://127.0.0.1:8774/health | "$PY" -c 'import json,sys;d=json.load(sys.stdin);assert d["paper_only"] and not d["trading_enabled"] and len(d["lanes"])==2 and d["loop_age_s"]<2;assert all(d["connected"].values()) and d["completed_pairs"]>=1 and d["latest_live"] is not None;assert all(d["market"][k] is not None for k in ("quote_age_s","mark_age_s","funding_age_s","product_age_s"));print("LEAD_LAG_RUNTIME_VERIFIED",{"lanes":[x["id"] for x in d["lanes"]],"completed_pairs":d["completed_pairs"],"live_signal":d["latest_live"],"market":d["market"],"orders_submitted":False})' 2>/dev/null;then ok=true;break;fi
+ if curl -fsS --max-time 3 http://127.0.0.1:8774/health | "$PY" -c 'import json,sys;d=json.load(sys.stdin);assert d["paper_only"] and not d["trading_enabled"] and len(d["lanes"])==2 and d["loop_age_s"]<2;assert all(d["connected"].values()) and d["completed_pairs"]>=1 and d["latest_live"] is not None;assert all(isinstance(d["market"].get(k),(int,float)) and 0<=d["market"][k]<=limit for k,limit in (("quote_age_s",2),("mark_age_s",5),("funding_age_s",300),("product_age_s",600)));assert d.get("funding_stream",{}).get("accepted",0)>=2;print("LEAD_LAG_RUNTIME_VERIFIED",{"lanes":[x["id"] for x in d["lanes"]],"completed_pairs":d["completed_pairs"],"live_signal":d["latest_live"],"market":d["market"],"funding_stream":d.get("funding_stream"),"orders_submitted":False})' 2>/dev/null;then ok=true;break;fi
  sleep 2
 done
 for u in "${existing[@]}";do
