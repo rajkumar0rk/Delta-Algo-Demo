@@ -18,6 +18,7 @@ on:
       - vps-btc-ema-st/btc_rsi_d_runner.py
       - vps-btc-ema-st/tests/replay_btc_rsi_d_reference.py
       - vps-btc-ema-st/tests/test_btc_rsi_d.py
+      - vps-btc-ema-st/tests/test_dashboard_r19.py
       - vps-btc-ema-st/dashboard_lead_lag.py
       - vps-btc-ema-st/tests/test_dashboard_lead_lag.py
       - vps-btc-ema-st/dashboard_v2.py

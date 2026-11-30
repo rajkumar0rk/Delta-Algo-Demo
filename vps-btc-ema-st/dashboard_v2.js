@@ -105,9 +105,25 @@ function renderDetails(){
  if(s.pending||s.exit_pending)appendTextRow(position,"Pending execution / exit",s.pending?"Exchange order pending":"Paper exit waiting for valid bid","yellow");
  const config=clear("detail-config");
  appendTextRow(config,"Instrument",s.asset+"USD");
- appendTextRow(config,"Strategy timeframe",s.timeframe+(s.profile==="BTC-LEAD-LAG-L1"?" · synchronized quotes":" · closed candles only"));
+ appendTextRow(config,"Strategy timeframe",s.timeframe+(s.profile==="BTC-FLOW-REVERSAL-R19-FROZEN"?" · receive-time book samples":s.profile==="BTC-LEAD-LAG-L1"?" · synchronized quotes":" · closed candles only"));
  appendTextRow(config,"Execution",(s.profile==="rsi14_momentum_retest_c"||s.profile?.startsWith("eth_rsi14_")||s.profile?.startsWith("btc_rsi14_"))?"Trade-stream PAPER":s.paper?"Quote-based PAPER":"Delta DEMO exchange orders");
- if(s.profile?.startsWith("BTC-LEAD-LAG-")){
+ if(s.profile==="BTC-FLOW-REVERSAL-R19-FROZEN"){
+  const f=s.flow_metrics||{};
+  appendTextRow(config,"Signal logic","Frozen large-impact order-flow reversal");
+  appendTextRow(config,"Warm-up",number(f.sample_count)+" / 261 · "+(f.signal_ready?"Ready":"Warming"));
+  appendTextRow(config,"Buy / sell buckets",number(f.buy_buckets)+" / "+number(f.sell_buckets));
+  appendTextRow(config,"Net signed volume",number(f.net_signed_volume));
+  appendTextRow(config,"Impact / P80 threshold (bps)",number(f.impact_bps)+" / "+number(f.threshold_bps));
+  appendTextRow(config,"Spread (%)",number(f.spread_pct));
+  appendTextRow(config,"Next eligible entry",f.next_eligible_entry?new Date(f.next_eligible_entry*1000).toLocaleString():"Now");
+  appendTextRow(config,"Remaining hold (seconds)",number(f.remaining_hold_s));
+  appendTextRow(config,"Sizing","1 lot (0.001 BTC) · 1× isolated · $100");
+  appendTextRow(config,"SL / TP / trail","Disabled");
+  appendTextRow(config,"Execution","CRC-verified L2 · 250ms · market PAPER");
+  appendTextRow(config,"Funding","Public proxy; missing remains unknown");
+  appendTextRow(config,"Feed health",f.book_verified?"Verified":"Unavailable");
+  for(const d of (s.r19_daily||[]).slice(0,7))appendTextRow(config,"Daily "+d.day,"Net "+money(d.net)+" · gross "+money(d.gross)+" · fees "+money(d.fees)+" · funding "+money(d.funding));
+ }else if(s.profile?.startsWith("BTC-LEAD-LAG-")){
   const m=s.lead_lag_metrics||{},sig=m.signal||{};
   appendTextRow(config,"Signal source","Binance BTCUSDT futures");
   appendTextRow(config,"Execution","Delta BTCUSD · observed L1 PAPER");
@@ -331,7 +347,7 @@ async function refresh(){
   const response=await fetch("/api/dashboard",{cache:"no-store"});
   if(!response.ok)throw Error("Server returned "+response.status);
   const data=await response.json();
-  if(!Array.isArray(data.lanes)||data.lanes.length!==data.bot_services||![8,10,11,12,13,15].includes(data.bot_services))throw Error("Unexpected trading bot count");
+  if(!Array.isArray(data.lanes)||data.lanes.length!==data.bot_services||![8,10,11,12,13,15,16].includes(data.bot_services))throw Error("Unexpected trading bot count");
   const init=model===null;model=data;
   if(init)initSelectors();
   $("error").classList.remove("visible");
