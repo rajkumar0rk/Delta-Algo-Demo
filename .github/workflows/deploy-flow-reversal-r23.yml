@@ -5,6 +5,8 @@ on:
     paths:
       - .github/workflows/deploy-flow-reversal-r23.yml
       - deploy/activate_flow_reversal_r23.sh
+      - vps-btc-ema-st/flow_reversal_r19.py
+      - vps-btc-ema-st/flow_reversal_r19_runner.py
       - vps-btc-ema-st/flow_reversal_r23.py
       - vps-btc-ema-st/flow_reversal_r23_runner.py
       - vps-btc-ema-st/tests/test_flow_reversal_r23.py
