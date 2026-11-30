@@ -18,6 +18,7 @@ on:
       - vps-btc-ema-st/btc_rsi_d_runner.py
       - vps-btc-ema-st/tests/replay_btc_rsi_d_reference.py
       - vps-btc-ema-st/tests/test_btc_rsi_d.py
+      - vps-btc-ema-st/tests/test_dashboard_r23.py
       - vps-btc-ema-st/tests/test_dashboard_r19.py
       - vps-btc-ema-st/dashboard_lead_lag.py
       - vps-btc-ema-st/tests/test_dashboard_lead_lag.py
@@ -174,7 +175,7 @@ jobs:
             "bash \$HOME/delta-algo-demo/releases/$GITHUB_SHA/deploy/install_nine_lane_dashboard.sh '$GITHUB_SHA' "
           {
             echo "## Futures-only Delta Demo dashboard deployed"
-            echo "ETH RSI D added; existing bots preserved at http://127.0.0.1:8765"
-            echo "13 futures bot PIDs unchanged during dashboard deployment; deployed dashboard is read-only."
+            echo "R19 and R23 dashboard lanes added; existing bots preserved at http://127.0.0.1:8765"
+            echo "Existing futures bot PIDs unchanged during dashboard deployment; deployed dashboard is read-only."
             printf 'Release pinned to %s.\n' "$GITHUB_SHA"
           } >> "$GITHUB_STEP_SUMMARY"

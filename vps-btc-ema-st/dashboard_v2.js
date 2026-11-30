@@ -105,9 +105,9 @@ function renderDetails(){
  if(s.pending||s.exit_pending)appendTextRow(position,"Pending execution / exit",s.pending?"Exchange order pending":"Paper exit waiting for valid bid","yellow");
  const config=clear("detail-config");
  appendTextRow(config,"Instrument",s.asset+"USD");
- appendTextRow(config,"Strategy timeframe",s.timeframe+(s.profile==="BTC-FLOW-REVERSAL-R19-FROZEN"?" · receive-time book samples":s.profile==="BTC-LEAD-LAG-L1"?" · synchronized quotes":" · closed candles only"));
+ appendTextRow(config,"Strategy timeframe",s.timeframe+(["BTC-FLOW-REVERSAL-R19-FROZEN","BTC-FLOW-REVERSAL-R23-FROZEN"].includes(s.profile)?" · receive-time book samples":s.profile==="BTC-LEAD-LAG-L1"?" · synchronized quotes":" · closed candles only"));
  appendTextRow(config,"Execution",(s.profile==="rsi14_momentum_retest_c"||s.profile?.startsWith("eth_rsi14_")||s.profile?.startsWith("btc_rsi14_"))?"Trade-stream PAPER":s.paper?"Quote-based PAPER":"Delta DEMO exchange orders");
- if(s.profile==="BTC-FLOW-REVERSAL-R19-FROZEN"){
+ if(["BTC-FLOW-REVERSAL-R19-FROZEN","BTC-FLOW-REVERSAL-R23-FROZEN"].includes(s.profile)){
   const f=s.flow_metrics||{};
   appendTextRow(config,"Signal logic","Frozen large-impact order-flow reversal");
   appendTextRow(config,"Warm-up",number(f.sample_count)+" / 261 · "+(f.signal_ready?"Ready":"Warming"));
@@ -121,6 +121,15 @@ function renderDetails(){
   appendTextRow(config,"SL / TP / trail","Disabled");
   appendTextRow(config,"Execution","CRC-verified L2 · 250ms · market PAPER");
   appendTextRow(config,"Funding","Public proxy; missing remains unknown");
+  if(s.profile==="BTC-FLOW-REVERSAL-R23-FROZEN"){
+   appendTextRow(config,"Volatility warm-up",number(f.volatility_history_count)+" / 144 minimum · "+number((f.volatility_elapsed_s||0)/3600)+" / 24 hours");
+   appendTextRow(config,"Prior mean 5m RV (bps)",number(f.volatility_bps));
+   appendTextRow(config,"Volatility rank",f.volatility_rank==null?"—":number(100*f.volatility_rank)+"%");
+   appendTextRow(config,"Regime",f.volatility_regime||"WARMUP");
+   const skips=f.volatility_skipped||{};
+   appendTextRow(config,"Skipped signals","LOW "+number(skips.LOW)+" · HIGH "+number(skips.HIGH)+" · WARMUP "+number(skips.WARMUP)+" · busy "+number(f.busy_skips));
+   appendTextRow(config,"Prior observations used",number(f.volatility_prior_count));
+  }
   appendTextRow(config,"Feed health",f.book_verified?"Verified":"Unavailable");
   for(const d of (s.r19_daily||[]).slice(0,7))appendTextRow(config,"Daily "+d.day,"Net "+money(d.net)+" · gross "+money(d.gross)+" · fees "+money(d.fees)+" · funding "+money(d.funding));
  }else if(s.profile?.startsWith("BTC-LEAD-LAG-")){
@@ -347,7 +356,7 @@ async function refresh(){
   const response=await fetch("/api/dashboard",{cache:"no-store"});
   if(!response.ok)throw Error("Server returned "+response.status);
   const data=await response.json();
-  if(!Array.isArray(data.lanes)||data.lanes.length!==data.bot_services||![8,10,11,12,13,15,16].includes(data.bot_services))throw Error("Unexpected trading bot count");
+  if(!Array.isArray(data.lanes)||data.lanes.length!==data.bot_services||![8,10,11,12,13,15,16,17].includes(data.bot_services))throw Error("Unexpected trading bot count");
   const init=model===null;model=data;
   if(init)initSelectors();
   $("error").classList.remove("visible");

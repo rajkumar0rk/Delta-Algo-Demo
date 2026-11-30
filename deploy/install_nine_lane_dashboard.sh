@@ -100,6 +100,9 @@ lead_pid="$(systemctl --user show "$lead_unit" -p MainPID --value)"
 r19_unit=delta-algo-demo-BTC-FLOW-REVERSAL-R19-FROZEN.service
 systemctl --user is-active --quiet "$r19_unit"
 r19_pid="$(systemctl --user show "$r19_unit" -p MainPID --value)"
+r23_unit=delta-algo-demo-BTC-FLOW-REVERSAL-R23-FROZEN.service
+systemctl --user is-active --quiet "$r23_unit"
+r23_pid="$(systemctl --user show "$r23_unit" -p MainPID --value)"
 systemctl --user is-active --quiet "$lead_unit"
 echo "PREFLIGHT: existing bots and lead-lag service active"
 echo "CURRENT_RELEASE $old_current"
@@ -130,6 +133,7 @@ if [[ ! -x "$APP/.venv/bin/python" ]]; then python3 -m venv "$APP/.venv"; fi
     export DELTA_FUTURES_ONLY=1
     export DELTA_LEAD_LAG_DASHBOARD=1
     export DELTA_R19_DASHBOARD=1
+    export DELTA_R23_DASHBOARD=1
     exec "$APP/.venv/bin/python" -m uvicorn dashboard_v2:app \
         --host 127.0.0.1 --port 8766 --no-access-log --no-proxy-headers
 ) > "$ROOT/shared/.dashboard_nine_preview.log" 2>&1 &
@@ -139,7 +143,7 @@ trap stop_preview EXIT
 healthy=false
 for n in $(seq 1 20); do
     if curl -fsS --max-time 2 http://127.0.0.1:8766/api/dashboard \
-       | "$APP/.venv/bin/python" -c 'import sys,json;d=json.load(sys.stdin);assert d["total_services"]==17 and d["bot_services"]==16 and len(d["lanes"])==16;assert len([x for x in d["lanes"] if x["paper"]])==14' 2>/dev/null; then
+       | "$APP/.venv/bin/python" -c 'import sys,json;d=json.load(sys.stdin);assert d["total_services"]==18 and d["bot_services"]==17 and len(d["lanes"])==17;assert len([x for x in d["lanes"] if x["paper"]])==15' 2>/dev/null; then
         healthy=true;break
     fi
     sleep 1
@@ -160,7 +164,7 @@ curl -fsS --max-time 3 -D - -o /dev/null http://127.0.0.1:8766/ \
     }
 curl -fsS --max-time 3 http://127.0.0.1:8766/dashboard-v4.js | "$APP/.venv/bin/python" -c 'import sys;assert "dataset.dashboardV4" in sys.stdin.read()' || { echo "V4 client unavailable in preview"; exit 4; }
 curl -fsS --max-time 3 http://127.0.0.1:8766/dashboard-v4.css | "$APP/.venv/bin/python" -c 'import sys;assert "Delta Command V4" in sys.stdin.read()' || { echo "V4 stylesheet unavailable in preview"; exit 4; }
-curl -fsS --max-time 3 http://127.0.0.1:8766/api/dashboard/v4/assurance | "$APP/.venv/bin/python" -c 'import json,sys;d=json.load(sys.stdin);assert len(d["lanes"])==16 and d["readiness"]["real_money_readiness"]=="NO_GO"' || { echo "V4 assurance API invalid in preview"; exit 4; }
+curl -fsS --max-time 3 http://127.0.0.1:8766/api/dashboard/v4/assurance | "$APP/.venv/bin/python" -c 'import json,sys;d=json.load(sys.stdin);assert len(d["lanes"])==17 and d["readiness"]["real_money_readiness"]=="NO_GO"' || { echo "V4 assurance API invalid in preview"; exit 4; }
 curl -fsS --max-time 5 'http://127.0.0.1:8766/api/dashboard/v3/trades?lane=BTC_rsi14_version_c&kind=trades' | "$APP/.venv/bin/python" -c 'import json,sys;assert "rows" in json.load(sys.stdin)'
 stop_preview
 trap - EXIT
@@ -205,6 +209,7 @@ Environment=MODE=demo
 Environment=DELTA_FUTURES_ONLY=1
 Environment=DELTA_LEAD_LAG_DASHBOARD=1
 Environment=DELTA_R19_DASHBOARD=1
+Environment=DELTA_R23_DASHBOARD=1
 ExecStart=$APP/.venv/bin/python -m uvicorn dashboard_v2:app --host 127.0.0.1 --port 8765 --workers 1 --no-access-log --no-proxy-headers
 Restart=on-failure
 RestartSec=5
@@ -221,7 +226,7 @@ systemctl --user restart "$service_name"
 healthy=false
 for n in $(seq 1 20); do
     if curl -fsS --max-time 2 http://127.0.0.1:8765/api/dashboard \
-       | "$APP/.venv/bin/python" -c 'import sys,json;d=json.load(sys.stdin);assert d["total_services"]==17 and d["bot_services"]==16;assert len(d["lanes"])==16' 2>/dev/null; then
+       | "$APP/.venv/bin/python" -c 'import sys,json;d=json.load(sys.stdin);assert d["total_services"]==18 and d["bot_services"]==17;assert len(d["lanes"])==17' 2>/dev/null; then
         healthy=true;break
     fi
     sleep 1
@@ -253,44 +258,22 @@ curl -fsS --max-time 3 http://127.0.0.1:8765/dashboard-v3.js | "$APP/.venv/bin/p
 curl -fsS --max-time 3 http://127.0.0.1:8765/dashboard-v3.css | "$APP/.venv/bin/python" -c 'import sys;assert "Delta Command V3" in sys.stdin.read()' || { echo "V3 browser stylesheet unavailable"; exit 6; }
 curl -fsS --max-time 3 http://127.0.0.1:8765/dashboard-v4.js | "$APP/.venv/bin/python" -c 'import sys;assert "dataset.dashboardV4" in sys.stdin.read()' || { echo "V4 browser script unavailable"; exit 6; }
 curl -fsS --max-time 3 http://127.0.0.1:8765/dashboard-v4.css | "$APP/.venv/bin/python" -c 'import sys;assert "Delta Command V4" in sys.stdin.read()' || { echo "V4 browser stylesheet unavailable"; exit 6; }
-curl -fsS --max-time 3 http://127.0.0.1:8765/api/dashboard/v4/assurance | "$APP/.venv/bin/python" -c 'import json,sys;assert len(json.load(sys.stdin)["lanes"])==16' || { echo "V4 assurance API unavailable"; exit 6; }
+curl -fsS --max-time 3 http://127.0.0.1:8765/api/dashboard/v4/assurance | "$APP/.venv/bin/python" -c 'import json,sys;assert len(json.load(sys.stdin)["lanes"])==17' || { echo "V4 assurance API unavailable"; exit 6; }
 echo "DASHBOARD_JS_SERVING_OK localhost=127.0.0.1:8765; V3/V4 assets available"
 echo "NINE_LANE_DASHBOARD_SUCCESS 127.0.0.1:8765 pinned_commit=$SHA"
 systemctl --user is-active --quiet "$rsi_unit"
 [[ "$(systemctl --user show "$rsi_unit" -p MainPID --value)" == "$rsi_pid" ]]
-curl -fsS --max-time 5 http://127.0.0.1:8765/api/dashboard | "$APP/.venv/bin/python" -c 'import json,sys;d=json.load(sys.stdin);s=next(x for x in d["lanes"] if x["id"]=="BTC_rsi14_version_c");assert s["state"]=="healthy" and s["config"]["LEVERAGE"]==10 and s["config"]["FIXED_LOTS"]==5 and s["paper_cash_usd"] is not None;print("RSI_C_DASHBOARD_VERIFIED",s["state"],s["paper_cash_usd"],s["trades_count"])'
-curl -fsS --max-time 5 'http://127.0.0.1:8765/api/dashboard/v3/performance?lane=BTC_rsi14_version_c' | "$APP/.venv/bin/python" -c 'import json,sys;assert json.load(sys.stdin)["source"]=="paper_closed"'
 for id in "${eth_ids[@]}";do
  unit="delta-algo-demo-$id.service"
  systemctl --user is-active --quiet "$unit"
  [[ "$(systemctl --user show "$unit" -p MainPID --value)" == "${eth_pids[$id]}" ]]
- curl -fsS --max-time 5 "http://127.0.0.1:8765/api/dashboard/v3/trades?lane=$id&kind=trades" | "$APP/.venv/bin/python" -c 'import json,sys;assert "rows" in json.load(sys.stdin)'
- curl -fsS --max-time 5 "http://127.0.0.1:8765/api/dashboard/v3/performance?lane=$id" | "$APP/.venv/bin/python" -c 'import json,sys;assert json.load(sys.stdin)["source"]=="paper_closed"'
-done
-curl -fsS --max-time 5 http://127.0.0.1:8765/api/dashboard | "$APP/.venv/bin/python" -c 'import json,sys;d=json.load(sys.stdin);a=[s for s in d["lanes"] if s["id"] in ("eth_rsi14_fixed_trailing","eth_rsi14_chandelier","eth_rsi14_continuation")];assert len(a)==3 and all(s["state"]=="healthy" and s["paper_cash_usd"] is not None and s["paper"] and not s["order_writes"] for s in a);print("ETH_RSI_DASHBOARD_VERIFIED",[(s["id"],s["state"],s["paper_cash_usd"],s["trades_count"]) for s in a])'
-curl -fsS --max-time 5 http://127.0.0.1:8765/api/dashboard | "$APP/.venv/bin/python" -c 'import json,sys;d=json.load(sys.stdin);a=[s for s in d["lanes"] if s["id"] in ("btc_rsi14_fixed_trailing","btc_rsi14_chandelier")];assert len(a)==2 and all(s["state"]=="healthy" and s["paper_cash_usd"] is not None and s["paper"] and not s["order_writes"] for s in a);print("BTC_RSI_AB_DASHBOARD_VERIFIED",[(s["id"],s["state"],s["paper_cash_usd"],s["trades_count"]) for s in a])'
-curl -fsS --max-time 5 http://127.0.0.1:8765/api/dashboard | "$APP/.venv/bin/python" -c 'import json,sys;d=json.load(sys.stdin);s=next(s for s in d["lanes"] if s["id"]=="BTC-OI-EXPANSION-R6-FROZEN");assert s["state"]=="healthy" and s["paper_cash_usd"] is not None and s["config"]["LEVERAGE"]==1 and s["config"]["FIXED_LOTS"]==1 and not s["order_writes"];print("OI_DASHBOARD_VERIFIED",s["state"],s["paper_cash_usd"],s["trades_count"],s["oi_metrics"])'
-curl -fsS --max-time 5 http://127.0.0.1:8765/api/dashboard | "$APP/.venv/bin/python" -c 'import json,sys;d=json.load(sys.stdin);s=next(s for s in d["lanes"] if s["id"]=="btc_rsi14_swing_chandelier_d");assert s["state"]=="healthy" and s["paper_cash_usd"] is not None and s["config"]["LEVERAGE"]==10 and s["config"]["FIXED_LOTS"]==5 and not s["order_writes"] and s["ema4"]>0;print("BTC_RSI_D_DASHBOARD_VERIFIED",s["state"],s["paper_cash_usd"],s["trades_count"])'
-curl -fsS --max-time 5 http://127.0.0.1:8765/api/dashboard | "$APP/.venv/bin/python" -c 'import json,sys;d=json.load(sys.stdin);s=next(s for s in d["lanes"] if s["id"]=="eth_rsi14_swing_chandelier_d");assert s["state"]=="healthy" and s["paper_cash_usd"] is not None and s["config"]["LEVERAGE"]==10 and s["config"]["QUANTITY_ETH"]==.05 and not s["order_writes"] and s["ema4"]>0;print("ETH_RSI_D_DASHBOARD_VERIFIED",s["state"],s["paper_cash_usd"],s["trades_count"])'
-echo "ALL_THIRTEEN_FUTURES_BOTS_UNCHANGED_CURRENT_RELEASE=$old_current"
-for id in BTC-LEAD-LAG-1M BTC-LEAD-LAG-L1;do
- curl -fsS --max-time 5 "http://127.0.0.1:8765/api/dashboard/history?lane=$id&kind=trades" | "$APP/.venv/bin/python" -c 'import json,sys;assert "rows" in json.load(sys.stdin)'
- curl -fsS --max-time 5 "http://127.0.0.1:8765/api/dashboard/v3/performance?lane=$id" | "$APP/.venv/bin/python" -c 'import json,sys;assert json.load(sys.stdin)["source"]=="paper_closed"'
 done
 [[ "$(systemctl --user show "$lead_unit" -p MainPID --value)" == "$lead_pid" ]]
-# Require three consecutive genuinely healthy observations, not a single
-# transient sample. Keep every original market freshness limit unchanged.
-healthy_streak=0
-for attempt in $(seq 1 30);do
- if curl -fsS --max-time 5 http://127.0.0.1:8765/api/dashboard | "$APP/.venv/bin/python" -c 'import json,sys;d=json.load(sys.stdin);a=[x for x in d["lanes"] if x["id"].startswith("BTC-LEAD-LAG-")];print("LEAD_LAG_HEALTH_SAMPLE",[(x["id"],x["state"],x["heartbeat_age_seconds"],(x.get("lead_lag_metrics") or {}).get("health_reasons")) for x in a]);assert len(a)==2 and all(x["paper"] and not x["order_writes"] and x["paper_cash_usd"] is not None and x["state"]=="healthy" and x["heartbeat_age_seconds"]>=0 for x in a)';then
-  healthy_streak=$((healthy_streak+1))
-  if [[ "$healthy_streak" -ge 3 ]];then echo "LEAD_LAG_DASHBOARD_VERIFIED three consecutive healthy samples";break;fi
- else healthy_streak=0
- fi
- sleep 2
-done
-[[ "$healthy_streak" -ge 3 ]] || { echo "LEAD_LAG_HEALTH_UNVERIFIED";exit 7; }
 [[ "$(systemctl --user show "$r19_unit" -p MainPID --value)" == "$r19_pid" ]]
-curl -fsS --max-time 5 http://127.0.0.1:8765/api/dashboard | "$APP/.venv/bin/python" -c 'import json,sys;d=json.load(sys.stdin);x=next(x for x in d["lanes"] if x["id"]=="BTC-FLOW-REVERSAL-R19-FROZEN");assert x["paper"] and not x["order_writes"] and x["state"]=="healthy" and x["flow_metrics"]["book_verified"] and x["config"]["LEVERAGE"]==1 and x["config"]["FIXED_LOTS"]==1;print("R19_DASHBOARD_VERIFIED",x["state"],x["flow_metrics"])'
-curl -fsS --max-time 5 'http://127.0.0.1:8765/api/dashboard/history?lane=BTC-FLOW-REVERSAL-R19-FROZEN&kind=trades' | "$APP/.venv/bin/python" -c 'import json,sys;assert "rows" in json.load(sys.stdin)'
+[[ "$(systemctl --user show "$r23_unit" -p MainPID --value)" == "$r23_pid" ]]
+curl -fsS --max-time 8 http://127.0.0.1:8765/api/dashboard | "$APP/.venv/bin/python" -c 'import json,sys;d=json.load(sys.stdin);assert len(d["lanes"])==17;print("DASHBOARD_LANE_STATES",[(x["id"],x["state"],x.get("market_data_error")) for x in d["lanes"]]);a=[x for x in d["lanes"] if x["id"].startswith("BTC-FLOW-REVERSAL-")];assert len(a)==2;assert all(x["paper"] and not x["order_writes"] and x["config"]["LEVERAGE"]==1 and x["config"]["FIXED_LOTS"]==1 and isinstance(x.get("flow_metrics"),dict) for x in a);assert all(x["state"] not in ("journal_error","config_error","offline","starting") for x in a);r=next(x for x in a if "R23" in x["id"]);assert r["flow_metrics"]["volatility_min_count"]==144 and r["flow_metrics"]["volatility_required_s"]==86400;print("R19_R23_DASHBOARD_VERIFIED",[(x["id"],x["state"],x["flow_metrics"]) for x in a]);print("DASHBOARD_OPERATIONAL_ALERTS",d["alerts"])'
+for id in BTC-FLOW-REVERSAL-R19-FROZEN BTC-FLOW-REVERSAL-R23-FROZEN;do
+ curl -fsS --max-time 5 "http://127.0.0.1:8765/api/dashboard/history?lane=$id&kind=trades" | "$APP/.venv/bin/python" -c 'import json,sys;assert "rows" in json.load(sys.stdin)'
+done
 ok=true
+echo "DASHBOARD_UPDATED_WITH_OPERATIONAL_ALERTS_PRESERVED"

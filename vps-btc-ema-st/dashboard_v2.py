@@ -76,13 +76,16 @@ OI_LANE=Lane(OI_ID,"BTC","futures","5M","futures_paper",OI_ID,"BTC · OI Expansi
 LEAD_LANES=(Lane(LEAD_IDS[0],"BTC","futures","1M","futures_paper",LEAD_IDS[0],"BTC · Lead-Lag A · 1M"),Lane(LEAD_IDS[1],"BTC","futures","Live","futures_paper",LEAD_IDS[1],"BTC · Lead-Lag B · Bid/Ask"))
 R19_ID="BTC-FLOW-REVERSAL-R19-FROZEN"
 R19_LANE=Lane(R19_ID,"BTC","futures","15s","futures_paper",R19_ID,"BTC · Flow Reversal R19")
-RSI_BY_STATE={l.state_name:l for l in RSI_LANES+(OI_LANE,R19_LANE)}
+R23_ID="BTC-FLOW-REVERSAL-R23-FROZEN"
+R23_LANE=Lane(R23_ID,"BTC","futures","15s","futures_paper",R23_ID,"BTC · Flow Reversal R23")
+RSI_BY_STATE={l.state_name:l for l in RSI_LANES+(OI_LANE,R19_LANE,R23_LANE)}
 ETH_VARIANTS={l.id:v for l,v in zip(ETH_RSI_LANES,"ABCD")}
 BTC_VARIANTS={l.id:v for l,v in zip(BTC_RSI_LANES,"ABD")}
 if os.environ.get('DELTA_FUTURES_ONLY')=='1':
     LANES=tuple(l for l in LANES if l.market=='futures')+RSI_LANES+(OI_LANE,)
 if os.environ.get("DELTA_LEAD_LAG_DASHBOARD")=="1":LANES=LANES+LEAD_LANES
 if os.environ.get("DELTA_R19_DASHBOARD")=="1":LANES=LANES+(R19_LANE,)
+if os.environ.get("DELTA_R23_DASHBOARD")=="1":LANES=LANES+(R23_LANE,)
 BY_ID={l.id:l for l in LANES}
 SAFE_SETTINGS={
     "MODE","ASSET","MARKET","TRADING_ENABLED","FUTURES_PAPER_ENABLED",
@@ -160,8 +163,8 @@ def _rsi_readonly_db(directory):
     lane=RSI_BY_STATE[directory.name]
     asset=lane.asset
     eth=asset=="ETH"
-    r19=lane==R19_LANE
-    oi=lane in (OI_LANE,R19_LANE)
+    r19=lane in (R19_LANE,R23_LANE)
+    oi=lane in (OI_LANE,R19_LANE,R23_LANE)
     variant=ETH_VARIANTS.get(lane.id) or BTC_VARIANTS.get(lane.id)
     quantity_key="quantity_eth" if eth else "quantity_btc"
     path=directory/"version_c.sqlite3"
@@ -203,7 +206,7 @@ def _rsi_readonly_db(directory):
         if lane.id in ("btc_rsi14_swing_chandelier_d","eth_rsi14_swing_chandelier_d") and pos and state.get("current_atr") and heart.get("tick_size"):
             tick=heart["tick_size"];pos["trailing_distance_points"]=math.ceil(3*state["current_atr"]/tick)*tick
         if oi and state.get("last_signal"):
-            s=state["last_signal"];signal=dict(side="buy" if s["side"]==1 else "sell",bar_ts=s["at"],signal_close=s["mid"],reason="Flow reversal R19" if r19 else "OI expansion")
+            s=state["last_signal"];signal=dict(side="buy" if s["side"]==1 else "sell",bar_ts=s["at"],signal_close=s["mid"],reason="Flow reversal "+("R23" if lane==R23_LANE else "R19") if r19 else "OI expansion")
         schema="""
             CREATE TEMP TABLE kv(key TEXT PRIMARY KEY,value TEXT);
             CREATE TEMP VIEW events AS SELECT id,
@@ -304,7 +307,7 @@ def _config(lane):
     """Allowlist only public runtime settings; never return credentials."""
     if lane in LEAD_LANES:
         return {"MODE":"demo","ASSET":"BTC","MARKET":"futures","TRADING_ENABLED":False,"FUTURES_PAPER_ENABLED":True,"FUTURES_STRATEGY_PROFILE":lane.id,"MARGIN_MODE":"isolated","PORTFOLIO_BUDGET_USD":100,"LEVERAGE":10,"FIXED_LOTS":5,"QUANTITY_BTC":.005,"AUTO_MARGIN_TOPUP":False,"COMPOUNDING":False,"ENTRY_SPREAD":100,"EXIT_SPREAD":25},STATE_ROOT/lane.state_name,None
-    if lane in (OI_LANE,R19_LANE):
+    if lane in (OI_LANE,R19_LANE,R23_LANE):
         return {"MODE":"demo","ASSET":"BTC","MARKET":"futures","TRADING_ENABLED":False,"FUTURES_PAPER_ENABLED":True,"FUTURES_STRATEGY_PROFILE":lane.id,"MARGIN_MODE":"isolated","PORTFOLIO_BUDGET_USD":100,"LEVERAGE":1,"FIXED_LOTS":1,"QUANTITY_BTC":.001,"AUTO_MARGIN_TOPUP":False,"COMPOUNDING":False},STATE_ROOT/lane.state_name,None
     if lane in RSI_LANES:
         eth=lane.asset=="ETH"
@@ -357,7 +360,7 @@ def _config(lane):
 
 def _read_lane(lane,units,now):
     cfg,directory,config_error=_config(lane)
-    service="delta-algo-demo-rsi14-version-c.service" if lane.id==RSI_LANE.id else ("delta-algo-demo-"+lane.id+".service" if lane in ETH_RSI_LANES+BTC_RSI_LANES+(OI_LANE,R19_LANE) else "delta-algo-demo@"+lane.id+".service")
+    service="delta-algo-demo-rsi14-version-c.service" if lane.id==RSI_LANE.id else ("delta-algo-demo-"+lane.id+".service" if lane in ETH_RSI_LANES+BTC_RSI_LANES+(OI_LANE,R19_LANE,R23_LANE) else "delta-algo-demo@"+lane.id+".service")
     if lane in LEAD_LANES:service="delta-algo-demo-btc-lead-lag.service"
     sysd=units.get(service)
     state=sysd["active"] if sysd else "unknown"
@@ -487,7 +490,7 @@ def _read_lane(lane,units,now):
                 "ROUND(SUM(gst_usd),4) AS gst "
                 "FROM paper_trades GROUP BY substr(closed_at_utc,1,7) ORDER BY month DESC LIMIT 24")
             result["stats_note"]="Forward quote-based paper fills; opening positions marked only when a fresh bid exists. Each paper wallet is independent; not actual exchange equity."
-        if lane in RSI_LANES+(OI_LANE,R19_LANE):
+        if lane in RSI_LANES+(OI_LANE,R19_LANE,R23_LANE):
             result["current_atr"]=heart.get("current_atr")
             if lane.id in ("btc_rsi14_swing_chandelier_d","eth_rsi14_swing_chandelier_d"):result["ema4"]=heart.get("ema4")
             result["fee_model"]="0.05% fee + 18% GST per side (0.059% effective); simulated traded prices"
@@ -505,9 +508,9 @@ def _read_lane(lane,units,now):
             result["stats_note"]="One-lot 1× L2 paper simulation; closed net includes modeled funding. No actual exchange fills or settlements. Single live book connection; gaps force recovery exit."
             result["oi_metrics"]={k:heart.get(k) for k in ("book_verified","oi","oi_age_s","funding_rate","index_price","sample_count","signal_ready","gaps","trades_observed")}
             result["observed_drawdown_pct"]=snap.get("observed_drawdown_pct")
-        if lane==R19_LANE:
+        if lane in (R19_LANE,R23_LANE):
             result["fee_model"]="0.059% per side; modeled causal funding; missing funding unknown"
-            result["stats_note"]="Frozen R19: full displayed L2 depth, 250ms latency, no fixed SL/TP. Warm-up is separate from feed health. No actual fills or liquidation model."
+            result["stats_note"]=("Frozen R23" if lane==R23_LANE else "Frozen R19")+": full displayed L2 depth, 250ms latency, no fixed SL/TP. Warm-up is separate from feed health. No actual fills or liquidation model."
             result["flow_metrics"]=_clean(heart.get("flow_metrics"))
             result["r19_daily"]=_rows(conn,"SELECT date(closed_at_utc,'+330 minutes') AS day,COUNT(*) AS trades,CASE WHEN COUNT(net_pnl_usd)=COUNT(*) THEN SUM(net_pnl_usd) END AS net,SUM(json_extract(trade_json,'$.gross_pnl_usd')) AS gross,SUM(commissions_usd+gst_usd) AS fees,CASE WHEN COUNT(json_extract(trade_json,'$.modeled_funding_usd'))=COUNT(*) THEN SUM(json_extract(trade_json,'$.modeled_funding_usd')) END AS funding FROM paper_trades GROUP BY day ORDER BY day DESC LIMIT 90")
             if stats.get("unknown_net_trades"):
@@ -711,7 +714,7 @@ def v3_performance(lane:str):
             baseline=stats.get("starting_balance_usd")
         result=performance_series(records,baseline=baseline,
                                   exchange=target.mode=="futures_order")
-        if target in (OI_LANE,R19_LANE) or target in LEAD_LANES:result["funding_included"]=True;result["funding_mode"]="modeled_public_proxy"
+        if target in (OI_LANE,R19_LANE,R23_LANE) or target in LEAD_LANES:result["funding_included"]=True;result["funding_mode"]="modeled_public_proxy"
         return result
     except (ValueError,TypeError,KeyError,sqlite3.Error) as exc:
         raise HTTPException(409,"Performance history is incomplete or invalid ("+

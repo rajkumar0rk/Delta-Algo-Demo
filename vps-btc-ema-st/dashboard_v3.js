@@ -116,7 +116,10 @@ function v3LogicPanel(){
  const left=v3Tag(grid,"div"),right=v3Tag(grid,"div");
  v3Tag(left,"h4","Entry conditions / profile");
  v3Tag(right,"h4","Exit and current journal");
- if(s.profile==="BTC-FLOW-REVERSAL-R19-FROZEN"){
+ if(s.profile==="BTC-FLOW-REVERSAL-R23-FROZEN"){
+  v3Tag(left,"p","Frozen R19 reversal with a causal middle-third volatility filter. Mean RV of the preceding twelve 5m windows, scheduled 5m observations, trailing 24h rank, at least 144 prior observations.");
+  v3Tag(right,"p","Independent $100 wallet, 1 lot, 1× isolated. Every eligible base signal consumes the 3615s cooldown, even if rejected. 60-minute hold, 250ms depth-based execution, no SL/TP. Gap recovery and missing funding explicitly tracked.");
+ }else if(s.profile==="BTC-FLOW-REVERSAL-R19-FROZEN"){
   v3Tag(left,"p","261 verified 15s samples; 10–14 dominant signed-volume buckets out of 20; net flow aligned with price impact ≥ historical nearest-rank P80. Enter opposite flow, spread ≤0.02%.");
   v3Tag(right,"p","60-minute hold, 250ms modeled latency, 3615s accepted-signal cooldown. No SL/TP/trailing. Gaps cancel entries and trigger recovery exits. Funding unknown when evidence missing.");
  }else if(s.profile==="BTC-OI-EXPANSION-R6-FROZEN"){

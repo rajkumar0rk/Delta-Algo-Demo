@@ -27,6 +27,8 @@ if subprocess.run(["systemctl","--user","is-active","--quiet","delta-algo-demo-b
     expected.update(("BTC-LEAD-LAG-1M","BTC-LEAD-LAG-L1"))
 if subprocess.run(["systemctl","--user","is-enabled","--quiet","delta-algo-demo-BTC-FLOW-REVERSAL-R19-FROZEN.service"]).returncode==0:
     expected.add("BTC-FLOW-REVERSAL-R19-FROZEN")
+if subprocess.run(["systemctl","--user","is-enabled","--quiet","delta-algo-demo-BTC-FLOW-REVERSAL-R23-FROZEN.service"]).returncode==0:
+    expected.add("BTC-FLOW-REVERSAL-R23-FROZEN")
 if not isinstance(lanes,list) or {l.get("id") for l in lanes}!=expected:
     raise SystemExit("HEALTH_WATCH_FAILURE=unexpected_strategy_count")
 observed=datetime.fromisoformat(str(data["fetched_at_utc"]).replace("Z","+00:00"))
