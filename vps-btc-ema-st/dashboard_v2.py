@@ -15,6 +15,7 @@ import os
 import sqlite3
 import subprocess
 import time
+from threading import Lock
 
 from dotenv import dotenv_values
 from fastapi import FastAPI,HTTPException,Query
@@ -22,8 +23,8 @@ from fastapi.responses import HTMLResponse,FileResponse,Response
 from exchange_trades import reconstruct_completed_round_trips
 from dashboard_v3_data import read_completed_trades,filtered_trades,performance_series
 from operational_assurance import lane_assurance,order_timeline,readiness_summary
-from dashboard_lead_lag import open_lane as lead_lag_db,IDS as LEAD_IDS
-from dashboard_eth_lead_lag import open_lane as eth_lead_lag_db,IDS as ETH_LEAD_IDS
+from dashboard_lead_lag import open_lane as lead_lag_db,IDS as LEAD_IDS,health as btc_lead_health
+from dashboard_eth_lead_lag import open_lane as eth_lead_lag_db,IDS as ETH_LEAD_IDS,health as eth_lead_health
 
 APP_DIR=Path(__file__).resolve().parent
 STATE_ROOT=(APP_DIR/"state").resolve()/"demo"
@@ -151,12 +152,22 @@ def _clean(v,depth=0):
 def _only(data,allowed):
     return {k:_clean(v) for k,v in data.items() if k in allowed} if isinstance(data,dict) else None
 
-def _readonly_db(directory):
+def _readonly_db(directory,lead_snapshots=None):
     """Strict SQLite read-only URI: dashboard MUST NOT create/modify a journal."""
-    if directory.name in LEAD_IDS:
-        return lead_lag_db(STATE_ROOT.parent.parent/"lead-lag/state/lead_lag.sqlite3",directory.name)
-    if directory.name in ETH_LEAD_IDS:
-        return eth_lead_lag_db(STATE_ROOT/"eth-lead-lag/lead_lag.sqlite3",directory.name)
+    if directory.name in LEAD_IDS or directory.name in ETH_LEAD_IDS:
+        eth=directory.name in ETH_LEAD_IDS
+        adapter=eth_lead_lag_db if eth else lead_lag_db
+        path=STATE_ROOT/"eth-lead-lag/lead_lag.sqlite3" if eth else STATE_ROOT.parent.parent/"lead-lag/state/lead_lag.sqlite3"
+        if lead_snapshots is None:return adapter(path,directory.name)
+        asset="ETH" if eth else "BTC"
+        if not path.is_file():return None
+        if asset not in lead_snapshots:
+            h=(eth_lead_health if eth else btc_lead_health)()
+            lead_snapshots[asset]=(h,time.time())
+        h,observed=lead_snapshots[asset]
+        # Reuse only within a single request. Original snapshot clock stays
+        # fixed; a slow journal cannot make its old health appear fresher.
+        return adapter(path,directory.name,h=h,now=observed)
     if directory.name in RSI_BY_STATE:
         return _rsi_readonly_db(directory)
     path=directory/"bot.sqlite3"
@@ -371,7 +382,7 @@ def _config(lane):
             return cleaned,directory,"wrong_futures_strategy"
     return cleaned,directory,None
 
-def _read_lane(lane,units,now):
+def _read_lane(lane,units,now,lead_snapshots=None):
     cfg,directory,config_error=_config(lane)
     service="delta-algo-demo-rsi14-version-c.service" if lane.id==RSI_LANE.id else ("delta-algo-demo-"+lane.id+".service" if lane in ETH_RSI_LANES+BTC_RSI_LANES+MICRO_LANES else "delta-algo-demo@"+lane.id+".service")
     if lane in ALL_LEAD_LANES:service="delta-algo-demo-"+lane.asset.lower()+"-lead-lag.service"
@@ -403,7 +414,7 @@ def _read_lane(lane,units,now):
         exchange_equity_usd=None,shared_equity=True if lane.mode=="futures_order" else False,
         last_event=None,alerts_recent=0,last_fill_synced_at=None,
         monthly=[],stats_note=None)
-    try:conn=_readonly_db(directory)
+    try:conn=_readonly_db(directory,lead_snapshots)
     except (sqlite3.Error,OSError,ValueError,KeyError,TypeError,OverflowError):
         result["state"]="journal_error"
         return result
@@ -569,7 +580,8 @@ def _read_lane(lane,units,now):
 def _dashboard():
     now=time.time()
     units=_systemd()
-    lanes=[_read_lane(l,units,now) for l in LANES]
+    lead_snapshots={}
+    lanes=[_read_lane(l,units,now,lead_snapshots) for l in LANES]
     service="delta-algo-demo-dashboard.service"
     dash=units.get(service)
     if dash is None:dash_state="unknown"
@@ -594,8 +606,25 @@ def _dashboard():
             "A running service with stale or missing heartbeats is NOT counted as healthy.",
         ])
 
+class SnapshotGate:
+    """Coalesce concurrent read-only requests, never reuse stale results."""
+    def __init__(self,ttl=1.0,clock=time.monotonic):
+        self.ttl=ttl;self.clock=clock;self.lock=Lock();self.started=None;self.value=None
+    def read(self,load):
+        with self.lock:
+            now=self.clock()
+            if self.started is not None and 0<=now-self.started<=self.ttl:
+                return self.value
+            self.value=None;self.started=None
+            value=load()
+            self.value=value;self.started=now
+            return value
+_dashboard_gate=SnapshotGate()
+
 @app.get("/api/dashboard")
 def dashboard():
+    if os.environ.get("DELTA_DASHBOARD_COALESCE")=="1":
+        return _dashboard_gate.read(_dashboard)
     return _dashboard()
 
 def _require_lane(lane):

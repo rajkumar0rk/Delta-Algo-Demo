@@ -350,8 +350,10 @@ function render(){
  if(view==="performance")renderPerformance();
  if(view==="health")renderHealth();
 }
+let refreshInFlight=false;
 async function refresh(){
- if(paused)return;
+ if(paused||refreshInFlight)return;
+ refreshInFlight=true;
  try{
   const response=await fetch("/api/dashboard",{cache:"no-store"});
   if(!response.ok)throw Error("Server returned "+response.status);
@@ -366,7 +368,7 @@ async function refresh(){
   $("error").classList.add("visible");
   $("error").textContent="Dashboard data unavailable: "+e.message+". Existing bots continue independently; do not infer they are offline.";
   $("last-updated").textContent="Refresh failed";
- }
+ }finally{refreshInFlight=false}
 }
 document.querySelectorAll("[data-nav]").forEach(e=>e.addEventListener("click",()=>setView(e.dataset.nav)));
 $("refresh-button").addEventListener("click",()=>{paused=false;$("pause-button").textContent="Ⅱ Pause";refresh();if(view==="ledger")loadHistory()});
@@ -376,5 +378,7 @@ $("ledger-kind").addEventListener("change",()=>{historyKind=$("ledger-kind").val
 $("ledger-prev").addEventListener("click",()=>{historyOffset=Math.max(0,historyOffset-PAGE_SIZE);loadHistory()});
 $("ledger-next").addEventListener("click",()=>{if(historyMore){historyOffset+=PAGE_SIZE;loadHistory()}});
 $("boot-warning").classList.remove("visible");
-refresh();setInterval(refresh,5000);
+refresh();
+setInterval(()=>{if(!document.hidden)refresh()},5000);
+document.addEventListener("visibilitychange",()=>{if(!document.hidden)refresh()});
 document.documentElement.dataset.dashboardJs="ready";
