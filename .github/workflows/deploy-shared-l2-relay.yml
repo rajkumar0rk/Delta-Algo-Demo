@@ -1,0 +1,73 @@
+name: Verify and deploy shared L2 relay for degraded paper lanes
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/deploy-shared-l2-relay.yml
+      - deploy/activate_shared_l2_relay.sh
+      - vps-btc-ema-st/shared_l2_relay.py
+      - vps-btc-ema-st/tests/test_shared_l2_relay.py
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps
+  cancel-in-progress: false
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -m pip install -r vps-btc-ema-st/requirements.txt
+          bash -n deploy/activate_shared_l2_relay.sh
+          python deploy/check_embedded_python.py deploy/activate_shared_l2_relay.sh
+          python deploy/check_embedded_python.py deploy/activate_shared_l2_relay.sh
+          python -m compileall -q vps-btc-ema-st
+          cd vps-btc-ema-st
+          MODE=demo TRADING_ENABLED=false DELTA_DEMO_API_KEY='' DELTA_DEMO_API_SECRET='' python -m pytest -q tests/
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify shared upstream, migrate only degraded paper L2 lanes
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for v in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS"; do
+              [[ -n "$v" ]] || { echo "::error::Oracle VPS connection secret missing"; exit 2; }
+          done
+          port="${VPS_PORT:-22}"
+          [[ "$port" =~ ^[0-9]+$ ]] || exit 2
+          KEY="$RUNNER_TEMP/delta_dash.key"
+          KNOWN="$RUNNER_TEMP/delta_dash.known"
+          umask 077
+          printf '%s\n' "$VPS_SSH_KEY" > "$KEY"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$KNOWN"
+          chmod 600 "$KEY" "$KNOWN"
+          trap 'rm -f "$KEY" "$KNOWN"' EXIT
+          HOST="$VPS_USER@$VPS_HOST"
+          OPTS=(-i "$KEY" -p "$port" -o StrictHostKeyChecking=yes
+                -o "UserKnownHostsFile=$KNOWN" -o IdentitiesOnly=yes
+                -o BatchMode=yes -o ConnectTimeout=15)
+          echo "Upload immutable shared L2 candidate without changing current bot release"
+          ssh "${OPTS[@]}" "$HOST" "mkdir -p \$HOME/delta-algo-demo/releases/$GITHUB_SHA"
+          RSYNC_SSH="ssh -i $KEY -p $port -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$KNOWN -o IdentitiesOnly=yes -o BatchMode=yes"
+          rsync -az -e "$RSYNC_SSH" \
+            --exclude='.git/' --exclude='.github/' --exclude='.venv/' \
+            --exclude='.env' --exclude='lane-env/' --exclude='state/' \
+            --exclude='__pycache__/' --exclude='.pytest_cache/' \
+            ./ "$HOST:delta-algo-demo/releases/$GITHUB_SHA/"
+          ssh "${OPTS[@]}" "$HOST" "bash \$HOME/delta-algo-demo/releases/$GITHUB_SHA/deploy/activate_eth_microstructure.sh '$GITHUB_SHA'"
