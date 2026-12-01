@@ -11,21 +11,21 @@ INDEX={"BTCUSD":".DEXBTUSD","ETHUSD":".DEETHUSD"}
 CHANNELS=[dict(name=k,symbols=list(SYMBOLS)) for k in ("ob_updates","trades","funding_rate")]+[dict(name="spot_price",symbols=list(INDEX.values()))]
 MAX_QUEUE=1024
 MAX_AGE=2.
-def snapshot(book):
+def snapshot(book,ts=None):
     if book.seq is None:raise BadBook("uninitialized snapshot")
     return dict(type="ob_updates",sy=book.symbol,action="snapshot",seq=book.seq,
-                a=[[p,q] for p,q in book.asks.items()],b=[[p,q] for p,q in book.bids.items()],cs=book.checksum())
+                a=[[p,q] for p,q in book.asks.items()],b=[[p,q] for p,q in book.bids.items()],cs=book.checksum(),ts=ts)
 class Relay:
     def __init__(self):
         self.books={s:DeltaBook(s) for s in SYMBOLS};self.last={}
-        self.clients=set();self.connected=False;self.error=None;self.generation=0;self.gaps=0
+        self.book_ts={};self.clients=set();self.connected=False;self.error=None;self.generation=0;self.gaps=0
     def disconnect(self,client):
         _,q=client
         self.clients.discard(client)
         while not q.empty():q.get_nowait()
         q.put_nowait(None)
     def reset(self):
-        self.connected=False;self.books={s:DeltaBook(s) for s in SYMBOLS};self.last={}
+        self.connected=False;self.books={s:DeltaBook(s) for s in SYMBOLS};self.last={};self.book_ts={}
         for c in tuple(self.clients):self.disconnect(c)
     def accept(self,m,now):
         kind=m.get("type");sym=m.get("sy")
@@ -37,7 +37,7 @@ class Relay:
             if m.get("action")=="snapshot" and book.seq is not None:
                 for c in tuple(self.clients):
                     if c[0]==sym:self.disconnect(c)
-            book.update(m)
+            book.update(m);self.book_ts[sym]=m.get("ts")
         self.last[(sym,kind)]=now
         for c in tuple(self.clients):
             s,q=c
@@ -47,7 +47,7 @@ class Relay:
     def attach(self,symbol,now):
         if not self.connected or symbol not in SYMBOLS or now-self.last.get((symbol,"ob_updates"),0)>MAX_AGE:raise BadBook("book not fresh")
         q=asyncio.Queue(MAX_QUEUE);c=(symbol,q)
-        q.put_nowait((self.last[(symbol,"ob_updates")],snapshot(self.books[symbol])))
+        q.put_nowait((self.last[(symbol,"ob_updates")],snapshot(self.books[symbol],self.book_ts.get(symbol))))
         self.clients.add(c);return c
     def status(self,now):
         return dict(connected=self.connected,error=self.error,generation=self.generation,gaps=self.gaps,clients=len(self.clients),

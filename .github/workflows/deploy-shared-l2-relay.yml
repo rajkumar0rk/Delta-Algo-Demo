@@ -26,7 +26,6 @@ jobs:
           python -m pip install -r vps-btc-ema-st/requirements.txt
           bash -n deploy/activate_shared_l2_relay.sh
           python deploy/check_embedded_python.py deploy/activate_shared_l2_relay.sh
-          python deploy/check_embedded_python.py deploy/activate_shared_l2_relay.sh
           python -m compileall -q vps-btc-ema-st
           cd vps-btc-ema-st
           MODE=demo TRADING_ENABLED=false DELTA_DEMO_API_KEY='' DELTA_DEMO_API_SECRET='' python -m pytest -q tests/
@@ -70,4 +69,4 @@ jobs:
             --exclude='.env' --exclude='lane-env/' --exclude='state/' \
             --exclude='__pycache__/' --exclude='.pytest_cache/' \
             ./ "$HOST:delta-algo-demo/releases/$GITHUB_SHA/"
-          ssh "${OPTS[@]}" "$HOST" "bash \$HOME/delta-algo-demo/releases/$GITHUB_SHA/deploy/activate_eth_microstructure.sh '$GITHUB_SHA'"
+          ssh "${OPTS[@]}" "$HOST" "bash \$HOME/delta-algo-demo/releases/$GITHUB_SHA/deploy/activate_shared_l2_relay.sh '$GITHUB_SHA'"
