@@ -31,7 +31,8 @@ jobs:
           bash -n deploy/activate_oi_expansion.sh
           bash -n deploy/activate_btc_rsi_d.sh
           bash -n deploy/activate_eth_rsi_d.sh
-          for script in deploy/activate_shared_l2_relay.sh deploy/activate_r6_timing.sh deploy/activate_rsi_ingress.sh deploy/deploy_pending_fixes.sh;do
+          bash -n deploy/deploy_pending_fixes.sh
+          for script in deploy/activate_shared_l2_relay.sh deploy/activate_r6_timing.sh deploy/activate_rsi_ingress.sh;do
             bash -n "$script"
             python deploy/check_embedded_python.py "$script"
           done
