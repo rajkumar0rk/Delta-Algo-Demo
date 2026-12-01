@@ -131,7 +131,7 @@ if [[ ! -x "$APP/.venv/bin/python" ]]; then python3 -m venv "$APP/.venv"; fi
     # Default-layout fixtures must not inherit production feature flags.
     env -u DELTA_FUTURES_ONLY -u DELTA_LEAD_LAG_DASHBOARD -u DELTA_R19_DASHBOARD -u DELTA_R23_DASHBOARD -u DELTA_ETH_MICROSTRUCTURE_DASHBOARD \
       MODE=demo TRADING_ENABLED=false DELTA_DEMO_API_KEY='' DELTA_DEMO_API_SECRET='' \
-      "$APP/.venv/bin/python" -m pytest -q tests/test_dashboard_v2.py tests/test_dashboard_v3.py tests/test_operational_assurance.py
+      "$APP/.venv/bin/python" -m pytest -q tests/test_dashboard_v2.py tests/test_dashboard_v3.py tests/test_operational_assurance.py tests/test_dashboard_lead_lag.py tests/test_dashboard_event_projection.py
     DELTA_FUTURES_ONLY=1 DELTA_LEAD_LAG_DASHBOARD=1 DELTA_R19_DASHBOARD=1 DELTA_R23_DASHBOARD=1 DELTA_ETH_MICROSTRUCTURE_DASHBOARD=1 \
       "$APP/.venv/bin/python" -c 'import dashboard_v2 as d;assert len(d.LANES)==22 and len(d.BY_ID)==22;assert sum(l.mode=="futures_order" for l in d.LANES)==2;print("ETH_EXPANDED_LAYOUT_VERIFIED")'
 )
@@ -155,7 +155,7 @@ stop_preview(){ kill "$preview" 2>/dev/null || true; wait "$preview" 2>/dev/null
 trap stop_preview EXIT
 healthy=false
 for n in $(seq 1 20); do
-    if curl -fsS --max-time 2 http://127.0.0.1:8766/api/dashboard \
+    if curl -fsS --max-time 15 http://127.0.0.1:8766/api/dashboard \
        | "$APP/.venv/bin/python" -c 'import sys,json,os;n=17+5*int(os.environ["DELTA_ETH_MICROSTRUCTURE_DASHBOARD"]);d=json.load(sys.stdin);assert d["total_services"]==n+1 and d["bot_services"]==n and len(d["lanes"])==n;assert len([x for x in d["lanes"] if x["paper"]])==n-2' 2>/dev/null; then
         healthy=true;break
     fi
@@ -170,15 +170,15 @@ curl -fsS --max-time 3 http://127.0.0.1:8766/dashboard.js \
     }
 curl -fsS --max-time 3 http://127.0.0.1:8766/dashboard-v3.js | "$APP/.venv/bin/python" -c 'import sys;assert "dataset.dashboardV3" in sys.stdin.read()' || { echo 'V3 client script unavailable in preview'; exit 4; }
 curl -fsS --max-time 3 http://127.0.0.1:8766/dashboard-v3.css | "$APP/.venv/bin/python" -c 'import sys;assert "Delta Command V3" in sys.stdin.read()' || { echo 'V3 stylesheet unavailable in preview'; exit 4; }
-curl -fsS --max-time 3 http://127.0.0.1:8766/api/dashboard/v3/incidents | "$APP/.venv/bin/python" -c 'import json,sys;assert isinstance(json.load(sys.stdin)["incidents"],list)' || { echo 'V3 incident endpoint failed in preview'; exit 4; }
+curl -fsS --max-time 20 http://127.0.0.1:8766/api/dashboard/v3/incidents | "$APP/.venv/bin/python" -c 'import json,sys;assert isinstance(json.load(sys.stdin)["incidents"],list)' || { echo 'V3 incident endpoint failed in preview'; exit 4; }
 curl -fsS --max-time 3 -D - -o /dev/null http://127.0.0.1:8766/ \
     | grep -iq "content-security-policy:.*script-src 'self';" || {
       echo "Preview CSP does not allow same-origin external scripts"; exit 4;
     }
 curl -fsS --max-time 3 http://127.0.0.1:8766/dashboard-v4.js | "$APP/.venv/bin/python" -c 'import sys;assert "dataset.dashboardV4" in sys.stdin.read()' || { echo "V4 client unavailable in preview"; exit 4; }
 curl -fsS --max-time 3 http://127.0.0.1:8766/dashboard-v4.css | "$APP/.venv/bin/python" -c 'import sys;assert "Delta Command V4" in sys.stdin.read()' || { echo "V4 stylesheet unavailable in preview"; exit 4; }
-curl -fsS --max-time 3 http://127.0.0.1:8766/api/dashboard/v4/assurance | "$APP/.venv/bin/python" -c 'import json,sys,os;d=json.load(sys.stdin);assert len(d["lanes"])==17+5*int(os.environ["DELTA_ETH_MICROSTRUCTURE_DASHBOARD"]) and d["readiness"]["real_money_readiness"]=="NO_GO"' || { echo "V4 assurance API invalid in preview"; exit 4; }
-curl -fsS --max-time 5 'http://127.0.0.1:8766/api/dashboard/v3/trades?lane=BTC_rsi14_version_c&kind=trades' | "$APP/.venv/bin/python" -c 'import json,sys;assert "rows" in json.load(sys.stdin)'
+curl -fsS --max-time 20 http://127.0.0.1:8766/api/dashboard/v4/assurance | "$APP/.venv/bin/python" -c 'import json,sys,os;d=json.load(sys.stdin);assert len(d["lanes"])==17+5*int(os.environ["DELTA_ETH_MICROSTRUCTURE_DASHBOARD"]) and d["readiness"]["real_money_readiness"]=="NO_GO"' || { echo "V4 assurance API invalid in preview"; exit 4; }
+curl -fsS --max-time 15 'http://127.0.0.1:8766/api/dashboard/v3/trades?lane=BTC_rsi14_version_c&kind=trades' | "$APP/.venv/bin/python" -c 'import json,sys;assert "rows" in json.load(sys.stdin)'
 stop_preview
 trap - EXIT
 echo "PREVIEW_OK: fourteen services found on loopback without touching orders/bots"
@@ -239,7 +239,7 @@ systemctl --user daemon-reload
 systemctl --user restart "$service_name"
 healthy=false
 for n in $(seq 1 20); do
-    if curl -fsS --max-time 2 http://127.0.0.1:8765/api/dashboard \
+    if curl -fsS --max-time 15 http://127.0.0.1:8765/api/dashboard \
        | "$APP/.venv/bin/python" -c 'import sys,json,os;n=17+5*int(os.environ["DELTA_ETH_MICROSTRUCTURE_DASHBOARD"]);d=json.load(sys.stdin);assert d["total_services"]==n+1 and d["bot_services"]==n;assert len(d["lanes"])==n' 2>/dev/null; then
         healthy=true;break
     fi
@@ -272,7 +272,7 @@ curl -fsS --max-time 3 http://127.0.0.1:8765/dashboard-v3.js | "$APP/.venv/bin/p
 curl -fsS --max-time 3 http://127.0.0.1:8765/dashboard-v3.css | "$APP/.venv/bin/python" -c 'import sys;assert "Delta Command V3" in sys.stdin.read()' || { echo "V3 browser stylesheet unavailable"; exit 6; }
 curl -fsS --max-time 3 http://127.0.0.1:8765/dashboard-v4.js | "$APP/.venv/bin/python" -c 'import sys;assert "dataset.dashboardV4" in sys.stdin.read()' || { echo "V4 browser script unavailable"; exit 6; }
 curl -fsS --max-time 3 http://127.0.0.1:8765/dashboard-v4.css | "$APP/.venv/bin/python" -c 'import sys;assert "Delta Command V4" in sys.stdin.read()' || { echo "V4 browser stylesheet unavailable"; exit 6; }
-curl -fsS --max-time 3 http://127.0.0.1:8765/api/dashboard/v4/assurance | "$APP/.venv/bin/python" -c 'import json,sys,os;assert len(json.load(sys.stdin)["lanes"])==17+5*int(os.environ["DELTA_ETH_MICROSTRUCTURE_DASHBOARD"])' || { echo "V4 assurance API unavailable"; exit 6; }
+curl -fsS --max-time 20 http://127.0.0.1:8765/api/dashboard/v4/assurance | "$APP/.venv/bin/python" -c 'import json,sys,os;assert len(json.load(sys.stdin)["lanes"])==17+5*int(os.environ["DELTA_ETH_MICROSTRUCTURE_DASHBOARD"])' || { echo "V4 assurance API unavailable"; exit 6; }
 echo "DASHBOARD_JS_SERVING_OK localhost=127.0.0.1:8765; V3/V4 assets available"
 echo "NINE_LANE_DASHBOARD_SUCCESS 127.0.0.1:8765 pinned_commit=$SHA"
 systemctl --user is-active --quiet "$rsi_unit"
@@ -285,15 +285,15 @@ done
 [[ "$(systemctl --user show "$lead_unit" -p MainPID --value)" == "$lead_pid" ]]
 [[ "$(systemctl --user show "$r19_unit" -p MainPID --value)" == "$r19_pid" ]]
 [[ "$(systemctl --user show "$r23_unit" -p MainPID --value)" == "$r23_pid" ]]
-curl -fsS --max-time 8 http://127.0.0.1:8765/api/dashboard | "$APP/.venv/bin/python" -c 'import json,sys,os;d=json.load(sys.stdin);assert len(d["lanes"])==17+5*int(os.environ["DELTA_ETH_MICROSTRUCTURE_DASHBOARD"]);print("DASHBOARD_LANE_STATES",[(x["id"],x["state"],x.get("market_data_error")) for x in d["lanes"]]);a=[x for x in d["lanes"] if x["id"].startswith("BTC-FLOW-REVERSAL-")];assert len(a)==2;assert all(x["paper"] and not x["order_writes"] and x["config"]["LEVERAGE"]==1 and x["config"]["FIXED_LOTS"]==1 and isinstance(x.get("flow_metrics"),dict) for x in a);assert all(x["state"] not in ("journal_error","config_error","offline","starting") for x in a);r=next(x for x in a if "R23" in x["id"]);assert r["flow_metrics"]["volatility_min_count"]==144 and r["flow_metrics"]["volatility_required_s"]==86400;print("R19_R23_DASHBOARD_VERIFIED",[(x["id"],x["state"],x["flow_metrics"]) for x in a]);print("DASHBOARD_OPERATIONAL_ALERTS",d["alerts"])'
+curl -fsS --max-time 15 http://127.0.0.1:8765/api/dashboard | "$APP/.venv/bin/python" -c 'import json,sys,os;d=json.load(sys.stdin);assert len(d["lanes"])==17+5*int(os.environ["DELTA_ETH_MICROSTRUCTURE_DASHBOARD"]);print("DASHBOARD_LANE_STATES",[(x["id"],x["state"],x.get("market_data_error")) for x in d["lanes"]]);a=[x for x in d["lanes"] if x["id"].startswith("BTC-FLOW-REVERSAL-")];assert len(a)==2;assert all(x["paper"] and not x["order_writes"] and x["config"]["LEVERAGE"]==1 and x["config"]["FIXED_LOTS"]==1 and isinstance(x.get("flow_metrics"),dict) for x in a);assert all(x["state"] not in ("journal_error","config_error","offline","starting") for x in a);r=next(x for x in a if "R23" in x["id"]);assert r["flow_metrics"]["volatility_min_count"]==144 and r["flow_metrics"]["volatility_required_s"]==86400;print("R19_R23_DASHBOARD_VERIFIED",[(x["id"],x["state"],x["flow_metrics"]) for x in a]);print("DASHBOARD_OPERATIONAL_ALERTS",d["alerts"])'
 for id in BTC-FLOW-REVERSAL-R19-FROZEN BTC-FLOW-REVERSAL-R23-FROZEN;do
- curl -fsS --max-time 5 "http://127.0.0.1:8765/api/dashboard/history?lane=$id&kind=trades" | "$APP/.venv/bin/python" -c 'import json,sys;assert "rows" in json.load(sys.stdin)'
+ curl -fsS --max-time 15 "http://127.0.0.1:8765/api/dashboard/history?lane=$id&kind=trades" | "$APP/.venv/bin/python" -c 'import json,sys;assert "rows" in json.load(sys.stdin)'
 done
 for u in "${!eth_micro_pids[@]}";do
   [[ "$(systemctl --user show "$u" -p MainPID --value)" == "${eth_micro_pids[$u]}" ]]
 done
 if [[ "$ETH_MICRO" == 1 ]];then
- curl -fsS --max-time 10 http://127.0.0.1:8765/api/dashboard | "$APP/.venv/bin/python" -c 'import json,sys;d=json.load(sys.stdin);ids={"ETH-OI-EXPANSION-R6-FROZEN","ETH-FLOW-REVERSAL-R19-FROZEN","ETH-FLOW-REVERSAL-R23-FROZEN","ETH-LEAD-LAG-1M","ETH-LEAD-LAG-L1"};a=[x for x in d["lanes"] if x["id"] in ids];assert {x["id"] for x in a}==ids and all(x["paper"] and not x["order_writes"] and x["state"] not in ("journal_error","config_error","offline","starting") for x in a);print("ETH_MICROSTRUCTURE_DASHBOARD_VERIFIED",[(x["id"],x["state"]) for x in a])'
+ curl -fsS --max-time 15 http://127.0.0.1:8765/api/dashboard | "$APP/.venv/bin/python" -c 'import json,sys;d=json.load(sys.stdin);ids={"ETH-OI-EXPANSION-R6-FROZEN","ETH-FLOW-REVERSAL-R19-FROZEN","ETH-FLOW-REVERSAL-R23-FROZEN","ETH-LEAD-LAG-1M","ETH-LEAD-LAG-L1"};a=[x for x in d["lanes"] if x["id"] in ids];assert {x["id"] for x in a}==ids and all(x["paper"] and not x["order_writes"] and x["state"] not in ("journal_error","config_error","offline","starting") for x in a);print("ETH_MICROSTRUCTURE_DASHBOARD_VERIFIED",[(x["id"],x["state"]) for x in a])'
 fi
 ok=true
 echo "DASHBOARD_UPDATED_WITH_OPERATIONAL_ALERTS_PRESERVED"

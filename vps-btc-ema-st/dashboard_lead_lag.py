@@ -28,18 +28,26 @@ def open_lane(path,id,h=None,now=None):
         cfg,s=json.loads(row["config"]),json.loads(row["state"])
         if cfg!={"capital":100.,"leverage":10.,"qty":.005,"contracts":5}:raise ValueError("config mismatch")
         conn.execute("CREATE TEMP TABLE kv(key TEXT PRIMARY KEY,value TEXT)")
-        conn.execute("CREATE TEMP TABLE events(id INTEGER PRIMARY KEY,time_utc TEXT,level TEXT,kind TEXT,data_json TEXT)")
+        # Project events lazily instead of copying every event into a temp
+        # table on each request. Exact timestamps and classifications retained.
+        # id is constrained by the fixed IDS tuple above.
+        conn.create_function("event_stamp",1,stamp,deterministic=True)
+        conn.execute("""CREATE TEMP VIEW events AS
+            SELECT id,event_stamp(at) AS time_utc,
+            CASE WHEN kind IN ('entry_unfilled','modeled_margin_breach','pre_liquidation_requested')
+                 OR (kind='modeled_funding' AND json_extract(payload,'$.amount') IS NULL)
+                 THEN 'WARN' ELSE 'INFO' END AS level,
+            CASE kind WHEN 'modeled_entry' THEN 'paper_futures_entry'
+                 WHEN 'modeled_trade_closed' THEN 'paper_futures_exit' ELSE kind END AS kind,
+            payload AS data_json
+            FROM main.events WHERE lane='"""+id+"'")
         conn.execute("CREATE TEMP TABLE paper_trades(id INTEGER PRIMARY KEY,closed_at_utc TEXT,net_pnl_usd REAL,commissions_usd REAL,gst_usd REAL,trade_json TEXT)")
         conn.execute("CREATE TEMP TABLE intents(client_id TEXT,action TEXT,status TEXT,created_at INTEGER)")
-        rows=conn.execute("SELECT id,at,kind,payload FROM main.events WHERE lane=? ORDER BY id LIMIT 100001",(id,)).fetchall()
-        if len(rows)>100000:raise ValueError("history bound")
+        n_events=conn.execute("SELECT COUNT(*) FROM main.events WHERE lane=?",(id,)).fetchone()[0]
+        if n_events>100000:raise ValueError("history bound")
         nets=[];unknown=0
-        for row in rows:
-            e=json.loads(row["payload"]);kind=row["kind"];at=stamp(row["at"])
-            mapped={"modeled_entry":"paper_futures_entry","modeled_trade_closed":"paper_futures_exit"}.get(kind,kind)
-            level="WARN" if kind in ("entry_unfilled","modeled_margin_breach","pre_liquidation_requested") or (kind=="modeled_funding" and e.get("amount") is None) else "INFO"
-            conn.execute("INSERT INTO temp.events VALUES(?,?,?,?,?)",(row["id"],at,level,mapped,row["payload"]))
-            if kind!="modeled_trade_closed":continue
+        for row in conn.execute("SELECT id,at,payload FROM main.events WHERE lane=? AND kind='modeled_trade_closed' ORDER BY id",(id,)):
+            e=json.loads(row["payload"]);at=stamp(row["at"])
             net=e.get("net_usd");fees=e["entry_fee_usd"]+e["exit_fee_usd"]
             if net is None:unknown+=1
             elif not number(net):raise ValueError("invalid net")
