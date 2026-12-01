@@ -1,0 +1,63 @@
+name: Read-only R6 trade journal for excursion analysis
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/audit-r6-trade-excursions.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit-diagnosis:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read R6 paper trade journal without mutations
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          for v in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS";do
+            [[ -n "$v" ]] || exit 2
+          done
+          key="$RUNNER_TEMP/inspect_eth_key";known="$RUNNER_TEMP/inspect_eth_hosts"
+          printf '%s\n' "$VPS_SSH_KEY" > "$key";printf '%s\n' "$VPS_KNOWN_HOSTS" > "$known"
+          chmod 600 "$key" "$known"
+          trap 'rm -f "$key" "$known"' EXIT
+          ssh -i "$key" -p "${VPS_PORT:-22}" -o StrictHostKeyChecking=yes \
+            -o "UserKnownHostsFile=$known" -o IdentitiesOnly=yes \
+            -o BatchMode=yes -o ConnectTimeout=15 \
+            "$VPS_USER@$VPS_HOST" 'bash -s' <<'REMOTE'
+          set -Eeuo pipefail
+          ROOT="$HOME/delta-algo-demo"
+          APP="$ROOT/current/vps-btc-ema-st"
+          export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          python3 - "$ROOT" <<'PY'
+          import json,sys,sqlite3,time,base64
+          from pathlib import Path
+          from collections import Counter
+          root=Path(sys.argv[1]);p=root/"shared/state/demo/BTC-OI-EXPANSION-R6-FROZEN/version_c.sqlite3"
+          fields=("entry_at","exit_at","side","entry","exit","stop","target","reason","net_pnl_usd","gross_pnl_usd","entry_fee_gst_usd","exit_fee_gst_usd","modeled_funding_usd","gap","funding_estimated_missing")
+          with sqlite3.connect(p.as_uri()+"?mode=ro",uri=True,timeout=3) as db:
+              db.execute("BEGIN")
+              st=json.loads(db.execute("select payload from state where id=1").fetchone()[0])
+              rows=[]
+              for eid,observed,raw in db.execute("select id,observed_at,payload from events where kind='trade_closed' order by id"):
+                  e=json.loads(raw);rows.append(dict(id=eid,**{k:e.get(k) for k in fields}))
+              a=st["paper_account"];pos=st.get("position")
+              summary=dict(asof=time.time(),trades=len(rows),account_trade_count=a["trades"],net=sum(x["net_pnl_usd"] for x in rows),wins=sum(x["net_pnl_usd"]>0 for x in rows),losses=sum(x["net_pnl_usd"]<0 for x in rows),by_reason=dict(Counter(x["reason"] for x in rows)),position_open=bool(pos))
+              print("R6_JOURNAL_SUMMARY",json.dumps(summary),flush=True)
+              for x in rows:
+                  print("R6_PAPER_TRADE",base64.b64encode(json.dumps(x,separators=(",",":")).encode()).decode(),flush=True)
+              if pos:
+                  print("R6_PAPER_OPEN",base64.b64encode(json.dumps({k:pos.get(k) for k in fields},separators=(",",":")).encode()).decode(),flush=True)
+          PY
+          REMOTE
