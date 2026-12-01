@@ -1,0 +1,148 @@
+name: Read-only active strategy execution and latency audit
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/audit-active-strategy-execution.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit-diagnosis:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Inspect all active strategies without restarting or placing orders
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          for v in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS";do
+            [[ -n "$v" ]] || exit 2
+          done
+          key="$RUNNER_TEMP/inspect_eth_key";known="$RUNNER_TEMP/inspect_eth_hosts"
+          printf '%s\n' "$VPS_SSH_KEY" > "$key";printf '%s\n' "$VPS_KNOWN_HOSTS" > "$known"
+          chmod 600 "$key" "$known"
+          trap 'rm -f "$key" "$known"' EXIT
+          ssh -i "$key" -p "${VPS_PORT:-22}" -o StrictHostKeyChecking=yes \
+            -o "UserKnownHostsFile=$known" -o IdentitiesOnly=yes \
+            -o BatchMode=yes -o ConnectTimeout=15 \
+            "$VPS_USER@$VPS_HOST" 'bash -s' <<'REMOTE'
+          set -Eeuo pipefail
+          ROOT="$HOME/delta-algo-demo"
+          APP="$ROOT/current/vps-btc-ema-st"
+          export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          python3 - "$ROOT" <<'PY'
+          import json,sys,time,sqlite3,subprocess,hashlib,statistics,urllib.request,os,math
+          from pathlib import Path
+          root=Path(sys.argv[1]);base=root/"shared/state/demo";now=time.time()
+          def emit(tag,*args):print(tag,*args,flush=True)
+          def select(d,keys):return {k:d.get(k) for k in keys if k in d}
+          def get(port):
+              with urllib.request.urlopen(f"http://127.0.0.1:{port}/health",timeout=8) as r:return json.load(r)
+          def unit(name):
+              data=subprocess.check_output(["systemctl","--user","show",name,"-p","MainPID","-p","ActiveState","-p","NRestarts","-p","WorkingDirectory"],text=True)
+              return dict(x.split("=",1) for x in data.splitlines() if "=" in x)
+          def runtime(name,files):
+              u=unit(name);cwd=Path(u["WorkingDirectory"]);pid=int(u["MainPID"])
+              hashes={}
+              if pid and cwd.is_dir():
+                  for f in files:
+                      p=cwd/f
+                      if p.is_file():
+                          b=p.read_bytes();hashes[f]=hashlib.sha1(("blob "+str(len(b))).encode()+bytes([0])+b).hexdigest()
+              emit("STRATEGY_RUNTIME",name,select(u,("MainPID","ActiveState","NRestarts","WorkingDirectory")),hashes)
+              return u
+          def db(path):
+              c=sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=3);c.execute("PRAGMA query_only=ON");return c
+          def stats(v):
+              v=[x for x in v if math.isfinite(x)]
+              return dict(n=len(v),median_ms=round(statistics.median(v),2),max_ms=round(max(v),2),min_ms=round(min(v),2)) if v else dict(n=0)
+          for asset in ("BTC","ETH"):
+              for suffix in ("futures","futures_paper15m"):
+                  name=asset+"_"+suffix;u="delta-algo-demo@"+name+".service"
+                  try:
+                      runtime(u,("bot.py","signals.py","execution_runtime.py","paper_bot.py","public_market.py"))
+                      path=base/(asset+"_futures_exchange" if suffix=="futures" else name)/"bot.sqlite3"
+                      with db(path) as c:
+                          values={k:json.loads(v) for k,v in c.execute("SELECT key,value FROM kv WHERE key IN ('heartbeat','active','pending','exit_pending','paper_position','halted','processed_bar','execution_ticker','ticker','native_exit_wait')")}
+                          h=values.get("heartbeat") or {};tick=values.get("execution_ticker") or {};quote=values.get("ticker") or {}
+                          audit=h.get("execution_audit") or {}
+                          emit("STRATEGY_EMA",name,dict(heartbeat_age_s=round(time.time()-h["now"],3) if isinstance(h.get("now"),(int,float)) else None,position=bool(values.get("active") or values.get("paper_position")),pending=bool(values.get("pending") or values.get("exit_pending")),halted=bool(values.get("halted")),processed_bar=values.get("processed_bar"),execution_age_s=round(time.time()-tick["ts"],3) if isinstance(tick.get("ts"),(int,float)) else None,signal_quote_age_s=round(time.time()-quote["ts"],3) if isinstance(quote.get("ts"),(int,float)) else None,native_exit_wait=bool(values.get("native_exit_wait")),**select(h,("market_data_status","execution_transport","entries_paused","mode","trading_enabled")),audit=select(audit,("status","failures","last_success_age_s","last_error"))))
+                          tables={r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                          if "intents" in tables:emit("STRATEGY_INTENTS",name,c.execute("SELECT status,count(*) FROM intents GROUP BY status").fetchall())
+                          if "events" in tables:
+                              cols={r[1] for r in c.execute("PRAGMA table_info(events)")}
+                              if "kind" in cols:
+                                  rows=c.execute("SELECT kind FROM events ORDER BY rowid DESC LIMIT 300").fetchall()
+                                  from collections import Counter
+                                  emit("STRATEGY_RECENT_EVENT_COUNTS",name,dict(Counter(r[0] for r in rows)))
+                  except Exception as e:emit("STRATEGY_AUDIT_ERROR",name,type(e).__name__,str(e)[:160])
+              for family in ("OI-EXPANSION-R6","FLOW-REVERSAL-R19","FLOW-REVERSAL-R23"):
+                  name=asset+"-"+family+"-FROZEN";prefix="eth_" if asset=="ETH" else ""
+                  try:
+                      runtime("delta-algo-demo-"+name+".service",tuple(prefix+x for x in ("oi_expansion.py","oi_expansion_runner.py","flow_reversal_r19.py","flow_reversal_r19_runner.py","flow_reversal_r23.py","flow_reversal_r23_runner.py"))+("oi_book.py","r6_execution_timing.py","rsi_version_c_runner.py"))
+                      with db(base/name/"version_c.sqlite3") as c:
+                          h=json.loads(c.execute("SELECT payload FROM heartbeat WHERE id=1").fetchone()[0]);s=json.loads(c.execute("SELECT payload FROM state WHERE id=1").fetchone()[0])
+                          emit("STRATEGY_L2",name,dict(heartbeat_age_s=round(time.time()-h["now"],3),position=bool(s.get("position")),pending=bool(s.get("pending")),gap_position=bool((s.get("position") or {}).get("gap")),**select(h,("market_data_status","book_verified","shared_l2_relay","signal_ready","sample_count","oi_age_s","oi_poll_interval_s","shared_oi_rest","max_journal_ms","max_queue_ms","max_upstream_age_ms","max_processing_queue_ms","max_book_age_ms","last_trade_at")),flow=select(h.get("flow_metrics") or {},("sample_count","signal_ready","gaps","remaining_hold_s","volatility_ready","volatility_history_count","volatility_elapsed_s","volatility_regime"))))
+                          p=s.get("position");req=None;exitreq=None;ent=[];ex=[];comm=[];holds=[];gaps=0;reasons={};closed=0
+                          rows=c.execute("SELECT observed_at,kind,payload FROM events ORDER BY id DESC LIMIT 3000").fetchall()
+                          for observed,kind,raw in reversed(rows):
+                              e=json.loads(raw)
+                              if kind=="market_data_gap":
+                                  req=exitreq=None
+                                  if observed>=now-86400:gaps+=1
+                              elif kind=="entry_requested":req=observed
+                              elif kind=="exit_requested":exitreq=observed
+                              elif kind=="entry":
+                                  t=e.get("entry_at")
+                                  if observed>=now-86400 and isinstance(t,(int,float)):
+                                      if req is not None:ent.append((t-req)*1000)
+                                      comm.append((observed-t)*1000)
+                                  req=None;exitreq=None
+                              elif kind=="trade_closed":
+                                  t=e.get("exit_at");start=e.get("entry_at")
+                                  if observed>=now-86400 and isinstance(t,(int,float)):
+                                      closed+=1;reason=e.get("reason","unknown");reasons[reason]=reasons.get(reason,0)+1
+                                      if exitreq is not None:ex.append((t-exitreq)*1000)
+                                      comm.append((observed-t)*1000)
+                                      if reason=="timeout" and isinstance(start,(int,float)):holds.append((t-start-(14400 if "R6" in name else 3600))*1000)
+                                  exitreq=None;req=None
+                          emit("STRATEGY_L2_TIMING",name,dict(closed_24h_in_bounded_scan=closed,gaps_24h_in_bounded_scan=gaps,reasons=reasons,entry_request_to_fill_approx=stats(ent),exit_request_to_fill_approx=stats(ex),event_persistence_approx=stats(comm),timeout_overrun=stats(holds),rows_scanned=len(rows),coverage_truncated=len(rows)==3000))
+                  except Exception as e:emit("STRATEGY_AUDIT_ERROR",name,type(e).__name__,str(e)[:160])
+              try:
+                  prefix="" if asset=="BTC" else "eth_"
+                  runtime("delta-algo-demo-"+asset.lower()+"-lead-lag.service",(prefix+"lead_lag.py",prefix+"lead_lag_service.py","paper_execution_ledger.py"))
+                  h=get(8774 if asset=="BTC" else 8775)
+                  emit("STRATEGY_LEAD",asset,select(h,("connected","errors","loop_age_s","market","binance_book_age_s","binance_kline_age_s","delta_trade_age_s","completed_pairs","funding_stream")),[(x.get("id"),bool(x.get("position")),x.get("closed"),x.get("missing_funding"),x.get("unfilled")) for x in h.get("lanes",[])])
+                  path=root/"shared/lead-lag/state/lead_lag.sqlite3" if asset=="BTC" else base/"eth-lead-lag/lead_lag.sqlite3"
+                  with db(path) as c:
+                      for lane, in c.execute("SELECT id FROM lanes"):
+                          events=c.execute("SELECT kind,payload FROM events WHERE lane=? AND at>=? ORDER BY id DESC LIMIT 1000",(lane,now-86400)).fetchall()
+                          delays=[];entry=[];reasons={};rejects={}
+                          for kind,raw in events:
+                              e=json.loads(raw)
+                              if kind=="modeled_trade_closed":
+                                  if isinstance(e.get("exit_delay_s"),(int,float)):delays.append(1000*e["exit_delay_s"])
+                                  reason=e.get("reason","unknown");reasons[reason]=reasons.get(reason,0)+1
+                              elif kind=="modeled_entry":
+                                  if isinstance(e.get("source_observed_at"),(int,float)) and isinstance(e.get("entry_at"),(int,float)):entry.append((e["entry_at"]-e["source_observed_at"])*1000)
+                              elif kind=="entry_unfilled":
+                                  reason=e.get("reason","unknown");rejects[reason]=rejects.get(reason,0)+1
+                          emit("STRATEGY_LEAD_TIMING",lane,dict(entry_observation_to_fill=stats(entry),exit_request_to_fill=stats(delays),reasons=reasons,rejected=rejects,rows_scanned=len(events),coverage_truncated=len(events)==1000))
+              except Exception as e:emit("STRATEGY_AUDIT_ERROR",asset+"-lead",type(e).__name__,str(e)[:160])
+          for port in (8770,8771,8776):
+              try:
+                  h=get(port);emit("STRATEGY_FEED_HEALTH",port,select(h,("connected","error","generation","gaps","clients","symbols","local_clients","ages")))
+              except Exception as e:emit("STRATEGY_FEED_ERROR",port,type(e).__name__)
+          emit("STRATEGY_AUDIT_COMPLETE","read_only", "no strategy changes or order actions")
+          PY
+          REMOTE
