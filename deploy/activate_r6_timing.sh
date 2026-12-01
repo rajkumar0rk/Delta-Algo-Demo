@@ -55,7 +55,8 @@ assert all(a and not any(c.isspace() or c in '"\\;%$' for c in a) for a in args)
 args[1]=new+"/oi_expansion_runner.py"
 (Path(new)/"execstart.txt").write_text(" ".join(args))
 PY
-# Verify ticker timestamp before any restart; no extra L2 socket probe.
+# Verify shared relay and ticker timestamp before any restart.
+curl -fsS --max-time 5 http://127.0.0.1:8776/health | "$PY" -c 'import json,sys;h=json.load(sys.stdin);s=h["symbols"]["BTCUSD"];assert h["connected"] and s["book_verified"] and all(s["ages"].get(k) is not None and s["ages"][k]<=v for k,v in (("ob_updates",2),("funding_rate",300),("spot_price",300)))'
 (cd "$target";DELTA_RESILIENT_PUBLIC_FEED=1 PYTHONPATH="$target:$old" "$PY" -c 'from oi_expansion_runner import poll_oi;print("R6_OI_TIMESTAMP_PREFLIGHT",poll_oi())')
 "$PY" - "$STATE/version_c.sqlite3" "$target/pre-migration.sqlite3" <<'PY'
 import sqlite3,sys
@@ -77,6 +78,7 @@ ExecStart=$(cat "$target/execstart.txt")
 Environment=PYTHONPATH=$target:$old
 Environment=DELTA_RESILIENT_PUBLIC_FEED=1
 Environment=DELTA_OI_POLL_SECONDS=600
+Environment=DELTA_SHARED_L2_URL=ws://127.0.0.1:8776/ws
 EOF
 chmod 644 "$drop.tmp";mv "$drop.tmp" "$drop"
 systemctl --user daemon-reload
@@ -90,7 +92,7 @@ from pathlib import Path
 with sqlite3.connect(Path(sys.argv[1]).as_uri()+"?mode=ro",uri=True,timeout=3) as db:
     h=json.loads(db.execute("select payload from heartbeat where id=1").fetchone()[0])
     assert h["now"]>=float(sys.argv[2]) and 0<=time.time()-h["now"]<=5
-    assert h.get("execution_timing_revision")==1 and h["book_verified"] and h["market_data_status"]=="healthy"
+    assert h.get("execution_timing_revision")==1 and h.get("shared_l2_relay") is True and h["book_verified"] and h["market_data_status"]=="healthy"
     assert h["oi_poll_interval_s"]==600 and h["trading_enabled"] is False
     print("R6_TIMING_RUNTIME_VERIFIED",{k:h.get(k) for k in ("max_local_queue_ms","max_exchange_book_age_ms","max_journal_ms","oi_age_s","signal_ready")},flush=True)
 PY

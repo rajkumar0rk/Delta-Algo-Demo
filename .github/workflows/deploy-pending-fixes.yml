@@ -1,0 +1,150 @@
+name: Deploy all pending guarded VPS fixes
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/deploy-pending-fixes.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps
+  cancel-in-progress: false
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Validate dashboard backend, frontend and all existing bots
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python -m pip install -r vps-btc-ema-st/requirements.txt
+          python -m compileall -q vps-btc-ema-st
+          bash -n deploy/install_nine_lane_dashboard.sh
+          bash -n deploy/activate_eth_rsi_variants.sh
+          bash -n deploy/activate_btc_rsi_ab.sh
+          bash -n deploy/activate_oi_expansion.sh
+          bash -n deploy/activate_btc_rsi_d.sh
+          bash -n deploy/activate_eth_rsi_d.sh
+          for script in deploy/activate_shared_l2_relay.sh deploy/activate_r6_timing.sh deploy/activate_rsi_ingress.sh deploy/deploy_pending_fixes.sh;do
+            bash -n "$script"
+            python deploy/check_embedded_python.py "$script"
+          done
+          node --check vps-btc-ema-st/dashboard_v2.js
+          node --check vps-btc-ema-st/dashboard_v3.js
+          node --check vps-btc-ema-st/dashboard_v4.js
+          python - <<'PY'
+          from pathlib import Path
+          html=Path('vps-btc-ema-st/dashboard_v2.html').read_text()
+          assert '<script src="/dashboard.js" defer></script>' in html
+          assert '<script src="/dashboard-v3.js" defer></script>' in html
+          assert '<link rel="stylesheet" href="/dashboard-v3.css">' in html
+          assert '<link rel="stylesheet" href="/dashboard-v4.css">' in html
+          assert '<script src="/dashboard-v4.js" defer></script>' in html
+          PY
+          cd vps-btc-ema-st
+          MODE=demo TRADING_ENABLED=false DELTA_DEMO_API_KEY='' DELTA_DEMO_API_SECRET='' python -m pytest -q tests/
+      - name: Verify real browser render and working sidebar before any VPS change
+        shell: bash
+        run: |
+          python -m pip install 'playwright>=1.50,<2'
+          python -m playwright install chromium
+          python vps-btc-ema-st/tests/browser_smoke_dashboard.py
+      - name: Read-only and no-trading-bot-disruption contract
+        shell: bash
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          api=Path('vps-btc-ema-st/dashboard_v2.py').read_text()
+          script=Path('deploy/install_nine_lane_dashboard.sh').read_text()
+          assert "mode=ro" in api and "PRAGMA query_only=ON" in api
+          assert "Delta(" not in api
+          assert "Delta(" not in Path("vps-btc-ema-st/dashboard_v3_data.py").read_text()
+          assert "requests." not in Path("vps-btc-ema-st/operational_assurance.py").read_text()
+          assert "Delta(" not in Path("vps-btc-ema-st/operational_assurance.py").read_text()
+          assert ".place_order(" not in api and ".cancel_order(" not in api
+          assert 'systemctl --user restart "$service_name"' in script
+          assert 'systemctl --user stop "delta-algo-demo@' not in script
+          assert 'systemctl --user restart "delta-algo-demo@' not in script
+          assert 'units_before' in script and 'old_current' in script
+          print('Dashboard-only upgrade; all 8 trading bot services protected')
+          PY
+  historical_parity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/checkout@v4
+        with:
+          repository: rajkumar0rk/BTC-Analysis
+          ref: ee7ee7a72b381c6dfecedb6ceb6cb50f9b340426
+          path: frozen-research
+          persist-credentials: false
+          sparse-checkout: |
+            scripts
+            src
+            data/delta_india/BTCUSD/1m
+            data/delta_india/BTCUSD/2024_verified_archive
+            data/delta_india/ETHUSD/1m
+      - name: Compare complete 2024 and 2025 Color trade ledgers to pinned research
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python -m pip install numpy==2.2.6 numba==0.61.2
+          cd frozen-research
+          test "$(git rev-parse HEAD)" = ee7ee7a72b381c6dfecedb6ceb6cb50f9b340426
+          PYTHONPATH="$PWD/src:$PWD/scripts" python ../vps-btc-ema-st/tests/replay_btc_rsi_d_reference.py
+          PYTHONPATH="$PWD/src:$PWD/scripts" python ../vps-btc-ema-st/tests/replay_eth_rsi_d_reference.py
+  deploy:
+    needs: [test, historical_parity]
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Deploy dashboard, shared L2, R6 and RSI sequentially
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for v in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS"; do
+              [[ -n "$v" ]] || { echo "::error::Oracle VPS connection secret missing"; exit 2; }
+          done
+          port="${VPS_PORT:-22}"
+          [[ "$port" =~ ^[0-9]+$ ]] || exit 2
+          KEY="$RUNNER_TEMP/delta_dash.key"
+          KNOWN="$RUNNER_TEMP/delta_dash.known"
+          umask 077
+          printf '%s\n' "$VPS_SSH_KEY" > "$KEY"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$KNOWN"
+          chmod 600 "$KEY" "$KNOWN"
+          trap 'rm -f "$KEY" "$KNOWN"' EXIT
+          HOST="$VPS_USER@$VPS_HOST"
+          OPTS=(-i "$KEY" -p "$port" -o StrictHostKeyChecking=yes
+                -o "UserKnownHostsFile=$KNOWN" -o IdentitiesOnly=yes
+                -o BatchMode=yes -o ConnectTimeout=15)
+          echo "Upload new immutable dashboard code without changing current bot release"
+          ssh "${OPTS[@]}" "$HOST" "mkdir -p \$HOME/delta-algo-demo/releases/$GITHUB_SHA"
+          RSYNC_SSH="ssh -i $KEY -p $port -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$KNOWN -o IdentitiesOnly=yes -o BatchMode=yes"
+          rsync -az --delete -e "$RSYNC_SSH" \
+            --exclude='.git/' --exclude='.github/' --exclude='.venv/' \
+            --exclude='.env' --exclude='lane-env/' --exclude='state/' \
+            --exclude='__pycache__/' --exclude='.pytest_cache/' \
+            ./ "$HOST:delta-algo-demo/releases/$GITHUB_SHA/"
+          echo "Start independent ETH RSI D paper service after replay parity; preserve all existing bots"
+          echo "Start independent dashboard preview and update ONLY dashboard systemd unit"
+          ssh "${OPTS[@]}" "$HOST" \
+            "bash \$HOME/delta-algo-demo/releases/$GITHUB_SHA/deploy/deploy_pending_fixes.sh '$GITHUB_SHA' "
+          echo "All guarded deployment stages completed successfully." >> "$GITHUB_STEP_SUMMARY"

@@ -1,12 +1,5 @@
 name: Verify and deploy shared L2 relay for degraded paper lanes
 on:
-  push:
-    branches: [main]
-    paths:
-      - .github/workflows/deploy-shared-l2-relay.yml
-      - deploy/activate_shared_l2_relay.sh
-      - vps-btc-ema-st/shared_l2_relay.py
-      - vps-btc-ema-st/tests/test_shared_l2_relay.py
   workflow_dispatch:
 permissions:
   contents: read

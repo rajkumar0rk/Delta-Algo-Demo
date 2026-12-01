@@ -19,9 +19,16 @@ cp "$SRC/shared_l2_relay.py" "$SRC/oi_book.py" "$STAGE/"
 (cd "$STAGE";PYTHONPATH="$DEPS" "$PY" -c 'import aiohttp,shared_l2_relay')
 relay=delta-algo-demo-shared-l2.service
 file="$units/$relay"
+committed=false
 if [[ -e "$file" ]];then
-  echo "L2_EXISTING_RELAY_UNIT_REQUIRES_EXPLICIT_REVIEW";exit 3
-fi
+  systemctl --user is-active --quiet "$relay"
+  live="$(systemctl --user show "$relay" -p WorkingDirectory --value)"
+  [[ "$live" == "$ROOT/shared/l2-relay/"* ]]
+  cmp -s "$live/shared_l2_relay.py" "$SRC/shared_l2_relay.py"
+  cmp -s "$live/oi_book.py" "$SRC/oi_book.py"
+  committed=true
+  echo "L2_REUSE_VERIFIED_RUNNING_RELAY"
+else
 cat > "$file.tmp" <<EOF
 [Unit]
 Description=Shared verified public Delta BTC and ETH L2 relay
@@ -42,7 +49,7 @@ WantedBy=default.target
 EOF
 chmod 644 "$file.tmp";mv "$file.tmp" "$file"
 systemctl --user daemon-reload
-committed=false
+fi
 cleanup(){
   if [[ "$committed" != true ]];then
     systemctl --user stop "$relay" || true
@@ -50,7 +57,7 @@ cleanup(){
   fi
 }
 trap cleanup EXIT
-systemctl --user start "$relay"
+if [[ "$committed" != true ]];then systemctl --user start "$relay";fi
 ready=false
 for n in $(seq 1 45);do
   if "$PY" - <<'PY'
@@ -93,8 +100,8 @@ declare -A before=()
 mapfile -t all < <(systemctl --user list-units --type=service --state=running --no-legend --plain 'delta-algo-demo*' | awk '{print $1}')
 for u in "${all[@]}";do before[$u]="$(systemctl --user show "$u" -p MainPID --value)";done
 declare -A changed=()
-migrated=0;skipped=0
-for id in BTC-FLOW-REVERSAL-R19-FROZEN ETH-OI-EXPANSION-R6-FROZEN ETH-FLOW-REVERSAL-R19-FROZEN ETH-FLOW-REVERSAL-R23-FROZEN;do
+migrated=0;skipped=0;failed=0
+for id in BTC-FLOW-REVERSAL-R19-FROZEN ETH-FLOW-REVERSAL-R19-FROZEN ETH-FLOW-REVERSAL-R23-FROZEN ETH-OI-EXPANSION-R6-FROZEN;do
  unit="delta-algo-demo-$id.service"
  state="$ROOT/shared/state/demo/$id"
  pid="$(systemctl --user show "$unit" -p MainPID --value)"
@@ -107,6 +114,18 @@ for id in BTC-FLOW-REVERSAL-R19-FROZEN ETH-OI-EXPANSION-R6-FROZEN ETH-FLOW-REVER
   ETH-FLOW-REVERSAL-*) runner=eth_flow_reversal_r19_runner.py;;
  esac
  candidate="${runner%_runner.py}_shared_l2_runner.py"
+ drop="$units/$unit.d/zz-shared-l2-relay.conf"
+ if [[ -f "$drop" ]];then
+  if "$PY" - "$state" <<'PY'
+import json,sqlite3,sys,time
+from pathlib import Path
+with sqlite3.connect((Path(sys.argv[1])/"version_c.sqlite3").as_uri()+"?mode=ro",uri=True,timeout=3) as db:
+    h=json.loads(db.execute("select payload from heartbeat where id=1").fetchone()[0])
+    assert h.get("shared_l2_relay") and h.get("book_verified") and h.get("market_data_status")=="healthy" and 0<=time.time()-h["now"]<=5
+PY
+  then echo "L2_ALREADY_VERIFIED=$id";migrated=$((migrated+1));continue
+  else echo "L2_MIGRATION_SKIP=$id existing_client_unhealthy";skipped=$((skipped+1));continue;fi
+ fi
  # Never replace an unknown pinned runtime version.
  if ! cmp -s "$old/$runner" "$SRC/$runner";then echo "L2_MIGRATION_SKIP=$id pinned_runner_differs";skipped=$((skipped+1));continue;fi
  eligible(){
@@ -118,7 +137,7 @@ with sqlite3.connect(p.as_uri()+"?mode=ro",uri=True,timeout=3) as db:
     h=json.loads(db.execute("select payload from heartbeat where id=1").fetchone()[0])
     s=json.loads(db.execute("select payload from state where id=1").fetchone()[0])
     assert h["paper"] and h["trading_enabled"] is False and s["profile"]==sys.argv[2]
-    assert h.get("market_data_status")=="degraded" and not h.get("book_verified")
+    # A flat lane may also migrate to reduce duplicate upstream sockets.
     p=s.get("position");pending=s.get("pending")
     # A gap-marked position already must exit on the next executable book
     # under the frozen engine. No synthetic price or manual closure.
@@ -142,6 +161,9 @@ args[1]=str(Path(new)/Path(args[1]).name)
 (Path(new)/"execstart.txt").write_text(" ".join(args))
 PY
  "$PY" -m compileall -q "$target"
+ if ! (cd "$target";PYTHONPATH="$target:$old" "$PY" -c "import websocket;import ${runner%.py}");then
+   echo "L2_MIGRATION_SKIP=$id import_failed";skipped=$((skipped+1));continue
+ fi
  # Keep a read-only SQLite backup and old unit config; never overwrite journal.
  "$PY" - "$state" "$target" <<'PY'
 import sqlite3,sys
@@ -160,7 +182,7 @@ PY
 WorkingDirectory=$target
 ExecStart=
 ExecStart=$(cat "$target/execstart.txt")
-Environment=PYTHONPATH=$old
+Environment=PYTHONPATH=$target:$old
 Environment=DELTA_SHARED_L2_URL=ws://127.0.0.1:8776/ws
 EOF
  chmod 644 "$drop.tmp";mv "$drop.tmp" "$drop"
@@ -190,7 +212,7 @@ PY
    rm -f "$drop";systemctl --user daemon-reload
    systemctl --user start "$unit"
    echo "L2_MIGRATION_ROLLBACK=$id"
-   exit 5
+   failed=$((failed+1));continue
  fi
  migrated=$((migrated+1))
 done
@@ -198,5 +220,5 @@ for u in "${all[@]}";do
  [[ "${changed[$u]:-0}" == 1 ]] && continue
  [[ "$(systemctl --user show "$u" -p MainPID --value)" == "${before[$u]}" ]] || { echo "L2_OTHER_PID_CHANGED=$u";exit 8; }
 done
-echo "L2_MIGRATION_COMPLETE migrated=$migrated skipped=$skipped"
+echo "L2_MIGRATION_COMPLETE migrated=$migrated skipped=$skipped failed=$failed"
 [[ "$migrated" == 4 ]] || { echo "L2_MIGRATION_PARTIAL=review_skipped_lanes";exit 6; }

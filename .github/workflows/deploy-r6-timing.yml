@@ -1,12 +1,5 @@
 name: Deploy isolated BTC R6 timing repair
 on:
-  push:
-    branches: [main]
-    paths:
-      - .github/workflows/deploy-r6-timing.yml
-      - deploy/activate_r6_timing.sh
-      - vps-btc-ema-st/r6_execution_timing.py
-      - vps-btc-ema-st/oi_expansion_shared_l2_runner.py
   workflow_dispatch:
 permissions:
   contents: read

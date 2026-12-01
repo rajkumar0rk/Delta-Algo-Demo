@@ -225,7 +225,10 @@ def test_dashboard_script_is_same_origin_with_no_cached_inline_code():
     # Regression: prior missing => in this helper broke ALL controls at import.
     assert 'const percent=n=>n===' in source
     assert 'const percent=n===null' not in source
-    assert 'refresh();setInterval(refresh,5000)' in source
+    assert 'setInterval(()=>{if(!document.hidden)refresh()},5000)' in source
+    assert 'if(paused||refreshInFlight)return;' in source
+    assert 'finally{refreshInFlight=false}' in source
+    assert 'document.addEventListener("visibilitychange"' in source
     assert 'fetch("/api/dashboard"' in source
 
 

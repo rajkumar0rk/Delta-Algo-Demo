@@ -81,6 +81,7 @@ def _run_trades(engine,runner,symbol,websocket,reorder_factory):
             last_trade=time.monotonic();runner.reorder=reorder_factory()
             ingress=TradeIngress(ws,websocket);ingress.start()
             while True:
+                before_take=time.time()
                 item=ingress.take()
                 now=time.time()
                 stats["ingress_peak"]=max(stats["ingress_peak"],ingress.peak)
@@ -103,7 +104,7 @@ def _run_trades(engine,runner,symbol,websocket,reorder_factory):
                 # Refresh the clock after any synchronous risk/journal work.
                 # Never replay an expired buffered trade or continue with an
                 # invalidated candle after a confirmed gap.
-                for price,at in runner.reorder.ready(time.time()):
+                for price,at in runner.reorder.ready(received if item is not None else before_take):
                     dispatch=time.time()
                     stats["max_dispatch_age_s"]=max(stats["max_dispatch_age_s"],round(dispatch-at,6))
                     if dispatch-at>5:raise TransportGap("reorder_dispatch_stale")
