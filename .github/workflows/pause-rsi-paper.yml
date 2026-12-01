@@ -1,0 +1,119 @@
+name: Temporarily disable eight RSI paper strategies
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/pause-rsi-paper.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps
+  cancel-in-progress: false
+jobs:
+  audit-diagnosis:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Disable only flat RSI paper lanes and verify unrelated services
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          for v in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS";do
+            [[ -n "$v" ]] || exit 2
+          done
+          key="$RUNNER_TEMP/inspect_eth_key";known="$RUNNER_TEMP/inspect_eth_hosts"
+          printf '%s\n' "$VPS_SSH_KEY" > "$key";printf '%s\n' "$VPS_KNOWN_HOSTS" > "$known"
+          chmod 600 "$key" "$known"
+          trap 'rm -f "$key" "$known"' EXIT
+          ssh -i "$key" -p "${VPS_PORT:-22}" -o StrictHostKeyChecking=yes \
+            -o "UserKnownHostsFile=$known" -o IdentitiesOnly=yes \
+            -o BatchMode=yes -o ConnectTimeout=15 \
+            "$VPS_USER@$VPS_HOST" 'bash -s' <<'REMOTE'
+          set -Eeuo pipefail
+          ROOT="$HOME/delta-algo-demo"
+          APP="$ROOT/current/vps-btc-ema-st"
+          export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          python3 - "$ROOT" <<'PY'
+          import json,os,sqlite3,subprocess,sys,time
+          from pathlib import Path
+          root=Path(sys.argv[1]);unitdir=Path.home()/".config/systemd/user"
+          ids=("BTC_rsi14_version_c_points","btc_rsi14_fixed_trailing","btc_rsi14_chandelier","btc_rsi14_swing_chandelier_d","eth_rsi14_fixed_trailing","eth_rsi14_chandelier","eth_rsi14_continuation","eth_rsi14_swing_chandelier_d")
+          units={id:("delta-algo-demo-rsi14-version-c.service" if id==ids[0] else "delta-algo-demo-"+id+".service") for id in ids}
+          def ctl(*args,check=True):
+              r=subprocess.run(["systemctl","--user",*args],text=True,capture_output=True,timeout=40)
+              if check and r.returncode:raise RuntimeError("systemctl "+args[0]+" failed: "+r.stderr[:300])
+              return r.stdout.strip()
+          def pids():
+              return {name:ctl("show",name,"-p","MainPID","--value") for name in (line.split()[0] for line in ctl("list-units","--type=service","--state=running","--no-legend","--plain","delta-algo-demo*").splitlines())}
+          def resources():
+              m={k:int(v.split()[0]) for k,v in (line.split(":",1) for line in Path("/proc/meminfo").read_text().splitlines()) if k in ("MemAvailable","SwapTotal","SwapFree")}
+              return dict(available_mib=round(m["MemAvailable"]/1024,1),swap_used_mib=round((m["SwapTotal"]-m["SwapFree"])/1024,1),load=os.getloadavg())
+          def state(id):
+              path=root/"shared/state/demo"/id/"version_c.sqlite3"
+              with sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=5) as c:
+                  s=json.loads(c.execute("SELECT payload FROM state WHERE id=1").fetchone()[0]);h=json.loads(c.execute("SELECT payload FROM heartbeat WHERE id=1").fetchone()[0])
+              assert h.get("trading_enabled") is False and isinstance(s.get("paper_account"),dict)
+              return s,h
+          def busy(s):return any(s.get(k) for k in ("position","pending_exit"))
+          def flag(s):return {k:bool(s.get(k)) for k in ("position","pending_entry","pending_exit","setup")}
+          def safe_write(path,content):
+              tmp=path.with_suffix(".tmp");tmp.write_text(content);tmp.chmod(0o600);tmp.replace(path)
+          before=pids();print("RSI_PAUSE_BEFORE",resources(),flush=True)
+          paused=[];blocked=[];failed=[]
+          for id,unit in units.items():
+              drop=unitdir/(unit+".d")/"zz-temporary-rsi-pause.conf"
+              try:
+                  s,h=state(id)
+                  print("RSI_PAUSE_STATE",id,flag(s),flush=True)
+                  active=ctl("is-active",unit,check=False)
+                  if busy(s):
+                      print("RSI_PAUSE_BLOCKED",id,"open_position_or_exit_pending",flush=True);blocked.append(id);continue
+                  if active not in ("active","inactive","failed"):
+                      raise RuntimeError("unexpected active state "+active)
+                  if active=="active" and not 0<=time.time()-h["now"]<=30:
+                      print("RSI_PAUSE_BLOCKED",id,"stale_heartbeat",flush=True);blocked.append(id);continue
+                  # Check effective service identity; never pause an order service.
+                  cwd=ctl("show",unit,"-p","WorkingDirectory","--value")
+                  assert cwd.startswith(str(root/"shared")+"/") and Path(cwd).is_dir()
+                  was_enabled=ctl("is-enabled",unit,check=False)
+                  if drop.exists():
+                      assert drop.read_text()=="[Unit]\nConditionPathExists=/dev/null/RSI_TEMPORARILY_PAUSED\n"
+                  else:
+                      drop.parent.mkdir(parents=True,exist_ok=True)
+                      safe_write(drop,"[Unit]\nConditionPathExists=/dev/null/RSI_TEMPORARILY_PAUSED\n")
+                  try:
+                      ctl("daemon-reload")
+                      ctl("stop",unit)
+                      s2,h2=state(id)
+                      if busy(s2):
+                          drop.unlink();ctl("daemon-reload")
+                          if active=="active":ctl("start",unit)
+                          blocked.append(id);print("RSI_PAUSE_BLOCKED",id,"position_changed_during_stop",flush=True);continue
+                      ctl("disable",unit)
+                      assert ctl("show",unit,"-p","MainPID","--value")=="0"
+                      assert ctl("is-active",unit,check=False)=="inactive"
+                      paused.append(id);print("RSI_PAUSED_VERIFIED",id,"journal_preserved",flush=True)
+                  except Exception:
+                      drop.unlink(missing_ok=True);ctl("daemon-reload",check=False)
+                      if was_enabled=="enabled":ctl("enable",unit,check=False)
+                      if active=="active":ctl("start",unit,check=False)
+                      raise
+              except Exception as exc:
+                  failed.append(id);print("RSI_PAUSE_ERROR",id,type(exc).__name__,str(exc)[:200],flush=True)
+          time.sleep(3)
+          after=pids();changed={u:(p,after.get(u)) for u,p in before.items() if u not in units.values() and after.get(u)!=p}
+          print("RSI_PAUSE_AFTER",resources(),flush=True)
+          print("RSI_PAUSE_RESULT",json.dumps(dict(paused=paused,blocked=blocked,failed=failed,unrelated_pid_changes=changed)),flush=True)
+          if failed or changed or blocked:sys.exit(3)
+          PY
+          REMOTE
