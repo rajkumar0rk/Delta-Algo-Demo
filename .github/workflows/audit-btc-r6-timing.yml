@@ -1,0 +1,91 @@
+name: Read-only BTC R6 execution timing audit
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/audit-btc-r6-timing.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit-diagnosis:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Inspect VPS resources and all ETH paper journals without mutations
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          for v in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS";do
+            [[ -n "$v" ]] || exit 2
+          done
+          key="$RUNNER_TEMP/inspect_eth_key";known="$RUNNER_TEMP/inspect_eth_hosts"
+          printf '%s\n' "$VPS_SSH_KEY" > "$key";printf '%s\n' "$VPS_KNOWN_HOSTS" > "$known"
+          chmod 600 "$key" "$known"
+          trap 'rm -f "$key" "$known"' EXIT
+          ssh -i "$key" -p "${VPS_PORT:-22}" -o StrictHostKeyChecking=yes \
+            -o "UserKnownHostsFile=$known" -o IdentitiesOnly=yes \
+            -o BatchMode=yes -o ConnectTimeout=15 \
+            "$VPS_USER@$VPS_HOST" 'bash -s' <<'REMOTE'
+          set -Eeuo pipefail
+          ROOT="$HOME/delta-algo-demo"
+          APP="$ROOT/current/vps-btc-ema-st"
+          export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          python3 - "$ROOT" <<'PY'
+          import json,sys,sqlite3,time,subprocess,os,hashlib,statistics
+          from pathlib import Path
+          from datetime import datetime,timezone,timedelta
+          root=Path(sys.argv[1]);id="BTC-OI-EXPANSION-R6-FROZEN";unit="delta-algo-demo-"+id+".service"
+          tz=timezone(timedelta(hours=5,minutes=30));lo=datetime(2026,11,30,tzinfo=tz).timestamp();hi=lo+86400
+          def stamp(t):return datetime.fromtimestamp(t,tz).isoformat()
+          pid=int(subprocess.check_output(["systemctl","--user","show",unit,"-p","MainPID","--value"]))
+          cwd=Path(os.readlink(f"/proc/{pid}/cwd"));print("R6_RUNTIME",{"pid":pid,"relative_path":str(cwd.relative_to(root))},flush=True)
+          env=dict(x.split("=",1) for x in Path(f"/proc/{pid}/environ").read_bytes().decode().split("\\0") if "=" in x)
+          print("R6_RUNTIME_FLAGS",{k:env.get(k) for k in ("DELTA_OI_POLL_SECONDS","DELTA_RESILIENT_PUBLIC_FEED","DELTA_SHARED_L2_URL","TRADING_ENABLED","MODE")},flush=True)
+          for name in ("oi_expansion.py","oi_expansion_runner.py","oi_book.py","rsi_version_c_runner.py","public_market.py","resilient_public_client.py"):
+              p=cwd/name
+              if p.is_file():
+                  data=p.read_bytes();print("R6_RUNTIME_BLOB",name,hashlib.sha1(("blob "+str(len(data))+"\\0").encode()+data).hexdigest(),flush=True)
+          entry_req=None;exit_req=None;entry=None;gaps=[];rows=[]
+          p=root/"shared/state/demo"/id/"version_c.sqlite3"
+          with sqlite3.connect(p.as_uri()+"?mode=ro",uri=True,timeout=3) as db:
+              h=json.loads(db.execute("select payload from heartbeat where id=1").fetchone()[0])
+              print("R6_CURRENT_HEALTH",{k:h.get(k) for k in ("market_data_status","book_verified","oi_age_s","oi_poll_interval_s","shared_oi_rest","shared_l2_relay","last_trade_at","now")},flush=True)
+              for eid,observed,kind,raw in db.execute("select id,observed_at,kind,payload from events order by id"):
+                  e=json.loads(raw)
+                  if kind=="entry_requested":entry_req=(observed,e);exit_req=None
+                  elif kind=="entry":
+                      entry=(e,observed,entry_req);exit_req=None
+                  elif kind=="exit_requested":exit_req=(observed,e)
+                  elif kind=="market_data_gap":
+                      gaps.append(observed);entry_req=None;exit_req=None
+                      if lo<=observed<hi:print("R6_GAP",stamp(observed),str(e.get("reason"))[:150],flush=True)
+                  elif kind=="trade_closed":
+                      end=e.get("exit_at",observed)
+                      if lo<=end<hi:
+                          en=e["entry_at"];side=e["side"];entry_delay=None;exit_delay=None;entry_commit=None
+                          if entry and abs(entry[0]["entry_at"]-en)<.001:
+                              entry_commit=1000*(entry[1]-en)
+                              if entry[2]:entry_delay=1000*(en-entry[2][0])
+                          if exit_req:exit_delay=1000*(end-exit_req[0])
+                          stop=e.get("stop");target=e.get("target");reason=e["reason"]
+                          trigger=stop if reason=="stop" else target if reason=="target" else None
+                          adverse=(trigger-e["exit"])*side if trigger is not None else None
+                          row=dict(entry_ist=stamp(en),exit_ist=stamp(end),side=side,entry=e["entry"],exit=e["exit"],reason=reason,stop=stop,target=target,request_to_entry_ms_approx=entry_delay,request_to_exit_ms_approx=exit_delay,entry_journal_delay_ms=entry_commit,exit_journal_delay_ms=1000*(observed-end),adverse_vs_threshold_points=adverse,hold_seconds=end-en,timeout_overrun_ms=1000*(end-en-14400) if reason=="timeout" else None,net=e["net_pnl_usd"],gap=e.get("gap"))
+                          rows.append(row);print("R6_TIMING_TRADE",row,flush=True)
+                      entry=None;entry_req=None;exit_req=None
+          for k in ("request_to_entry_ms_approx","request_to_exit_ms_approx","entry_journal_delay_ms","exit_journal_delay_ms","adverse_vs_threshold_points"):
+              v=[r[k] for r in rows if r[k] is not None]
+              print("R6_TIMING_SUMMARY",k,dict(n=len(v),min=min(v),median=statistics.median(v),max=max(v)) if v else None,flush=True)
+          print("R6_TIMING_AUDIT_COMPLETE",len(rows),flush=True)
+          PY
+          REMOTE
