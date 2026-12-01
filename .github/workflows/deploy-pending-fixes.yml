@@ -144,7 +144,7 @@ jobs:
             --exclude='.env' --exclude='lane-env/' --exclude='state/' \
             --exclude='__pycache__/' --exclude='.pytest_cache/' \
             ./ "$HOST:delta-algo-demo/releases/$GITHUB_SHA/"
-          echo "Start independent ETH RSI D paper service after replay parity; preserve all existing bots"
+          echo "Resume verified pending-fix rollout after parity checks"
           echo "Start independent dashboard preview and update ONLY dashboard systemd unit"
           ssh "${OPTS[@]}" "$HOST" \
             "bash \$HOME/delta-algo-demo/releases/$GITHUB_SHA/deploy/deploy_pending_fixes.sh '$GITHUB_SHA' "

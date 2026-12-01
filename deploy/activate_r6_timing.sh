@@ -31,11 +31,17 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri()+"?mode=ro",uri=True,timeout=3) a
     s=json.loads(c.execute("SELECT payload FROM state WHERE id=1").fetchone()[0])
     assert h["paper"] and h["trading_enabled"] is False and s["profile"]=="BTC-OI-EXPANSION-R6-FROZEN"
     assert h.get("oi_poll_interval_s")==600
+    print("R6_FLAT_GUARD",{"position":bool(s.get("position")),"pending":bool(s.get("pending")),"heartbeat_age_s":round(time.time()-h["now"],2)},flush=True)
     assert not s.get("position") and not s.get("pending")
     assert 0<=time.time()-h["now"]<15
 PY
 }
-if ! flat;then echo "R6_ROLLOUT_BLOCKED=position_pending_or_stale";exit 3;fi
+# Allow a bounded flat-only opportunity; never close an existing trade.
+for attempt in $(seq 1 30);do
+  if flat;then break;fi
+  if [[ "$attempt" == 30 ]];then echo "R6_ROLLOUT_BLOCKED=position_pending_or_stale";exit 3;fi
+  sleep 10
+done
 [[ "$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)" -ge 196608 ]]
 target="$ROOT/shared/r6-timing/$SHA";mkdir -p -m 700 "$target"
 cp "$old/"*.py "$target/"

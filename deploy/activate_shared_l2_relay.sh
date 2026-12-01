@@ -127,7 +127,13 @@ PY
   else echo "L2_MIGRATION_SKIP=$id existing_client_unhealthy";skipped=$((skipped+1));continue;fi
  fi
  # Never replace an unknown pinned runtime version.
- if ! cmp -s "$old/$runner" "$SRC/$runner";then echo "L2_MIGRATION_SKIP=$id pinned_runner_differs";skipped=$((skipped+1));continue;fi
+ if ! cmp -s "$old/$runner" "$SRC/$runner";then
+   blob="$(git hash-object "$old/$runner")"
+   if [[ "$id" == BTC-FLOW-REVERSAL-R19-FROZEN && "$blob" == f67570470cb8d4716262beee2460f7867d821480 ]];then
+     candidate=flow_reversal_r19_legacy_shared_l2_runner.py
+     echo "L2_PINNED_LEGACY_SOURCE_VERIFIED=$id"
+   else echo "L2_MIGRATION_SKIP=$id pinned_runner_differs_$blob";skipped=$((skipped+1));continue;fi
+ fi
  eligible(){
   "$PY" - "$state" "$id" <<'PY'
 import json,sqlite3,sys
