@@ -49,12 +49,12 @@ jobs:
           def stamp(t):return datetime.fromtimestamp(t,tz).isoformat()
           pid=int(subprocess.check_output(["systemctl","--user","show",unit,"-p","MainPID","--value"]))
           cwd=Path(os.readlink(f"/proc/{pid}/cwd"));print("R6_RUNTIME",{"pid":pid,"relative_path":str(cwd.relative_to(root))},flush=True)
-          env=dict(x.split("=",1) for x in Path(f"/proc/{pid}/environ").read_bytes().decode().split("\\0") if "=" in x)
+          env=dict(x.split("=",1) for x in Path(f"/proc/{pid}/environ").read_bytes().decode().split(chr(0)) if "=" in x)
           print("R6_RUNTIME_FLAGS",{k:env.get(k) for k in ("DELTA_OI_POLL_SECONDS","DELTA_RESILIENT_PUBLIC_FEED","DELTA_SHARED_L2_URL","TRADING_ENABLED","MODE")},flush=True)
           for name in ("oi_expansion.py","oi_expansion_runner.py","oi_book.py","rsi_version_c_runner.py","public_market.py","resilient_public_client.py"):
               p=cwd/name
               if p.is_file():
-                  data=p.read_bytes();print("R6_RUNTIME_BLOB",name,hashlib.sha1(("blob "+str(len(data))+"\\0").encode()+data).hexdigest(),flush=True)
+                  data=p.read_bytes();print("R6_RUNTIME_BLOB",name,hashlib.sha1(("blob "+str(len(data))).encode()+bytes([0])+data).hexdigest(),flush=True)
           entry_req=None;exit_req=None;entry=None;gaps=[];rows=[]
           p=root/"shared/state/demo"/id/"version_c.sqlite3"
           with sqlite3.connect(p.as_uri()+"?mode=ro",uri=True,timeout=3) as db:

@@ -129,6 +129,7 @@ PY
  target="$ROOT/shared/l2-clients/$SHA/$id";mkdir -p -m 700 "$target"
  cp "$old/"*.py "$target/"
  cp "$SRC/$candidate" "$target/$runner"
+ if [[ "$id" == *OI-EXPANSION* ]];then cp "$SRC/r6_execution_timing.py" "$SRC/rsi_transport.py" "$target/";fi
  "$PY" - "$pid" "$old" "$target" "$state" <<'PY'
 import sys
 from pathlib import Path
