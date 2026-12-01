@@ -112,3 +112,5 @@ class LeadLagLedger(Ledger):
                 p["pending_exit"]=dict(reason="modeled_pre_liquidation",requested_at=now)
                 self.event(id,now,"pre_liquidation_requested",mark=mark,buffer_points=.2,**risk)
                 self._save(id,l["cursor"],s)
+            return True
+        return False

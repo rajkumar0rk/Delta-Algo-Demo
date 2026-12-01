@@ -7,28 +7,46 @@ ROOT="$HOME/delta-algo-demo";SRC="$ROOT/releases/$SHA/vps-btc-ema-st"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
 units="$HOME/.config/systemd/user"
-exec 9>"$ROOT/shared/.shared_l2_rollout.lock";flock -n 9
+exec 9>"$ROOT/shared/.shared_l2_rollout.lock";flock -n 9 || { echo "L2_BLOCKED=rollout_lock";exit 3; }
 headroom(){ awk '/^MemAvailable:/{print $2}' /proc/meminfo; }
 [[ "$(headroom)" -ge 196608 ]] || { echo "L2_ROLLOUT_BLOCKED=insufficient_memory";exit 3; }
 PY="$ROOT/current/vps-btc-ema-st/.venv/bin/python"
-DEPS="$(systemctl --user show delta-algo-demo-ETH-OI-EXPANSION-R6-FROZEN.service -p WorkingDirectory --value)"
-[[ "$DEPS" == "$ROOT/shared/eth-microstructure/releases/"* ]]
-STAGE="$ROOT/shared/l2-relay/$SHA"
-mkdir -p -m 700 "$STAGE" "$units"
-cp "$SRC/shared_l2_relay.py" "$SRC/oi_book.py" "$STAGE/"
-(cd "$STAGE";PYTHONPATH="$DEPS" "$PY" -c 'import aiohttp,shared_l2_relay')
+# The shared relay owns its dependencies. Never derive them from a strategy's
+# mutable WorkingDirectory. Reuse the verified running relay without restart.
 relay=delta-algo-demo-shared-l2.service
 file="$units/$relay"
+STAGE="$ROOT/shared/l2-relay/$SHA"
 committed=false
 if [[ -e "$file" ]];then
-  systemctl --user is-active --quiet "$relay"
+  systemctl --user is-active --quiet "$relay" || { echo "L2_BLOCKED=relay_inactive";exit 3; }
   live="$(systemctl --user show "$relay" -p WorkingDirectory --value)"
-  [[ "$live" == "$ROOT/shared/l2-relay/"* ]]
-  cmp -s "$live/shared_l2_relay.py" "$SRC/shared_l2_relay.py"
-  cmp -s "$live/oi_book.py" "$SRC/oi_book.py"
+  [[ "$live" == "$ROOT/shared/l2-relay/"* ]] || { echo "L2_BLOCKED=unknown_relay_path";exit 3; }
+  cmp -s "$live/shared_l2_relay.py" "$SRC/shared_l2_relay.py" || { echo "L2_BLOCKED=relay_source_differs";exit 3; }
+  cmp -s "$live/oi_book.py" "$SRC/oi_book.py" || { echo "L2_BLOCKED=relay_book_source_differs";exit 3; }
+  pid="$(systemctl --user show "$relay" -p MainPID --value)"
+  # Read only the existing relay's dependency path; no environment dump.
+  DEPS="$("$PY" - "$pid" "$ROOT" <<'PY'
+from pathlib import Path
+import sys
+pid,root=sys.argv[1:]
+assert pid.isdigit() and int(pid)>0
+env=dict(x.split(b"=",1) for x in Path("/proc/"+pid+"/environ").read_bytes().split(bytes([0])) if b"=" in x)
+paths=env.get(b"PYTHONPATH",b"").decode().split(":")
+assert paths and all(p and Path(p).is_absolute() and Path(p).is_dir() and Path(p).resolve().is_relative_to(Path(root).resolve()) for p in paths)
+print(":".join(paths))
+PY
+)"
+  STAGE="$live"
   committed=true
   echo "L2_REUSE_VERIFIED_RUNNING_RELAY"
 else
+  mkdir -p -m 700 "$STAGE" "$units"
+  cp "$SRC/shared_l2_relay.py" "$SRC/oi_book.py" "$STAGE/"
+  # New installs have their own dependency directory rather than borrowing a
+  # strategy runtime. Existing installed versions remain pinned until verified.
+  DEPS="$STAGE/dependencies"
+  "$PY" -m pip install --disable-pip-version-check --target "$DEPS" 'aiohttp>=3.9,<4' 'websocket-client>=1.8,<2'
+  (cd "$STAGE";PYTHONPATH="$DEPS" "$PY" -c 'import aiohttp,websocket,shared_l2_relay')
 cat > "$file.tmp" <<EOF
 [Unit]
 Description=Shared verified public Delta BTC and ETH L2 relay
@@ -101,7 +119,9 @@ mapfile -t all < <(systemctl --user list-units --type=service --state=running --
 for u in "${all[@]}";do before[$u]="$(systemctl --user show "$u" -p MainPID --value)";done
 declare -A changed=()
 migrated=0;skipped=0;failed=0
-for id in BTC-FLOW-REVERSAL-R19-FROZEN ETH-FLOW-REVERSAL-R19-FROZEN ETH-FLOW-REVERSAL-R23-FROZEN ETH-OI-EXPANSION-R6-FROZEN;do
+ids=(BTC-FLOW-REVERSAL-R19-FROZEN ETH-FLOW-REVERSAL-R19-FROZEN ETH-FLOW-REVERSAL-R23-FROZEN ETH-OI-EXPANSION-R6-FROZEN)
+if [[ "${DELTA_L2_BTC_R19_ONLY:-0}" == 1 ]];then ids=(BTC-FLOW-REVERSAL-R19-FROZEN);fi
+for id in "${ids[@]}";do
  unit="delta-algo-demo-$id.service"
  state="$ROOT/shared/state/demo/$id"
  pid="$(systemctl --user show "$unit" -p MainPID --value)"
@@ -147,10 +167,11 @@ with sqlite3.connect(p.as_uri()+"?mode=ro",uri=True,timeout=3) as db:
     p=s.get("position");pending=s.get("pending")
     # A gap-marked position already must exit on the next executable book
     # under the frozen engine. No synthetic price or manual closure.
+    print("L2_POSITION_GUARD",sys.argv[2],{"position":p is not None,"gap":bool(p and p.get("gap")),"pending":bool(pending)},flush=True)
     assert not pending and (p is None or p.get("gap") is True)
 PY
  }
- if ! eligible 2>/dev/null;then echo "L2_MIGRATION_SKIP=$id healthy_or_unsafe";skipped=$((skipped+1));continue;fi
+ if ! eligible;then echo "L2_MIGRATION_SKIP=$id healthy_or_unsafe";skipped=$((skipped+1));continue;fi
  target="$ROOT/shared/l2-clients/$SHA/$id";mkdir -p -m 700 "$target"
  cp "$old/"*.py "$target/"
  cp "$SRC/$candidate" "$target/$runner"
@@ -227,4 +248,4 @@ for u in "${all[@]}";do
  [[ "$(systemctl --user show "$u" -p MainPID --value)" == "${before[$u]}" ]] || { echo "L2_OTHER_PID_CHANGED=$u";exit 8; }
 done
 echo "L2_MIGRATION_COMPLETE migrated=$migrated skipped=$skipped failed=$failed"
-[[ "$migrated" == 4 ]] || { echo "L2_MIGRATION_PARTIAL=review_skipped_lanes";exit 6; }
+[[ "$migrated" == "${#ids[@]}" ]] || { echo "L2_MIGRATION_PARTIAL=review_skipped_lanes";exit 6; }

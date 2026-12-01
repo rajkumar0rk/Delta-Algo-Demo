@@ -193,9 +193,11 @@ class Service:
             market=self.market.snapshot(CONFIG["quantity_eth"],now)
             quote=self.market.quote
             for id in LANES:
+                # The second advance has work only if protect requested an exit.
+                # Keep exactly the same 50ms cadence and immediate execution.
                 self.ledger.advance(id,now,quote,market)
-                self.ledger.protect(id,now,quote,market)
-                self.ledger.advance(id,now,quote,market)
+                if self.ledger.protect(id,now,quote,market):
+                    self.ledger.advance(id,now,quote,market)
             pair=close_signal(self.bclose,self.dclose,now) if self.connected["binance_kline"] and self.connected["delta"] else None
             if pair and pair["minute_end"]>self.ledger.lane(CANDLE)["cursor"]:
                 self.pairs+=1;self.latest_pair=pair;self.ledger.decide(CANDLE,pair,quote,market,now)

@@ -1,5 +1,10 @@
-name: Verify and deploy shared L2 relay for degraded paper lanes
+name: Repair BTC R19 shared L2 deployment only
 on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/deploy-shared-l2-relay.yml
+      - deploy/activate_shared_l2_relay.sh
   workflow_dispatch:
 permissions:
   contents: read
@@ -34,7 +39,7 @@ jobs:
       VPS_PORT: ${{ secrets.VPS_PORT }}
     steps:
       - uses: actions/checkout@v4
-      - name: Verify shared upstream, migrate only degraded paper L2 lanes
+      - name: Reuse healthy relay and migrate BTC R19 only
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -62,4 +67,4 @@ jobs:
             --exclude='.env' --exclude='lane-env/' --exclude='state/' \
             --exclude='__pycache__/' --exclude='.pytest_cache/' \
             ./ "$HOST:delta-algo-demo/releases/$GITHUB_SHA/"
-          ssh "${OPTS[@]}" "$HOST" "bash \$HOME/delta-algo-demo/releases/$GITHUB_SHA/deploy/activate_shared_l2_relay.sh '$GITHUB_SHA'"
+          ssh "${OPTS[@]}" "$HOST" "DELTA_L2_BTC_R19_ONLY=1 bash \$HOME/delta-algo-demo/releases/$GITHUB_SHA/deploy/activate_shared_l2_relay.sh '$GITHUB_SHA'"
