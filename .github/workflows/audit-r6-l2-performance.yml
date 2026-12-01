@@ -1,0 +1,123 @@
+name: Read-only R6 performance and L2 feed incident audit
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/audit-r6-l2-performance.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit-diagnosis:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Inspect VPS resources and all ETH paper journals without mutations
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          for v in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS";do
+            [[ -n "$v" ]] || exit 2
+          done
+          key="$RUNNER_TEMP/inspect_eth_key";known="$RUNNER_TEMP/inspect_eth_hosts"
+          printf '%s\n' "$VPS_SSH_KEY" > "$key";printf '%s\n' "$VPS_KNOWN_HOSTS" > "$known"
+          chmod 600 "$key" "$known"
+          trap 'rm -f "$key" "$known"' EXIT
+          ssh -i "$key" -p "${VPS_PORT:-22}" -o StrictHostKeyChecking=yes \
+            -o "UserKnownHostsFile=$known" -o IdentitiesOnly=yes \
+            -o BatchMode=yes -o ConnectTimeout=15 \
+            "$VPS_USER@$VPS_HOST" 'bash -s' <<'REMOTE'
+          set -Eeuo pipefail
+          ROOT="$HOME/delta-algo-demo"
+          APP="$ROOT/current/vps-btc-ema-st"
+          export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          python3 - "$ROOT" <<'PY'
+          import json,sys,sqlite3,time,subprocess,urllib.request,shutil,os
+          from pathlib import Path
+          root=Path(sys.argv[1]);state=root/"shared/state/demo"
+          def get(port,path):
+              with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}",timeout=12) as r:return json.load(r)
+          def unit(name):
+              p=subprocess.run(["systemctl","--user","show",name,"-p","ActiveState","-p","SubState","-p","MainPID","-p","MemoryCurrent","-p","NRestarts"],capture_output=True,text=True)
+              return dict(x.split("=",1) for x in p.stdout.splitlines() if "=" in x)
+          mem={k:int(v.split()[0]) for k,v in (line.split(":",1) for line in Path("/proc/meminfo").read_text().splitlines()) if k in ("MemTotal","MemAvailable","SwapTotal","SwapFree")}
+          print("VPS_RESOURCES",mem,"load",os.getloadavg(),"disk_free_bytes",shutil.disk_usage(root).free,flush=True)
+          try:
+              d=get(8765,"/api/dashboard")
+              print("VPS_DASHBOARD",[(l["id"],l["state"],l.get("heartbeat_age_s")) for l in d["lanes"]],flush=True)
+              d=get(8765,"/api/dashboard/v4/assurance")
+              print("VPS_ASSURANCE",[(l.get("id",l.get("lane")),l.get("alerts")) for l in (d["lanes"].values() if isinstance(d["lanes"],dict) else d["lanes"]) if isinstance(l,dict)],flush=True)
+          except Exception as e:print("VPS_DASHBOARD_ERROR",type(e).__name__,flush=True)
+          from datetime import datetime,timezone,timedelta
+          from collections import Counter,defaultdict
+          tz=timezone(timedelta(hours=5,minutes=30))
+          lo=datetime(2026,11,30,tzinfo=tz).timestamp();hi=lo+86400
+          for asset in ("BTC","ETH"):
+              for family in ("OI-EXPANSION-R6","FLOW-REVERSAL-R19","FLOW-REVERSAL-R23"):
+                  id=f"{asset}-{family}-FROZEN"
+                  print("L2_UNIT",id,unit("delta-algo-demo-"+id+".service"),flush=True)
+                  try:
+                      with sqlite3.connect((state/id/"version_c.sqlite3").as_uri()+"?mode=ro",uri=True,timeout=3) as db:
+                          h=json.loads(db.execute("select payload from heartbeat where id=1").fetchone()[0])
+                          st=json.loads(db.execute("select payload from state where id=1").fetchone()[0])
+                          print("L2_HEALTH",id,{"age_s":time.time()-h["now"],**{k:h.get(k) for k in ("market_data_status","book_verified","oi_age_s","funding_rate","index_price","gaps","signal_ready","sample_count","flow_metrics")},"position_open":bool(st.get("position"))},flush=True)
+                          pos=st.get("position")
+                          if pos:print("L2_OPEN_POSITION",id,{k:pos.get(k) for k in ("side","entry","entry_at","entry_ns","stop","target","gap","gap_reason","funding","next_funding")},flush=True)
+                          a=st.get("paper_account",{})
+                          print("L2_ACCOUNT",id,{k:a.get(k) for k in ("wallet_usd","realized_net_usd","trades","max_realized_drawdown_usd")},flush=True)
+                          gaps=Counter();failures=Counter();trades=[];buckets=defaultdict(list);alltrades=[]
+                          for observed,kind,raw in db.execute("select observed_at,kind,payload from events where kind in ('trade_closed','market_data_gap','oi_poll_failed','depth_rejected','modeled_funding') order by id"):
+                              e=json.loads(raw)
+                              if kind=="trade_closed":
+                                  at=e.get("exit_at",observed)
+                                  if not isinstance(at,(float,int)):at=observed
+                                  alltrades.append(e)
+                                  if lo<=at<hi:
+                                      trades.append(e)
+                                      buckets[e.get("reason","unknown")].append(e)
+                                      if family=="OI-EXPANSION-R6" and asset=="BTC":
+                                          print("BTC_R6_TRADE_NOV30",{"entry_ist":datetime.fromtimestamp(e["entry_at"],tz).isoformat(),"exit_ist":datetime.fromtimestamp(at,tz).isoformat(),**{k:e.get(k) for k in ("side","entry","exit","reason","gross_pnl_usd","entry_fee_gst_usd","exit_fee_gst_usd","modeled_funding_usd","net_pnl_usd","gap","gap_reason","funding_estimated_missing")}},flush=True)
+                              elif lo<=observed<hi:
+                                  if kind=="market_data_gap":gaps[str(e.get("reason","unknown")).split(" -+-+-")[0][:120]]+=1
+                                  else:failures[kind]+=1
+                          def stats(rows):
+                              nets=[x.get("net_pnl_usd") for x in rows]
+                              return dict(count=len(rows),net=round(sum(x for x in nets if isinstance(x,(int,float))),8),unknown=sum(x is None for x in nets),wins=sum(isinstance(x,(int,float)) and x>0 for x in nets),gross=round(sum(x.get("gross_pnl_usd") or 0 for x in rows),8),fees=round(sum((x.get("entry_fee_gst_usd") or 0)+(x.get("exit_fee_gst_usd") or 0) for x in rows),8),funding=round(sum(x.get("modeled_funding_usd") or 0 for x in rows),8))
+                          print("L2_NOV30_RESULT",id,stats(trades),"by_exit",{k:stats(v) for k,v in buckets.items()},"gaps",dict(gaps),"other_events",dict(failures),flush=True)
+                          print("L2_ALL_RESULT",id,stats(alltrades),flush=True)
+                          for observed,kind,raw in db.execute("select observed_at,kind,payload from events where kind in ('market_data_gap','oi_poll_failed') order by id desc limit 5"):
+                              e=json.loads(raw)
+                              print("L2_RECENT_GAP",id,datetime.fromtimestamp(observed,tz).isoformat(),kind,{k:str(e[k]).split(" -+-+-")[0][:120] for k in ("reason","error_type") if k in e},flush=True)
+                  except Exception as e:print("L2_AUDIT_ERROR",id,type(e).__name__,flush=True)
+          print("ETH_LEAD_UNIT",unit("delta-algo-demo-eth-lead-lag.service"),flush=True)
+          try:
+              h=get(8775,"/health")
+              print("ETH_LEAD_HEALTH",{k:h.get(k) for k in ("paper_only","connected","errors","funding_stream","market","completed_pairs","loop_age_s")},flush=True)
+          except Exception as e:print("ETH_LEAD_ERROR",type(e).__name__,flush=True)
+          for id in ("BTC_rsi14_version_c_points","btc_rsi14_fixed_trailing","btc_rsi14_chandelier","btc_rsi14_swing_chandelier_d","eth_rsi14_fixed_trailing","eth_rsi14_chandelier","eth_rsi14_continuation","eth_rsi14_swing_chandelier_d"):
+              try:
+                  with sqlite3.connect((state/id/"version_c.sqlite3").as_uri()+"?mode=ro",uri=True,timeout=3) as db:
+                      h=json.loads(db.execute("select payload from heartbeat where id=1").fetchone()[0])
+                      print("RSI_HEALTH",id,{k:v for k,v in h.items() if k in ("market_data_status","public_feed_endpoint","shared_indicator_hits","shared_indicator_misses","last_trade_at","max_emission_age_s","max_durable_commit_s") or "reorder" in k or "candle" in k},flush=True)
+                      for kind,raw in db.execute("select kind,payload from events where kind in ('indicator_warmup_failed','indicator_warmup_completed','trade_beyond_reorder_window','feed_interrupted','market_data_gap') order by id desc limit 12"):
+                          e=json.loads(raw)
+                          print("RSI_EVENT",id,kind,{k:e.get(k) for k in ("reason","error_type","detail","age_s","reorder","cutoff") if k in e},flush=True)
+              except Exception as e:print("RSI_DIAG_ERROR",id,type(e).__name__,flush=True)
+          for port in (8770,8771):
+              try:
+                  h=get(port,"/health");print("VPS_HUB",port,h["upstream"],h["ages"],flush=True)
+              except Exception as e:print("VPS_HUB_ERROR",port,type(e).__name__,flush=True)
+          print("VPS_CPU_COUNT",os.cpu_count(),flush=True)
+          print("VPS_TOP_CPU",subprocess.run(["ps","-eo","pid,comm,pcpu,pmem,rss","--sort=-pcpu"],capture_output=True,text=True).stdout.splitlines()[:18],flush=True)
+          print("VPS_READ_ONLY_AUDIT_COMPLETE",flush=True)
+          PY
+          REMOTE
