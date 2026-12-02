@@ -1,0 +1,101 @@
+name: Verify XAUTUSD six-strategy paper deployment prerequisites
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/verify-xaut-paper-prerequisites.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit-diagnosis:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read public product specifications and verify independent XAUT feeds
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          for v in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS";do
+            [[ -n "$v" ]] || exit 2
+          done
+          key="$RUNNER_TEMP/inspect_eth_key";known="$RUNNER_TEMP/inspect_eth_hosts"
+          printf '%s\n' "$VPS_SSH_KEY" > "$key";printf '%s\n' "$VPS_KNOWN_HOSTS" > "$known"
+          chmod 600 "$key" "$known"
+          trap 'rm -f "$key" "$known"' EXIT
+          ssh -i "$key" -p "${VPS_PORT:-22}" -o StrictHostKeyChecking=yes \
+            -o "UserKnownHostsFile=$known" -o IdentitiesOnly=yes \
+            -o BatchMode=yes -o ConnectTimeout=15 \
+            "$VPS_USER@$VPS_HOST" 'bash -s' <<'REMOTE'
+          set -Eeuo pipefail
+          ROOT="$HOME/delta-algo-demo"
+          APP="$ROOT/current/vps-btc-ema-st"
+          export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          stage="$(systemctl --user show delta-algo-demo-BTC-OI-RETEST-R8-FROZEN.service -p WorkingDirectory --value)"
+          [[ "$stage" == "$ROOT/shared/r8/releases/"* && -d "$stage" ]]
+          PYTHONPATH="$stage" "$APP/.venv/bin/python" - "$ROOT" <<'PY'
+          import requests,json,time,math,sys,websocket
+          from pathlib import Path
+          from oi_book import DeltaBook
+          def get(url):
+              r=requests.get(url,timeout=15);r.raise_for_status();return r.json()
+          p=get("https://api.india.delta.exchange/v2/products/XAUTUSD")["result"]
+          q=get("https://api.india.delta.exchange/v2/tickers/XAUTUSD")["result"]
+          assert p["symbol"]=="XAUTUSD" and p["contract_type"]=="perpetual_futures"
+          keys=("symbol","contract_type","contract_value","tick_size","trading_status","is_quanto","initial_margin","maintenance_margin","max_leverage_notional","taker_commission_rate","maker_commission_rate","funding_method","funding_rate_cap","funding_interval","settlement_price","spot_index","product_specs")
+          print("XAUT_PRODUCT",json.dumps({k:p.get(k) for k in keys},allow_nan=False),flush=True)
+          print("XAUT_TICKER",json.dumps({k:q.get(k) for k in ("symbol","mark_price","close","oi","timestamp","funding_rate","next_funding_realization","quotes")}),flush=True)
+          lot=float(p["contract_value"]);mark=float(q["mark_price"]);fee=float(p["taker_commission_rate"])*1.18
+          assert p["trading_status"]=="operational" and p["is_quanto"] is False
+          assert all(math.isfinite(x) and x>0 for x in (lot,mark))
+          print("XAUT_SIZING",dict(one_lot_quantity=lot,one_lot_notional_usd=lot*mark,one_lot_1x_admission_cost=lot*mark*(1+fee),five_lot_10x_admission_cost=5*lot*mark*(.1+fee),effective_fee=fee,preliq_candidate_fraction=.0000125),flush=True)
+          idx=p.get("spot_index") or {};index=idx.get("symbol") if isinstance(idx,dict) else None
+          if not isinstance(index,str) or not index.startswith("."):
+              print("XAUT_INDEX_UNVERIFIED",repr(idx),flush=True);sys.exit(3)
+          print("XAUT_INDEX",index,flush=True)
+          b=DeltaBook("XAUTUSD");seen=set();interval=None
+          ws=websocket.create_connection("wss://public-socket.india.delta.exchange",timeout=8)
+          try:
+              ch=[dict(name=k,symbols=["XAUTUSD"]) for k in ("ob_updates","trades","funding_rate","ob_l1")]+[dict(name="spot_price",symbols=[index]),dict(name="mark_price",symbols=["MARK:XAUTUSD"])]
+              ws.send(json.dumps(dict(type="subscribe",payload=dict(channels=ch))));ws.send('{"type":"enable_heartbeat"}');ws.settimeout(2)
+              end=time.monotonic()+85
+              while time.monotonic()<end:
+                  try:m=json.loads(ws.recv())
+                  except websocket.WebSocketTimeoutException:continue
+                  kind=m.get("type");sy=m.get("sy")
+                  if kind=="subscriptions":print("XAUT_SUBSCRIPTIONS",json.dumps(m),flush=True)
+                  if kind=="ob_updates" and sy=="XAUTUSD":
+                      b.update(m);seen.add("verified_l2")
+                  elif kind=="funding_rate" and sy=="XAUTUSD":
+                      interval=int(m["fi"]);seen.add(kind)
+                      if "funding_printed" not in seen:print("XAUT_FUNDING",dict(interval_s=interval,rate=m.get("fr"),next_due=m.get("nfr")),flush=True);seen.add("funding_printed")
+                  elif (kind,sy) in (("trades","XAUTUSD"),("ob_l1","XAUTUSD"),("spot_price",index),("mark_price","MARK:XAUTUSD")):seen.add(kind)
+                  if {"verified_l2","trades","ob_l1","spot_price","mark_price","funding_rate"}<=seen:break
+          finally:ws.close()
+          print("XAUT_DELTA_FEEDS",sorted(seen),flush=True)
+          try:
+              info=get("https://fapi.binance.com/fapi/v1/exchangeInfo")
+              x=next(v for v in info["symbols"] if v["symbol"]=="XAUTUSDT")
+              print("XAUT_BINANCE_PRODUCT",dict(symbol=x["symbol"],status=x["status"],contractType=x["contractType"],baseAsset=x["baseAsset"],quoteAsset=x["quoteAsset"]),flush=True)
+              assert x["status"]=="TRADING" and x["contractType"]=="PERPETUAL"
+              for stream,kind in (("public/ws/xautusdt@bookTicker","bookTicker"),("market/ws/xautusdt@kline_1m","kline")):
+                  s=websocket.create_connection("wss://fstream.binance.com/"+stream,timeout=10)
+                  try:
+                      m=json.loads(s.recv());assert m.get("s")=="XAUTUSDT" and m.get("e")==kind
+                      print("XAUT_BINANCE_FEED",kind,"verified",flush=True)
+                  finally:s.close()
+          except Exception as e:print("XAUT_BINANCE_BLOCKER",type(e).__name__,str(e)[:160],flush=True);sys.exit(4)
+          assert {"verified_l2","trades","ob_l1","spot_price","mark_price","funding_rate"}<=seen
+          assert interval and interval>30
+          print("XAUT_PREFLIGHT_VERIFIED",flush=True)
+          PY
+          REMOTE
