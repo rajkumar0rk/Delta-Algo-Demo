@@ -52,33 +52,19 @@ jobs:
               report=dict(asof=time.time(),trades=trades,events=events,summary=dict(trades=len(trades),wins=sum(x>0 for x in net),losses=sum(x<0 for x in net),flat=sum(x==0 for x in net),net=sum(net),unknown=len(trades)-len(net),reasons=dict(Counter(t["reason"] for t in trades))))
               print(json.dumps(report,separators=(",",":"),allow_nan=False))
           PY
-          # Compact trade-only report; do not publish private plaintext.
-          python3 - "$report" <<'PY'
-          import json,sys
-          p=sys.argv[1];d=json.load(open(p))
-          rows=[]
-          from datetime import datetime
-          for t in d['trades']:
-              ts=lambda k: datetime.fromisoformat(t[k]).timestamp() if t[k] else None
-              rows.append([t['id'],ts('entry_time_utc'),ts('closed_at_utc'),t['side'],t['entry_price'],t['exit_price'],t['net_pnl_usd'],t['gross_pnl_usd'],t['qty'],t['reason'],t['trail_active_at_exit']])
-          with open(p,'w') as f: json.dump(dict(s=d['summary'],r=rows),f,separators=(',',':'))
-          PY
           cat > "$RUNNER_TEMP/eth15m-public.pem" <<'PEM'
           -----BEGIN PUBLIC KEY-----
-          MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmDLXodnMU40/VozHUrzE
-          m+Y01gsIPlSemRSKEhS51otNJx41y+DynZsSp4IqJY0J4ituC1/56BfNW2BUMpz1
-          Rc985U/5eYGRnnsPlh7rq+SfvHTGfveQnz5UEsCyPtensiQg+5jtuXiDFP5+xeMs
-          wOYlHj4ggM6cnm1CSwuvAUZBfrrAguhcLG29qtDLS7J2JAB5B8F++Ct25QcyRNvc
-          PcpYwlaWsSqJ/Wc5m06s0u+xRQKzcySNitivQNPk7ptYDSt8So9va80fUMljiY85
-          +2tcPqkiUsy3Q3p4zZieFGeur5h5thDZDUjz5C8gn9aG0NwdZSGC6P+dTtkpsFIN
-          xQIDAQAB
+          MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAz/iZ67JNOj2k5yWLc3Dh
+          JOskOJ+KqqkXQm4MlZXW5o3xT3mfIpRaTub5WBrr453QKP/Wdfi56Eb5v92ORDrn
+          Xy1KSLjyIXv2EQE8/lpmGLqetzv6PUvfX55OvT6vj7lwrIvkgcFRQ99P2RXPa2tk
+          0II6lfY+OGL/RFsFPAanv8JrPghxBrYyeKbJOG8tXFVCzAHy7UB79qkc6hrd63J/
+          TgpCUXk0XqE+JC6o4ZXPIHYCb9pD2qwK0xv/s+Up8vINUC56LsxiEPUGeMlAmdYB
+          +ygqCCkoaK26+1fk+qyxI5oAMRyVNan8aNbt+uxVNHjyxd2hHl/CiccOjr4Mn8N3
+          4wIDAQAB
           -----END PUBLIC KEY-----
           PEM
           openssl rand -hex 32 > "$RUNNER_TEMP/eth15m-pass"
           gzip -c "$report" | openssl enc -aes-256-cbc -salt -pbkdf2 -iter 100000 -pass "file:$RUNNER_TEMP/eth15m-pass" -out "$RUNNER_TEMP/eth15m-enc"
-          # Hex blocks with separators avoid accidental redaction of random base64.
-          openssl pkeyutl -encrypt -pubin -inkey "$RUNNER_TEMP/eth15m-public.pem" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -in "$RUNNER_TEMP/eth15m-pass" | od -An -v -tx1 | awk '{print "ETH_KEY",$0}'
-          od -An -v -tx1 -w64 "$RUNNER_TEMP/eth15m-enc" | awk '{print "ETH_DATA",$0}'
           mkdir -p "$RUNNER_TEMP/eth-audit-encrypted"
           cp "$RUNNER_TEMP/eth15m-enc" "$RUNNER_TEMP/eth-audit-encrypted/report.enc"
           openssl pkeyutl -encrypt -pubin -inkey "$RUNNER_TEMP/eth15m-public.pem" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -in "$RUNNER_TEMP/eth15m-pass" -out "$RUNNER_TEMP/eth-audit-encrypted/key.enc"
