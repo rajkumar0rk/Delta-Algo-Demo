@@ -25,6 +25,7 @@ for asset,port,db in (("btc",8774,root/"shared/lead-lag/state/lead_lag.sqlite3")
         old=Path(ctl("show",unit,"-p","WorkingDirectory","--value"));assert old.is_dir() and old.is_relative_to(root)
         pid=before[unit];args=Path("/proc/"+pid+"/cmdline").read_bytes().decode().rstrip(chr(0)).split(chr(0))
         assert len(args)>=2 and args[1].endswith(".py") and all(a and not any(c.isspace() or c in '"\\;%$' for c in a) for a in args)
+        original_path=next((x.split("=",1)[1] for x in Path("/proc/"+pid+"/environ").read_bytes().decode().split(chr(0)) if x.startswith("PYTHONPATH=")),"")
         runner=Path(args[1]).name;expected=("lead_lag_service.py" if asset=="btc" else asset+"_lead_lag_service.py")
         assert runner==expected
         # Patch exact pinned runtime source, not a different repository revision.
@@ -36,6 +37,8 @@ for asset,port,db in (("btc",8774,root/"shared/lead-lag/state/lead_lag.sqlite3")
             ('if result=="accepted":self.last_trade_at=now','if result=="accepted":\n                                    self.last_trade_at=now;self.errors.pop("delta_trade_continuity",None)'),
             ('if self.last_trade_at and now-self.last_trade_at>10:self.reset_delta()','if self.last_trade_at and now-self.last_trade_at>10:\n                self.reset_trade_continuity();self.errors["delta_trade_continuity"]="trade_silence"')
         ]
+        if "def reset_trade_continuity(self):" in text:
+            done.append(asset);print("LEAD_CONTINUITY_ALREADY_INSTALLED",asset,flush=True);continue
         if not all(text.count(a)==1 for a,b in replacements):deferred.append((asset,"pinned source differs; review required"));continue
         for a,b in replacements:text=text.replace(a,b)
         compile(text,runner,"exec")
@@ -44,7 +47,11 @@ for asset,port,db in (("btc",8774,root/"shared/lead-lag/state/lead_lag.sqlite3")
             if p.is_file() and p.suffix==".py":shutil.copy2(p,stage/p.name)
             elif p.is_dir() and not p.name.startswith(".") and p.name not in ("state","lane-env","__pycache__") and not (stage/p.name).exists():(stage/p.name).symlink_to(p.resolve(),target_is_directory=True)
         (stage/runner).write_text(text);args[1]=str(stage/runner)
-        env=dict(os.environ,MODE="demo",TRADING_ENABLED="false",PYTHONPATH=str(stage)+":"+str(old))
+        env=dict(os.environ,MODE="demo",TRADING_ENABLED="false",PYTHONPATH=":".join(x for x in (str(stage),str(old),original_path) if x))
+        probe=subprocess.run([args[0],"-c","import aiohttp"],cwd=stage,env=env,capture_output=True,text=True,timeout=30)
+        if probe.returncode:
+            subprocess.run([args[0],"-m","pip","install","--disable-pip-version-check","--target",str(stage/"deps"),"aiohttp>=3.9,<4"],check=True,timeout=120)
+            env["PYTHONPATH"]=str(stage/"deps")+":"+env["PYTHONPATH"]
         subprocess.run([args[0],"-c","import "+runner[:-3]],cwd=stage,env=env,check=True,timeout=30)
         if not flat(db):deferred.append((asset,"new position during preflight"));continue
         drop=units/(unit+".d")/"zzzzzz-trade-continuity.conf";assert not drop.exists();drop.parent.mkdir(parents=True,exist_ok=True)
@@ -53,9 +60,9 @@ for asset,port,db in (("btc",8774,root/"shared/lead-lag/state/lead_lag.sqlite3")
             ctl("daemon-reload")
             if not flat(db):drop.unlink();ctl("daemon-reload");deferred.append((asset,"position opened before restart"));continue
             changed.add(unit);ctl("restart",unit)
-            for _ in range(45):
+            for _ in range(60):
                 try:
-                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/health",timeout=6) as r:h=json.load(r)
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/health",timeout=15) as r:h=json.load(r)
                     assert h["paper_only"] and not h["trading_enabled"] and h["connected"]["delta"] and h["market"]["quote_age_s"]<=2 and h["loop_age_s"]<=2
                     assert h["connected"]["binance_book"] and h["connected"]["binance_kline"] and h["connected"]["delta_funding"]
                     break

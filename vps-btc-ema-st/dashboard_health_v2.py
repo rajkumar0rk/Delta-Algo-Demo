@@ -334,7 +334,7 @@ def _systemd():
             ["systemctl","--user","list-units","--all","--plain","--no-legend",
              "--no-pager","delta-algo-demo*"],
             stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
-            check=False,text=True,timeout=2)
+            check=False,text=True,timeout=8)
     except (OSError,subprocess.TimeoutExpired):return {}
     if proc.returncode!=0:return {}
     units={}
@@ -668,7 +668,7 @@ class SnapshotGate:
             value=load()
             self.value=value;self.started=self.clock()
             return value
-_dashboard_gate=SnapshotGate(ttl=2.0)
+_dashboard_gate=SnapshotGate(ttl=5.0)
 
 @app.get("/api/dashboard")
 def dashboard():

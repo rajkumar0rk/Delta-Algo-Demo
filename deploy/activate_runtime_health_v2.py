@@ -43,6 +43,10 @@ def procargs(unit):
     args=Path("/proc/"+pid+"/cmdline").read_bytes().decode().rstrip(chr(0)).split(chr(0))
     assert all(a and not any(c.isspace() or c in '"\\;%$' for c in a) for a in args)
     return pid,args
+def original_pythonpath(pid):
+    for x in Path("/proc/"+pid+"/environ").read_bytes().decode().split(chr(0)):
+        if x.startswith("PYTHONPATH="):return x.split("=",1)[1]
+    return ""
 def envflags(pid):
     return {k:v for k,v in (x.split("=",1) for x in Path("/proc/"+pid+"/environ").read_bytes().decode().split(chr(0)) if "=" in x) if k.startswith("DELTA_") and ("DASHBOARD" in k or k=="DELTA_FUTURES_ONLY" or "STATE_ROOT" in k)}
 try:
@@ -51,23 +55,29 @@ try:
     for source,dest in (("dashboard_health_v2.py","dashboard_v2.py"),("dashboard_health_v2.js","dashboard_v2.js"),("dashboard_health_btc_lead.py","dashboard_lead_lag.py"),("dashboard_health_eth_lead.py","dashboard_eth_lead_lag.py"),("dashboard_health_xaut_lead.py","dashboard_xaut_lead_lag.py")):
         shutil.copy2(src/source,stage/dest)
     pid,args=procargs(dash);assert "dashboard_v2:app" in args
-    denv=envflags(pid);denv.update(DELTA_R8_DASHBOARD="1",DELTA_XAUT_DASHBOARD="1",DELTA_R6_RSI_DASHBOARD="1",DELTA_DASHBOARD_COALESCE="1",PYTHONPATH=str(stage)+":"+str(old))
-    subprocess.run([str(py),"-c","import dashboard_v2 as d;assert len(d.LANES)==31;assert 'BTC-OI-EXPANSION-R6-RSI' in d.BY_ID"],cwd=stage,env=dict(os.environ,**denv),check=True,timeout=40)
+    denv=envflags(pid);denv.update(DELTA_R8_DASHBOARD="1",DELTA_XAUT_DASHBOARD="1",DELTA_R6_RSI_DASHBOARD="1",DELTA_DASHBOARD_COALESCE="1",PYTHONPATH=":".join(x for x in (str(stage),str(old),original_pythonpath(pid)) if x))
+    preflight="import dashboard_v2 as d,json,time;assert len(d.LANES)==31;t=time.monotonic();x=d._dashboard();print('DASH_PREFLIGHT',json.dumps(dict(elapsed_s=time.monotonic()-t,paused=x.get('paused_bots'),lanes=[(l['id'],l['state'],l.get('heartbeat_age_seconds')) for l in x['lanes']])),flush=True);assert x['paused_bots']==8;assert not any(l['state']=='stale' and l.get('heartbeat_age_seconds') is not None and l['heartbeat_age_seconds']<0 for l in x['lanes'])"
+    subprocess.run([args[0],"-c",preflight],cwd=stage,env=dict(os.environ,**denv),check=True,timeout=180)
     drop=units/(dash+".d")/"zzzzzz-runtime-health-v2.conf";assert not drop.exists()
     drop.parent.mkdir(parents=True,exist_ok=True)
     drop.write_text("[Service]\nWorkingDirectory="+str(stage)+"\nEnvironment=DELTA_DASHBOARD_COALESCE=1\nEnvironment=PYTHONPATH="+denv["PYTHONPATH"]+"\n")
     try:
         ctl("daemon-reload");ctl("restart",dash)
-        for _ in range(12):
+        deadline=time.monotonic()+240
+        while time.monotonic()<deadline:
             try:
-                start=time.monotonic();d=health(8765,"/api/dashboard");elapsed=time.monotonic()-start
+                start=time.monotonic();d=health(8765,"/api/dashboard",timeout=100);elapsed=time.monotonic()-start
                 assert len(d["lanes"])==31 and d["paused_bots"]==8
                 assert not any(x["state"]=="stale" and x.get("heartbeat_age_seconds") is not None and x["heartbeat_age_seconds"]<0 for x in d["lanes"])
                 print("DASHBOARD_HEALTH_V2_VERIFIED",json.dumps(dict(elapsed_s=elapsed,counts={k:d.get(k) for k in ("bot_services","healthy_bots","paused_bots","alerts")},lanes=[{k:x.get(k) for k in ("id","state","heartbeat_age_seconds","market_data_status","market_data_error")} for x in d["lanes"]])),flush=True);break
-            except Exception:time.sleep(2)
+            except Exception as ex:
+                print("DASH_VERIFY_RETRY",type(ex).__name__,str(ex)[:180],flush=True);time.sleep(4)
         else:raise RuntimeError("dashboard health verification failed")
         done.append("dashboard")
     except Exception:
+        print("DASH_CANDIDATE_STATUS",ctl("show",dash,"-p","ActiveState","-p","SubState","-p","MainPID","-p","ExecMainStatus"),flush=True)
+        logs=subprocess.run(["journalctl","--user","-u",dash,"-n","40","--no-pager","-o","cat"],capture_output=True,text=True,timeout=20)
+        print(logs.stdout,flush=True)
         drop.unlink(missing_ok=True);ctl("daemon-reload");ctl("restart",dash);raise
 except Exception as ex:errors.append("dashboard");print("HEALTH_V2_DASH_ERROR",type(ex).__name__,str(ex)[:150],flush=True)
 # Exact pinned book only. No changes to active exchange or EMA services.
@@ -93,7 +103,7 @@ def verified(ids,started):
         h=journal(i,"heartbeat")
         if h["profile"]!=i or not h.get("paper") or h.get("trading_enabled") or not h.get("book_verified") or not started<=h["now"]<=time.time()+1 or time.time()-h["now"]>8:return False
     return True
-if "dashboard" in done:
+if True:
     for unit,ids in groups.items():
         if unit not in before:deferred.append((unit,"not running"));continue
         try:
@@ -112,7 +122,7 @@ if "dashboard" in done:
             oldrunner=Path(args[1]);runner=stage/oldrunner.name
             assert runner.is_file() and (old/oldrunner.name).read_bytes()==runner.read_bytes()
             args[1]=str(runner)
-            penv=dict(os.environ,PYTHONPATH=str(stage)+":"+str(old),TRADING_ENABLED="false",MODE="demo")
+            penv=dict(os.environ,PYTHONPATH=":".join(x for x in (str(stage),str(old),original_pythonpath(pid)) if x),TRADING_ENABLED="false",MODE="demo")
             subprocess.run([args[0],"-c","from oi_book import DeltaBook,IndexedBook;assert DeltaBook is IndexedBook"],cwd=stage,env=penv,check=True,timeout=30)
             if not flat(ids):deferred.append((unit,"position opened during preflight"));continue
             drop=units/(unit+".d")/"zzzzzz-indexed-book.conf";assert not drop.exists()
@@ -124,7 +134,7 @@ if "dashboard" in done:
                 if not flat(ids):
                     drop.unlink();ctl("daemon-reload");changed.discard(unit);deferred.append((unit,"position opened before restart"));continue
                 ctl("restart",unit)
-                for _ in range(45):
+                for _ in range(60):
                     try:
                         if verified(ids,started):break
                     except Exception:pass

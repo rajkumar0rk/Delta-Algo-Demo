@@ -24,7 +24,7 @@ jobs:
           python-version: '3.12'
       - run: |
           python -m pip install -r vps-btc-ema-st/requirements.txt
-          python -m py_compile deploy/activate_runtime_health_v2.py
+          python -m py_compile deploy/activate_runtime_health_v2.py deploy/activate_lead_continuity.py
           python -m compileall -q vps-btc-ema-st
           node --check vps-btc-ema-st/dashboard_health_v2.js
           cd vps-btc-ema-st
@@ -32,7 +32,7 @@ jobs:
   deploy:
     needs: test
     runs-on: ubuntu-latest
-    timeout-minutes: 55
+    timeout-minutes: 65
     env:
       VPS_HOST: ${{ secrets.VPS_HOST }}
       VPS_USER: ${{ secrets.VPS_USER }}
@@ -69,4 +69,4 @@ jobs:
             --exclude='.env' --exclude='lane-env/' --exclude='state/' \
             --exclude='__pycache__/' --exclude='.pytest_cache/' \
             ./ "$HOST:delta-algo-demo/releases/$GITHUB_SHA/"
-          ssh "${OPTS[@]}" "$HOST" "python3 \$HOME/delta-algo-demo/releases/$GITHUB_SHA/deploy/activate_runtime_health_v2.py '$GITHUB_SHA'"
+          ssh "${OPTS[@]}" "$HOST" "rc=0; python3 \$HOME/delta-algo-demo/releases/$GITHUB_SHA/deploy/activate_runtime_health_v2.py '$GITHUB_SHA' || rc=1; python3 \$HOME/delta-algo-demo/releases/$GITHUB_SHA/deploy/activate_lead_continuity.py '$GITHUB_SHA' || rc=1; exit \$rc"

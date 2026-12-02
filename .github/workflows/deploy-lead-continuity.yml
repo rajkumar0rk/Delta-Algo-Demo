@@ -1,13 +1,5 @@
 name: Isolate Lead-Lag candle continuity failures from quote protection
 on:
-  push:
-    branches: [main]
-    paths:
-      - .github/workflows/deploy-lead-continuity.yml
-      - deploy/activate_lead_continuity.py
-      - vps-btc-ema-st/lead_lag_continuity_service.py
-      - vps-btc-ema-st/eth_lead_lag_continuity_service.py
-      - vps-btc-ema-st/xaut_lead_lag_continuity_service.py
   workflow_dispatch:
 permissions:
   contents: read
