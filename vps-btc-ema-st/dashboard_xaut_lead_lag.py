@@ -81,8 +81,8 @@ def open_lane(path,id,h=None,now=None):
         equity=cash if fresh and not p else None;unreal=None
         if p and qfresh and number(cash) and p["funding_complete"]:
             px=live["delta_bid"] if p["side"]==1 else live["delta_ask"]
-            unreal=p["side"]*(px-p["entry"])*.05
-            equity=cash+max(-p["margin"],unreal-px*.05*p["fee_rate"]+p["funding"])
+            unreal=p["side"]*(px-p["entry"])*.005
+            equity=cash+max(-p["margin"],unreal-px*.005*p["fee_rate"]+p["funding"])
         pos=dict(side="buy" if p["side"]==1 else "sell",entry=p["entry"],entry_time=p["entry_at"],contracts=5,qty=.005,margin_usd=p["margin"],strategy_profile=id) if p else None
         ticker=dict(last=(live["delta_bid"]+live["delta_ask"])/2,best_bid=live["delta_bid"],best_ask=live["delta_ask"],ts=live["signal_observed_at"],source=SOURCE) if qfresh else None
         vals=dict(heartbeat=dict(now=now-age if fresh else None,market_data_status=status,market_data_source=SOURCE,last_error_category=";".join(reasons) if reasons else None,execution_transport="websocket",lead_lag_metrics=dict(health_reasons=reasons,signal=pair if id==IDS[0] else live,connected=connected,market=market,completed_pairs=h.get("completed_pairs"),unfilled=s.get("unfilled"),missing_funding=s.get("missing_funding"),unknown_net_trades=unknown)),paper_position=pos,paper_wallet=cash,paper_equity_bid_estimate=equity,paper_stats=stats,paper_exit_pending=p.get("pending_exit") if p else None,last_market_bar=stamp(pair.get("minute_end")) if id==IDS[0] else None,ticker=ticker,lead_lag_margin_used=p["margin"] if p else 0.,lead_lag_unrealized=unreal)
