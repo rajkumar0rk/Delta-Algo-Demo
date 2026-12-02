@@ -18,29 +18,43 @@ def available():
 def http(port,path):
     with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}",timeout=15) as r:return json.load(r)
 before=running();assert not any("rsi14" in u.lower() for u in before),"RSI pause not preserved"
+r8_units={"delta-algo-demo-"+a+"-OI-RETEST-R8-FROZEN.service" for a in ("BTC","ETH")}
+# Known failed first release never created a journal: stop its restart loop.
+for asset in ("BTC","ETH"):
+    id=asset+"-OI-RETEST-R8-FROZEN";unit="delta-algo-demo-"+id+".service";file=units/unit
+    state=root/"shared/state/demo"/id
+    if file.is_file() and not (state/"version_c.sqlite3").exists():
+        content=file.read_text();assert "Environment=TRADING_ENABLED=false\n" in content and str(root/"shared/r8/releases")+"/" in content and "--state-dir "+str(state) in content
+        ctl("disable","--now",unit);print("R8_FAILED_START_LOOP_STOPPED",id,flush=True)
 assert available()>=262144,"insufficient headroom for two additional lanes"
 h=http(8776,"/health");assert h["connected"] and all(h["symbols"][a+"USD"]["book_verified"] for a in ("BTC","ETH"))
-# Reuse the existing venv and relay dependencies, never upgrade them in place.
+# Install only the missing dependency into the immutable R8 release; never modify other runners or their venv.
 target.mkdir(parents=True,exist_ok=True,mode=0o700)
 for p in src.glob("*.py"):shutil.copy2(p,target/p.name)
+subprocess.run([str(py),"-m","pip","install","--disable-pip-version-check","--no-deps","--target",str(target),"websocket-client>=1.8,<2"],check=True,timeout=90)
 relay_pid=ctl("show","delta-algo-demo-shared-l2.service","-p","MainPID","--value")
 relay_cwd=Path(os.readlink("/proc/"+relay_pid+"/cwd"))
 env=dict(os.environ,PYTHONPATH=str(target)+":"+str(relay_cwd),MODE="demo",TRADING_ENABLED="false",DELTA_RESILIENT_PUBLIC_FEED="1",DELTA_SHARED_L2_URL="ws://127.0.0.1:8776/ws",DELTA_OI_POLL_SECONDS="600")
-subprocess.run([str(py),"-c","import oi_retest_r8_runner,eth_oi_retest_r8_runner;oi_retest_r8_runner.poll_oi();eth_oi_retest_r8_runner.poll_oi()"],cwd=target,env=env,check=True,timeout=40)
+subprocess.run([str(py),"-c","import websocket,oi_retest_r8_runner,eth_oi_retest_r8_runner;assert callable(websocket.create_connection);print(\"R8_WEBSOCKET_DEPENDENCY\",websocket.__version__);oi_retest_r8_runner.poll_oi();eth_oi_retest_r8_runner.poll_oi()"],cwd=target,env=env,check=True,timeout=40)
 done=[];errors=[]
 for asset in ("BTC","ETH"):
     id=asset+"-OI-RETEST-R8-FROZEN";unit="delta-algo-demo-"+id+".service";file=units/unit
     state=root/"shared/state/demo"/id;runner=("eth_" if asset=="ETH" else "")+"oi_retest_r8_runner.py"
     try:
         assert available()>=196608,"memory headroom"
-        if file.exists():
-            assert ctl("is-active",unit,check=False)=="active","existing inactive R8 requires review"
+        if file.exists() and (state/"version_c.sqlite3").exists():
+            assert ctl("is-active",unit,check=False)=="active","existing journal requires guarded review"
         else:
+            if file.exists():
+                content=file.read_text();assert "Environment=TRADING_ENABLED=false\n" in content and str(root/"shared/r8/releases")+"/" in content and "--state-dir "+str(state) in content
+                assert ctl("show",unit,"-p","MainPID","--value")=="0"
             state.mkdir(parents=True,exist_ok=True,mode=0o700)
             assert not (state/"version_c.sqlite3").exists(),"existing journal requires review"
             units.mkdir(parents=True,exist_ok=True)
-            file.write_text("\n".join(["[Unit]","Description="+id,"After=network-online.target","[Service]","Type=simple","WorkingDirectory="+str(target),"Environment=MODE=demo","Environment=TRADING_ENABLED=false","Environment=DELTA_RESILIENT_PUBLIC_FEED=1","Environment=DELTA_SHARED_L2_URL=ws://127.0.0.1:8776/ws","Environment=DELTA_OI_POLL_SECONDS=600","Environment=PYTHONPATH="+env["PYTHONPATH"],"ExecStart="+str(py)+" "+str(target/runner)+" --state-dir "+str(state),"Restart=on-failure","RestartSec=10","[Install]","WantedBy=default.target",""]))
-            ctl("daemon-reload");ctl("enable","--now",unit)
+            tmp=file.with_suffix(".tmp")
+            tmp.write_text("\n".join(["[Unit]","Description="+id,"After=network-online.target","[Service]","Type=simple","WorkingDirectory="+str(target),"Environment=MODE=demo","Environment=TRADING_ENABLED=false","Environment=DELTA_RESILIENT_PUBLIC_FEED=1","Environment=DELTA_SHARED_L2_URL=ws://127.0.0.1:8776/ws","Environment=DELTA_OI_POLL_SECONDS=600","Environment=PYTHONPATH="+env["PYTHONPATH"],"ExecStart="+str(py)+" "+str(target/runner)+" --state-dir "+str(state),"Restart=on-failure","RestartSec=10","[Install]","WantedBy=default.target",""]))
+            tmp.chmod(0o644);tmp.replace(file)
+            ctl("daemon-reload");ctl("reset-failed",unit,check=False);ctl("enable","--now",unit)
         for _ in range(60):
             try:
                 with sqlite3.connect((state/"version_c.sqlite3").as_uri()+"?mode=ro",uri=True,timeout=3) as db:
@@ -53,9 +67,13 @@ for asset in ("BTC","ETH"):
     except Exception as e:
         print("R8_ERROR",id,type(e).__name__,str(e)[:200],flush=True);errors.append(id)
         print(ctl("status",unit,"--no-pager","-n","8",check=False),flush=True)
+        logs=subprocess.run(["journalctl","--user","-u",unit,"-n","25","--no-pager","-o","cat"],capture_output=True,text=True,timeout=15)
+        print(logs.stdout,flush=True)
         # Keep journal; disable only a new flat, unhealthy lane.
-        if unit not in before:
+        if unit in r8_units:
             try:
+                if not (state/"version_c.sqlite3").exists():
+                    ctl("disable","--now",unit);continue
                 with sqlite3.connect((state/"version_c.sqlite3").as_uri()+"?mode=ro",uri=True,timeout=3) as db:s=json.loads(db.execute("SELECT payload FROM state WHERE id=1").fetchone()[0])
                 if not s.get("position") and not s.get("pending"):ctl("disable","--now",unit)
             except Exception:pass
@@ -96,6 +114,6 @@ if len(done)==2:
         except Exception:
             drop.unlink(missing_ok=True);ctl("daemon-reload");ctl("restart",dash);raise
     except Exception as e:errors.append("dashboard");print("R8_DASHBOARD_ERROR",type(e).__name__,str(e)[:200],flush=True)
-after=running();unexpected={u:(pid,after.get(u)) for u,pid in before.items() if u!=dash and after.get(u)!=pid}
+after=running();unexpected={u:(pid,after.get(u)) for u,pid in before.items() if u!=dash and u not in r8_units and after.get(u)!=pid}
 print("R8_DEPLOY_RESULT",json.dumps(dict(verified=done,errors=errors,unexpected_pid_changes=unexpected,available_ram_mib=available()/1024)),flush=True)
 if errors or unexpected or len(done)!=2:sys.exit(3)
