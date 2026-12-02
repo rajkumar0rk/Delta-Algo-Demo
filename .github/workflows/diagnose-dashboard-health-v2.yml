@@ -1,0 +1,54 @@
+name: Diagnose dashboard health rollout failure
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/diagnose-dashboard-health-v2.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit-diagnosis:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read dashboard startup logs and exact HTTP error
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          for v in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS";do
+            [[ -n "$v" ]] || exit 2
+          done
+          key="$RUNNER_TEMP/inspect_eth_key";known="$RUNNER_TEMP/inspect_eth_hosts"
+          printf '%s\n' "$VPS_SSH_KEY" > "$key";printf '%s\n' "$VPS_KNOWN_HOSTS" > "$known"
+          chmod 600 "$key" "$known"
+          trap 'rm -f "$key" "$known"' EXIT
+          ssh -i "$key" -p "${VPS_PORT:-22}" -o StrictHostKeyChecking=yes \
+            -o "UserKnownHostsFile=$known" -o IdentitiesOnly=yes \
+            -o BatchMode=yes -o ConnectTimeout=15 \
+            "$VPS_USER@$VPS_HOST" 'bash -s' <<'REMOTE'
+          set -Eeuo pipefail
+          ROOT="$HOME/delta-algo-demo"
+          APP="$ROOT/current/vps-btc-ema-st"
+          export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          systemctl --user show delta-algo-demo-dashboard.service -p ActiveState -p SubState -p MainPID -p NRestarts -p WorkingDirectory -p Result -p ExecMainStatus -p DropInPaths
+          journalctl --user -u delta-algo-demo-dashboard.service --since "-20 minutes" -n 100 --no-pager -o cat
+          python3 - <<'PY'
+          import urllib.request,json,time
+          for path in ("/health","/api/dashboard"):
+              try:
+                  t=time.monotonic()
+                  with urllib.request.urlopen("http://127.0.0.1:8765"+path,timeout=40) as r:
+                      d=json.load(r);print("DASH_HTTP",path,r.status,round(time.monotonic()-t,3),{k:d.get(k) for k in ("bot_services","paused_bots","healthy_bots","alerts")})
+              except Exception as e:print("DASH_HTTP_ERROR",path,type(e).__name__,str(e)[:200])
+          PY
+          REMOTE
