@@ -44,7 +44,7 @@ def test_independent_wallet_execution_and_gap(mod):
     assert e.state["profile"]==mod.ID
     e.state["pending"]=[t,1,"entry"]
     e.book(t,[(price-0.1,5)],[(price,5)])
-    p=e.state["position"];assert p["entry"]==price and p["stop"]==995 and p["target"]==1015
+    p=e.state["position"];assert p["entry"]==price and p["stop"]==pytest.approx(995) and p["target"]==pytest.approx(1015)
     e.book(t+NS,[(1010.,5)],[(1010.1,5)])
     assert p["mfe_points"]==10 and p["tp_reached_pct"]==pytest.approx(100*10/15)
     e.retest.step(t,1,101,100,90);e.gap(t+2*NS,"test")

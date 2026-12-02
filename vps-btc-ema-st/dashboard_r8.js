@@ -143,8 +143,8 @@ function renderDetails(){
   appendTextRow(config,"Completed candle pairs",number(m.completed_pairs));
   appendTextRow(config,"Unfilled entries",number(m.unfilled));
   appendTextRow(config,"Funding","Modeled; missing evidence not treated as zero");
- }else if(/^(BTC|ETH)-OI-EXPANSION-R6-FROZEN$/.test(s.profile)){
-  appendTextRow(config,"Signal logic","OI +0.5% · prior 5M range breakout 0.05% · 15s evaluation");
+ }else if(/^(BTC|ETH)-OI-(EXPANSION-R6|RETEST-R8)-FROZEN$/.test(s.profile)){
+  appendTextRow(config,"Signal logic",/-OI-RETEST-R8-FROZEN$/.test(s.profile)?"OI +0.5% · breakout → retest → reclaim · 15s evaluation":"OI +0.5% · prior 5M range breakout 0.05% · 15s evaluation");
   appendTextRow(config,"Execution","CRC-verified top 10 book · 250ms simulated delay");
   appendTextRow(config,"Stop / target","0.5% / 1.5%");
   appendTextRow(config,"Max hold / cooldown","4h / 5m");

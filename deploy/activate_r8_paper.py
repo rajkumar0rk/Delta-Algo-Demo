@@ -68,6 +68,10 @@ if len(done)==2:
         for p in old.iterdir():
             if p.is_file() and p.suffix in (".py",".js",".html",".css"):shutil.copy2(p,stage/p.name)
             elif p.is_dir() and p.name in ("static","templates"):shutil.copytree(p,stage/p.name,dirs_exist_ok=True)
+        for name in ("state","lane-env"):
+            p=stage/name
+            if not p.exists():p.symlink_to((old/name).resolve(),target_is_directory=True)
+            assert p.resolve()==(old/name).resolve()
         shutil.copy2(src/"dashboard_r8.py",stage/"dashboard_v2.py");shutil.copy2(src/"dashboard_r8.js",stage/"dashboard_v2.js")
         # Preserve dashboard env, state root, user service flags and original executable.
         old_pid=before[dash];args=Path("/proc/"+old_pid+"/cmdline").read_bytes().decode().rstrip(chr(0)).split(chr(0))

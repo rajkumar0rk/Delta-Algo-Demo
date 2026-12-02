@@ -5,6 +5,8 @@ on:
     paths:
       - .github/workflows/deploy-r8-paper.yml
       - deploy/activate_r8_paper.py
+      - vps-btc-ema-st/dashboard_r8.js
+      - vps-btc-ema-st/tests/test_oi_retest_r8.py
   workflow_dispatch:
 permissions:
   contents: read
