@@ -1,0 +1,79 @@
+name: Audit all stale strategy services
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/audit-stale-services.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit-diagnosis:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read live dashboard, journals, process health and VPS pressure
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          for v in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS";do
+            [[ -n "$v" ]] || exit 2
+          done
+          key="$RUNNER_TEMP/inspect_eth_key";known="$RUNNER_TEMP/inspect_eth_hosts"
+          printf '%s\n' "$VPS_SSH_KEY" > "$key";printf '%s\n' "$VPS_KNOWN_HOSTS" > "$known"
+          chmod 600 "$key" "$known"
+          trap 'rm -f "$key" "$known"' EXIT
+          ssh -i "$key" -p "${VPS_PORT:-22}" -o StrictHostKeyChecking=yes \
+            -o "UserKnownHostsFile=$known" -o IdentitiesOnly=yes \
+            -o BatchMode=yes -o ConnectTimeout=15 \
+            "$VPS_USER@$VPS_HOST" 'bash -s' <<'REMOTE'
+          set -Eeuo pipefail
+          ROOT="$HOME/delta-algo-demo"
+          APP="$ROOT/current/vps-btc-ema-st"
+          export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          python3 - "$ROOT" <<'PY'
+          import json,sys,time,subprocess,urllib.request,collections,sqlite3
+          from pathlib import Path
+          root=Path(sys.argv[1]);now=time.time()
+          def fetch(port):
+              with urllib.request.urlopen("http://127.0.0.1:"+str(port)+("/api/dashboard" if port==8765 else "/health"),timeout=35) as r:return json.load(r)
+          def ctl(*args):
+              return subprocess.run(["systemctl","--user",*args],capture_output=True,text=True,timeout=15).stdout.strip()
+          d=fetch(8765);print("DASHBOARD_COUNTS",{k:d.get(k) for k in ("bot_services","paper_services","total_services")},flush=True)
+          units=set()
+          for l in d["lanes"]:
+              fields=("id","state","service","service_state","heartbeat_age_seconds","market_data_status","market_data_error","configuration_error","position","pending","exit_pending")
+              r={k:l.get(k) for k in fields}
+              r["position"]=bool(r["position"])
+              print("LANE",json.dumps(r),flush=True)
+              if l["state"] in ("stale","degraded","journal_error","offline","config_error","halted"):
+                  units.add(l["service"])
+          for u in sorted(units):
+              print("SUSPECT_UNIT",u,ctl("show",u,"-p","ActiveState","-p","SubState","-p","MainPID","-p","NRestarts","-p","Result","-p","WorkingDirectory","-p","MemoryCurrent","-p","CPUUsageNSec").replace("\n"," "),flush=True)
+              # Summarize journal errors without printing secrets or raw payloads.
+              log=subprocess.run(["journalctl","--user","-u",u,"--since","-2 hours","--no-pager","-o","cat","-n","600"],capture_output=True,text=True,timeout=15).stdout
+              keys=("stale_local","book_silence","sequence gap","socket_closed","ConnectionTimeout","Traceback","MemoryError","OOM","journal durability","database is locked","writer failed","ModuleNotFoundError","403 Forbidden","429 Too Many","funding_heartbeat_missing","funding_receive_timeout")
+              print("SUSPECT_LOG_COUNTS",u,{k:log.count(k) for k in keys if k in log},flush=True)
+          for port in (8770,8771,8776,8774,8775,8779):
+              try:
+                  h=fetch(port)
+                  print("FEED",port,json.dumps({k:h.get(k) for k in ("connected","error","errors","generation","gaps","symbols","upstream","local_clients","market","loop_age_s")}),flush=True)
+              except Exception as e:print("FEED_ERROR",port,type(e).__name__,flush=True)
+          for f in ("/proc/meminfo","/proc/loadavg","/proc/pressure/cpu","/proc/pressure/memory","/proc/pressure/io"):
+              p=Path(f)
+              if p.exists():
+                  s=p.read_text()
+                  if f.endswith("meminfo"):s="\n".join(x for x in s.splitlines() if x.startswith(("MemTotal:","MemAvailable:","SwapTotal:","SwapFree:")))
+                  print("RESOURCE",f,s.replace("\n","; "),flush=True)
+          print("PROCESS_CPU",subprocess.check_output(["ps","-eo","pid,pcpu,rss,comm","--sort=-pcpu"],text=True).splitlines()[:18],flush=True)
+          PY
+          REMOTE
