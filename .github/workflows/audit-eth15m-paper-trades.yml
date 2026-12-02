@@ -79,4 +79,13 @@ jobs:
           # Hex blocks with separators avoid accidental redaction of random base64.
           openssl pkeyutl -encrypt -pubin -inkey "$RUNNER_TEMP/eth15m-public.pem" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -in "$RUNNER_TEMP/eth15m-pass" | od -An -v -tx1 | awk '{print "ETH_KEY",$0}'
           od -An -v -tx1 -w64 "$RUNNER_TEMP/eth15m-enc" | awk '{print "ETH_DATA",$0}'
+          mkdir -p "$RUNNER_TEMP/eth-audit-encrypted"
+          cp "$RUNNER_TEMP/eth15m-enc" "$RUNNER_TEMP/eth-audit-encrypted/report.enc"
+          openssl pkeyutl -encrypt -pubin -inkey "$RUNNER_TEMP/eth15m-public.pem" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -in "$RUNNER_TEMP/eth15m-pass" -out "$RUNNER_TEMP/eth-audit-encrypted/key.enc"
           echo "ETH15M_AUDIT_COMPLETE"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eth15m-encrypted-ledger
+          path: ${{ runner.temp }}/eth-audit-encrypted
+          retention-days: 1
+          if-no-files-found: error
