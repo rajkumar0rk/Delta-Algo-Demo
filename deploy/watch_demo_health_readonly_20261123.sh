@@ -22,6 +22,12 @@ lanes=data.get("lanes")
 # Dashboard inventory verified by grouped deployment 46915108823.
 # Grouped lanes remain individually accountable even when their old units are disabled.
 expected=set(["BTC_futures","ETH_futures","BTC_futures_paper15m","ETH_futures_paper15m","BTC_rsi14_version_c","btc_rsi14_fixed_trailing","btc_rsi14_chandelier","btc_rsi14_swing_chandelier_d","eth_rsi14_fixed_trailing","eth_rsi14_chandelier","eth_rsi14_continuation","eth_rsi14_swing_chandelier_d","BTC-OI-EXPANSION-R6-FROZEN","BTC-OI-EXPANSION-R6-RSI","BTC-OI-RETEST-R8-FROZEN","BTC-FLOW-REVERSAL-R19-FROZEN","BTC-FLOW-REVERSAL-R23-FROZEN","BTC-LEAD-LAG-1M","BTC-LEAD-LAG-L1","ETH-OI-EXPANSION-R6-FROZEN","ETH-OI-RETEST-R8-FROZEN","ETH-FLOW-REVERSAL-R19-FROZEN","ETH-FLOW-REVERSAL-R23-FROZEN","ETH-LEAD-LAG-1M","ETH-LEAD-LAG-L1","XAUT-OI-EXPANSION-R6-FROZEN","XAUT-OI-RETEST-R8-FROZEN","XAUT-FLOW-REVERSAL-R19-FROZEN","XAUT-FLOW-REVERSAL-R23-FROZEN","XAUT-LEAD-LAG-1M","XAUT-LEAD-LAG-L1"])
+from pathlib import Path
+retired=Path.home()/"delta-algo-demo/shared/retired-xaut-lead-lag/retired.json"
+if retired.is_file():
+    marker=json.loads(retired.read_text())
+    if set(marker.get("ids",[]))!={"XAUT-LEAD-LAG-1M","XAUT-LEAD-LAG-L1"}:raise SystemExit("HEALTH_WATCH_FAILURE=invalid_retirement_manifest")
+    expected.difference_update(marker["ids"])
 if not isinstance(lanes,list):
     raise SystemExit("HEALTH_WATCH_FAILURE=missing_strategy_inventory")
 actual=[l.get("id") for l in lanes]
