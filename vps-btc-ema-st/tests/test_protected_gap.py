@@ -78,3 +78,11 @@ def test_rest_quote_validation_and_exact_symbol():
     with pytest.raises(ValueError):parse_rest_quote(q,"ETHUSD",T)
     with pytest.raises(ValueError):parse_rest_quote(q,"BTCUSD",T+3*NS)
     with pytest.raises(ValueError):parse_rest_quote(dict(q,quotes=dict(q["quotes"],bid_size="nan")),"BTCUSD",T)
+
+@pytest.mark.parametrize("runner", ["grouped_l2_runner.py", "xaut_l2_runner.py"])
+def test_cli_namespace_not_rebound_by_book_levels(runner):
+    import ast
+    tree = ast.parse((Path(__file__).resolve().parents[1] / runner).read_text())
+    main = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main")
+    stores = [n for n in ast.walk(main) if isinstance(n, ast.Name) and n.id == "a" and isinstance(n.ctx, ast.Store)]
+    assert len(stores) == 1, "CLI namespace must not be overwritten by market data"
