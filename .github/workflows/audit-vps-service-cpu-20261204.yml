@@ -1,0 +1,67 @@
+name: Measure CPU by VPS service
+on:
+  push:
+    branches: ['audit/vps-service-cpu-20261204']
+    paths: ['.github/workflows/audit-vps-service-cpu-20261204.yml']
+permissions: {}
+jobs:
+  pressure-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    env:
+      HOST: ${{ secrets.VPS_HOST }}
+      LOGIN: ${{ secrets.VPS_USER }}
+      KEY: ${{ secrets.VPS_SSH_KEY }}
+      KNOWN: ${{ secrets.VPS_KNOWN_HOSTS }}
+      PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - name: Sample Linux counters; no service or order actions
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)"; trap 'rm -f "$d/key" "$d/hosts"; rmdir "$d"' EXIT
+          printf '%s\n' "$KEY" > "$d/key"
+          printf '%s\n' "$KNOWN" > "$d/hosts"
+          ssh -i "$d/key" -p "${PORT:-22}" -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/hosts" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 "$LOGIN@$HOST" 'python3 -' <<'PY'
+          import collections, json, os, re, time
+          from pathlib import Path
+          cg=Path('/sys/fs/cgroup')
+          def label(name):
+              v=name.lower()
+              for k in ('lead-lag','leadlag','compaction','collector','dashboard','relay','supertrend','donchian','vwap','rsi','ema','r19','r23','r6','r8','feed','watchdog'):
+                  if k in v:
+                      return k.replace('lead-lag','leadlag')
+              if any(k in v for k in ('delta','btc','eth','bot','trade','strategy','market')):
+                  return 'other trading service'
+              return 'other system service'
+          def snap():
+              stat=list(map(int,Path('/proc/stat').read_text().splitlines()[0].split()[1:9]))
+              units={}
+              for root, dirs, files in os.walk(cg):
+                  p=Path(root)
+                  if p.name.endswith('.service'):
+                      dirs[:]=[]
+                      try:
+                          val=int(next(l.split()[1] for l in (p/'cpu.stat').read_text().splitlines() if l.startswith('usage_usec ')))
+                          units[root]=val
+                      except (OSError,ValueError,StopIteration): pass
+              return time.monotonic(),stat,units
+          def report(a,b):
+              delta=[y-x for x,y in zip(a[1],b[1])]
+              total=max(sum(delta),1)
+              elapsed=b[0]-a[0]
+              rows=collections.defaultdict(list)
+              for key in a[2].keys() & b[2].keys():
+                  if b[2][key]>=a[2][key]:
+                      rows[label(Path(key).name)].append((b[2][key]-a[2][key])/elapsed/10000)
+              groups=[dict(group=k,one_core_pct=round(sum(v),2),services=len(v),busiest_unit_pct=round(max(v),2)) for k,v in rows.items() if sum(v)>=.1]
+              return dict(seconds=round(elapsed,1),load_1m=round(os.getloadavg()[0],2),guest_busy_pct=round(100*sum(delta[i] for i in (0,1,2,5,6))/total,2),host_steal_pct=round(100*delta[7]/total,2),disk_wait_pct=round(100*delta[4]/total,2),service_count=len(a[2].keys() & b[2].keys()),groups=sorted(groups,key=lambda x:-x['one_core_pct']))
+          first=prev=snap()
+          for n in range(3):
+              time.sleep(10)
+              end=snap()
+              print('CPU_WINDOW '+json.dumps(report(prev,end)),flush=True)
+              prev=end
+          print('CPU_TOTAL '+json.dumps(report(first,end)),flush=True)
+          PY
