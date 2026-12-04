@@ -29,6 +29,8 @@ jobs:
           cg=Path('/sys/fs/cgroup')
           def label(name):
               v=name.lower()
+              if v.startswith('user@'): return 'user service manager' 
+              if v in ('docker.service','containerd.service'): return 'container runtime'
               for k in ('lead-lag','leadlag','compaction','collector','dashboard','relay','supertrend','donchian','vwap','rsi','ema','r19','r23','r6','r8','feed','watchdog'):
                   if k in v:
                       return k.replace('lead-lag','leadlag')
@@ -40,9 +42,8 @@ jobs:
               units={}
               for root, dirs, files in os.walk(cg):
                   p=Path(root)
-                  if p.name.endswith('.service'):
-                      dirs[:]=[]
-                      try:
+                  if p.name.endswith(('.service','.scope')):
+                          try:
                           val=int(next(l.split()[1] for l in (p/'cpu.stat').read_text().splitlines() if l.startswith('usage_usec ')))
                           units[root]=val
                       except (OSError,ValueError,StopIteration): pass
@@ -52,9 +53,16 @@ jobs:
               total=max(sum(delta),1)
               elapsed=b[0]-a[0]
               rows=collections.defaultdict(list)
-              for key in a[2].keys() & b[2].keys():
-                  if b[2][key]>=a[2][key]:
-                      rows[label(Path(key).name)].append((b[2][key]-a[2][key])/elapsed/10000)
+              raw={k:b[2][k]-a[2][k] for k in a[2].keys() & b[2].keys() if b[2][k]>=a[2][k]}
+              children=collections.Counter()
+              for key,val in raw.items():
+                  for parent in Path(key).parents:
+                      p=str(parent)
+                      if p in raw:
+                          children[p]+=val
+                          break
+              for key,val in raw.items():
+                  rows[label(Path(key).name)].append(max(0,val-children[key])/elapsed/10000)
               groups=[dict(group=k,one_core_pct=round(sum(v),2),services=len(v),busiest_unit_pct=round(max(v),2)) for k,v in rows.items() if sum(v)>=.1]
               return dict(seconds=round(elapsed,1),load_1m=round(os.getloadavg()[0],2),guest_busy_pct=round(100*sum(delta[i] for i in (0,1,2,5,6))/total,2),host_steal_pct=round(100*delta[7]/total,2),disk_wait_pct=round(100*delta[4]/total,2),service_count=len(a[2].keys() & b[2].keys()),groups=sorted(groups,key=lambda x:-x['one_core_pct']))
           first=prev=snap()
