@@ -3,8 +3,9 @@ One upstream subscription, verified sequence/CRC; explicit disconnect on gaps.
 Never route around HTTP 403/429; wait before retrying the same official endpoint.
 """
 import asyncio,json,time
+from shared_recovery_quotes import RecoveryQuotes,fetch_ticker
 from aiohttp import web,ClientSession,ClientTimeout,WSMsgType,WSServerHandshakeError
-from oi_book import DeltaBook,BadBook
+from optimized_oi_book import DeltaBook,BadBook
 WS="wss://public-socket.india.delta.exchange"
 SYMBOLS=("BTCUSD","ETHUSD")
 INDEX={"BTCUSD":".DEXBTUSD","ETHUSD":".DEETHUSD"}
@@ -18,15 +19,25 @@ def snapshot(book,ts=None):
 class Relay:
     def __init__(self):
         self.books={s:DeltaBook(s) for s in SYMBOLS};self.last={}
-        self.book_ts={};self.clients=set();self.connected=False;self.error=None;self.generation=0;self.gaps=0
+        self.book_ts={};self.clients=set();self.connected_symbols=set();self.errors={};self.generation=0;self.gaps=0
+        self.symbol_gaps={s:0 for s in SYMBOLS};self.symbol_generation={s:0 for s in SYMBOLS}
+    @property
+    def connected(self):return all(s in self.connected_symbols for s in SYMBOLS)
+    @property
+    def error(self):return next(iter(self.errors.values()),None)
     def disconnect(self,client):
         _,q=client
         self.clients.discard(client)
         while not q.empty():q.get_nowait()
         q.put_nowait(None)
+    def reset_symbol(self,symbol):
+        self.connected_symbols.discard(symbol);self.books[symbol]=DeltaBook(symbol);self.book_ts.pop(symbol,None)
+        for key in tuple(self.last):
+            if key[0]==symbol:self.last.pop(key,None)
+        for c in tuple(self.clients):
+            if c[0]==symbol:self.disconnect(c)
     def reset(self):
-        self.connected=False;self.books={s:DeltaBook(s) for s in SYMBOLS};self.last={};self.book_ts={}
-        for c in tuple(self.clients):self.disconnect(c)
+        for symbol in SYMBOLS:self.reset_symbol(symbol)
     def accept(self,m,now):
         kind=m.get("type");sym=m.get("sy")
         if kind=="spot_price":
@@ -45,22 +56,25 @@ class Relay:
             try:q.put_nowait((now,m))
             except asyncio.QueueFull:self.disconnect(c)
     def attach(self,symbol,now):
-        if not self.connected or symbol not in SYMBOLS or now-self.last.get((symbol,"ob_updates"),0)>MAX_AGE:raise BadBook("book not fresh")
+        if symbol not in self.connected_symbols or now-self.last.get((symbol,"ob_updates"),0)>MAX_AGE:raise BadBook("book not fresh")
         q=asyncio.Queue(MAX_QUEUE);c=(symbol,q)
         q.put_nowait((self.last[(symbol,"ob_updates")],snapshot(self.books[symbol],self.book_ts.get(symbol))))
         self.clients.add(c);return c
     def status(self,now):
         return dict(connected=self.connected,error=self.error,generation=self.generation,gaps=self.gaps,clients=len(self.clients),
-            symbols={s:dict(book_verified=self.books[s].seq is not None and now-self.last.get((s,"ob_updates"),0)<=MAX_AGE,
+            symbols={s:dict(connected=s in self.connected_symbols,error=self.errors.get(s),generation=self.symbol_generation[s],gaps=self.symbol_gaps[s],book_verified=s in self.connected_symbols and self.books[s].seq is not None and now-self.last.get((s,"ob_updates"),0)<=MAX_AGE,
                 ages={k:round(now-self.last[(s,k)],3) if (s,k) in self.last else None for k in ("ob_updates","trades","funding_rate","spot_price")}) for s in SYMBOLS})
-    async def upstream(self,session):
+    async def upstream(self,session,symbol):
+        """Independent failure domain and backoff per asset; one public L2 connection per asset."""
         delay=1.
+        channels=[dict(name=k,symbols=[symbol]) for k in ("ob_updates","trades","funding_rate")]+[dict(name="spot_price",symbols=[INDEX[symbol]])]
         while True:
+            cancelled=False
             try:
                 async with session.ws_connect(WS,heartbeat=15,receive_timeout=12,max_msg_size=2**20) as ws:
-                    await ws.send_json({"type":"subscribe","payload":{"channels":CHANNELS}})
+                    await ws.send_json({"type":"subscribe","payload":{"channels":channels}})
                     await ws.send_json({"type":"enable_heartbeat"})
-                    self.connected=True;self.error=None;self.generation+=1
+                    self.connected_symbols.add(symbol);self.errors.pop(symbol,None);self.generation+=1;self.symbol_generation[symbol]+=1
                     started=time.monotonic()
                     while True:
                         try:event=await asyncio.wait_for(ws.receive(),1)
@@ -69,16 +83,22 @@ class Relay:
                         if event is not None:
                             if event.type!=WSMsgType.TEXT:raise BadBook("upstream_closed")
                             msg=json.loads(event.data)
-                            if isinstance(msg,dict):self.accept(msg,now)
-                        if now-started>10 and any(now-self.last.get((s,"ob_updates"),0)>5 for s in SYMBOLS):
+                            if isinstance(msg,dict):
+                                sy=msg.get("sy")
+                                if sy in (symbol,INDEX[symbol]):self.accept(msg,now)
+                        if now-started>10 and now-self.last.get((symbol,"ob_updates"),0)>5:
                             raise BadBook("upstream_book_silence")
-                        if all(self.books[s].seq is not None for s in SYMBOLS):delay=1.
-            except asyncio.CancelledError:raise
+                        if self.books[symbol].seq is not None:delay=1.
+            except asyncio.CancelledError:
+                cancelled=True;raise
             except WSServerHandshakeError as exc:
-                self.error="HTTP_"+str(exc.status)
+                self.errors[symbol]="HTTP_"+str(exc.status)
                 if exc.status in (403,429):delay=max(delay,120.)
-            except Exception as exc:self.error=type(exc).__name__+(":"+str(exc)[:100] if isinstance(exc,BadBook) else "")
-            finally:self.gaps+=1;self.reset()
+            except Exception as exc:
+                self.errors[symbol]=type(exc).__name__+(":"+str(exc)[:100] if isinstance(exc,BadBook) else "")
+            finally:
+                if not cancelled:self.gaps+=1;self.symbol_gaps[symbol]+=1
+                self.reset_symbol(symbol)
             await asyncio.sleep(delay);delay=min(300.,delay*2)
     async def subscribe(self,request):
         ws=web.WebSocketResponse(heartbeat=15,max_msg_size=8192);await ws.prepare(request)
@@ -116,10 +136,22 @@ def create_app():
     app=web.Application();relay=Relay()
     async def lifecycle(app):
         async with ClientSession(timeout=ClientTimeout(total=15,connect=8)) as session:
-            task=asyncio.create_task(relay.upstream(session))
-            yield
-            task.cancel();await asyncio.gather(task,return_exceptions=True)
+            app['recovery_quotes']=RecoveryQuotes(lambda s:fetch_ticker(session,s))
+            tasks=[asyncio.create_task(relay.upstream(session,s)) for s in SYMBOLS]
+            try:yield
+            finally:
+                for task in tasks:task.cancel()
+                await asyncio.gather(*tasks,return_exceptions=True)
+                await app['recovery_quotes'].close()
     async def health(request):return web.json_response(relay.status(time.monotonic()))
-    app.cleanup_ctx.append(lifecycle);app.router.add_get("/health",health);app.router.add_get("/ws",relay.subscribe)
+    async def risk_quote(request):
+        symbol=request.match_info["symbol"]
+        if symbol not in ("BTCUSD","ETHUSD","XAUTUSD"):raise web.HTTPNotFound()
+        # Explicit caller demand only. A locally stalled consumer may need a
+        # risk quote even while the upstream book is verified; no background poll.
+        q=await request.app["recovery_quotes"].quote(symbol)
+        if q is None:return web.json_response(dict(error="no_fresh_executable_quote"),status=503)
+        return web.json_response(q,headers={"Cache-Control":"no-store"})
+    app.cleanup_ctx.append(lifecycle);app.router.add_get("/health",health);app.router.add_get("/ws",relay.subscribe);app.router.add_get("/risk-quote/{symbol}",risk_quote)
     return app
 if __name__=="__main__":web.run_app(create_app(),host="127.0.0.1",port=8776,access_log=None)
