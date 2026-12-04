@@ -1,0 +1,67 @@
+name: Optimize VPS CPU hot paths
+on:
+  pull_request:
+    paths:
+      - vps-btc-ema-st/lead_lag_cpu_fastpath.py
+      - vps-btc-ema-st/tests/test_lead_lag_cpu_fastpath.py
+      - deploy/activate_cpu_hotpaths.py
+      - .github/workflows/deploy-cpu-hotpaths.yml
+  push:
+    branches: [main]
+    paths:
+      - vps-btc-ema-st/lead_lag_cpu_fastpath.py
+      - vps-btc-ema-st/tests/test_lead_lag_cpu_fastpath.py
+      - deploy/activate_cpu_hotpaths.py
+      - .github/workflows/deploy-cpu-hotpaths.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps
+  cancel-in-progress: false
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -m pip install -r vps-btc-ema-st/requirements.txt
+          python -m py_compile deploy/activate_cpu_hotpaths.py
+          cd vps-btc-ema-st
+          MODE=demo TRADING_ENABLED=false DELTA_DEMO_API_KEY='' DELTA_DEMO_API_SECRET='' python -m pytest -q tests/test_lead_lag_cpu_fastpath.py tests/test_lead_lag_demo_orders.py tests/test_lead_lag_demo_service.py
+          python -c 'from pathlib import Path; from lead_lag_cpu_fastpath import patch_dashboard; a,b=patch_dashboard(Path("dashboard_health_v2.js").read_text(),Path("dashboard_v3.js").read_text()); Path("/tmp/cpu-dashboard.js").write_text(a); Path("/tmp/cpu-compare.js").write_text(b)'
+          node --check /tmp/cpu-dashboard.js
+          node --check /tmp/cpu-compare.js
+  deploy:
+    if: github.event_name != 'pull_request'
+    needs: tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Deploy guarded CPU hot-path optimization
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          for v in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS"; do [[ -n "$v" ]]; done
+          key="$RUNNER_TEMP/lead_key";known="$RUNNER_TEMP/lead_known"
+          printf '%s\n' "$VPS_SSH_KEY" > "$key";printf '%s\n' "$VPS_KNOWN_HOSTS" > "$known"
+          chmod 600 "$key" "$known"
+          trap 'rm -f "$key" "$known"' EXIT
+          port="${VPS_PORT:-22}"
+          [[ "$port" =~ ^[0-9]+$ ]]
+          opts=(-i "$key" -p "$port" -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$known" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15)
+          host="$VPS_USER@$VPS_HOST"
+          ssh "${opts[@]}" "$host" "mkdir -p \$HOME/delta-algo-demo/releases/$GITHUB_SHA"
+          rsync -az -e "ssh -i $key -p $port -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$known -o IdentitiesOnly=yes -o BatchMode=yes" --exclude='.git/' --exclude='.env' --exclude='lane-env/' --exclude='state/' --exclude='.venv/' ./ "$host:delta-algo-demo/releases/$GITHUB_SHA/"
+          ssh "${opts[@]}" "$host" "\$HOME/delta-algo-demo/current/vps-btc-ema-st/.venv/bin/python \$HOME/delta-algo-demo/releases/$GITHUB_SHA/deploy/activate_cpu_hotpaths.py '$GITHUB_SHA'"
