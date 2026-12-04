@@ -49,7 +49,7 @@ class PublicFeedTests(unittest.TestCase):
         self.assertTrue(self.receive("bperp", q))
         q["data"]["a"][1][0] = "100"
         self.assertFalse(self.receive("bperp", q))
-        self.assertEqual([("depth", ("bperp", 2.5, 4.0), {"stamp": self.now})], self.p.events)
+        self.assertEqual([("depth", ("bperp", 2.5, 4.0), {"stamp": self.now}), ("book", ("bperp", 100,101,2,3), {"stamp": self.now})], self.p.events)
 
     def test_agg_trades_keep_venue_event_stamp_separate(self):
         q = dict(e="aggTrade", s="BTCUSDT", p="90555", q="0.25", m=True, T=1796350000100)
@@ -100,6 +100,18 @@ class PublicFeedTests(unittest.TestCase):
         self.assertFalse(self.receive("fx", dict(row, best_bid_size=None)))
         self.assertEqual(self.p.events, [("book", ("fx", .998, .9981, 3500, 1200),
                                           {"stamp": self.now})])
+
+    def test_reuse_track_rejects_stale_delta_bbo(self):
+        q={"type":"ob_l1","sy":"BTCUSD","bp":100,"ap":101,"bs":5,"as":6}
+        self.assertTrue(self.receive("delta_local", dict(q,ts=1796350000400000)))
+        self.assertFalse(self.receive("delta_local",dict(q,ts=1796349997400000)))
+
+    def test_kraken_fx_and_compact_spot_books(self):
+        row={"channel":"ticker","type":"snapshot","data":[{"symbol":"USDT/USD","bid":.998,"ask":.9981,"bid_qty":15,"ask_qty":20}]}
+        self.assertTrue(self.receive("fx",row))
+        row["data"][0]["symbol"]="USDC/USD"
+        self.assertFalse(self.receive("fx",row))
+        self.assertTrue(self.receive("bspot",{"lastUpdateId":1,"bids":[["100","2"]],"asks":[["101","3"]]}))
 
 
 class FeedTaskTests(unittest.IsolatedAsyncioTestCase):
