@@ -47,7 +47,16 @@ jobs:
           from types import SimpleNamespace
           from dotenv import dotenv_values
           from delta import Delta
-          from public_market import validate_futures_quote
+          def validate_futures_quote(t,symbol,max_age):
+              if t.get("symbol")!=symbol:raise ValueError("symbol")
+              ts=float(t["timestamp"])
+              if ts>1e14:ts/=1e6
+              elif ts>1e11:ts/=1e3
+              if not 0<=time.time()-ts<=max_age:raise RuntimeError("stale_demo_quote")
+              quotes=t["quotes"]
+              bid,ask,bsz,asz=(float(quotes[k]) for k in ("best_bid","best_ask","bid_size","ask_size"))
+              if not all(math.isfinite(v) and v>0 for v in (bid,ask,bsz,asz)) or bid>ask:raise ValueError("invalid_quote")
+              return None,None,dict(bid_size=bsz,ask_size=asz)
           root=Path(sys.argv[1])
           def client(name):
               p=root/"shared/lane-env"/(name+".env")
