@@ -71,7 +71,7 @@ jobs:
           print("LLB_ACCOUNT",json.dumps(dict(identity_verified=True,isolated=True,distinct=True,flat=all(float(p["size"])==0 for p in a.account_positions()),no_open_orders=not a.account_open_orders())),flush=True)
           try:
               w=a.wallet();m=w.get("meta",{})
-              print("LLB_WALLET",json.dumps(dict(net_equity_present=m.get("net_equity") is not None,enough_equity=float(m.get("net_equity",0))>=200,available_balance_fields=sorted(set(k for row in w.get("result",[]) if isinstance(row,dict) for k in row if k in ("available_balance","available_margin","balance","asset_symbol"))))),flush=True)
+              print("LLB_WALLET",json.dumps(dict(net_equity_present=m.get("net_equity") is not None,net_equity_usd=round(float(m.get("net_equity",0)),4),enough_equity=float(m.get("net_equity",0))>=200,available_balance_fields=sorted(set(k for row in w.get("result",[]) if isinstance(row,dict) for k in row if k in ("available_balance","available_margin","balance","asset_symbol"))))),flush=True)
           except Exception as e:print("LLB_WALLET_ERROR",type(e).__name__,flush=True)
           for asset,port,value in (("BTC",8774,.001),("ETH",8775,.01)):
               report={"asset":asset}
@@ -80,10 +80,18 @@ jobs:
                   report["contract_verified"]=p.get("symbol")==asset+"USD" and p.get("state")=="live" and p.get("contract_type")=="perpetual_futures" and p.get("trading_status")=="operational" and float(p["contract_value"])==value
                   lev=a.get_leverage(pid)
                   report["leverage_10"]=str(lev.get("leverage")) in ("10","10.0") if isinstance(lev,dict) else False
+                  if isinstance(lev,dict):
+                      try:report["reported_leverage"]=float(lev["leverage"])
+                      except (ValueError,TypeError,KeyError):report["reported_leverage"]=None
                   try:
-                      _,_,q=validate_futures_quote(a.ticker(asset+"USD"),asset+"USD",2)
+                      ticker=a.ticker(asset+"USD")
+                      ts=float(ticker["timestamp"])
+                      if ts>1e14:ts/=1e6
+                      elif ts>1e11:ts/=1e3
+                      report["demo_quote_age_seconds"]=round(time.time()-ts,3)
+                      _,_,q=validate_futures_quote(ticker,asset+"USD",2)
                       report["demo_quote_fresh"]=True;report["five_lots_depth"]=min(q["bid_size"],q["ask_size"])>=5
-                  except Exception as e:report["quote_issue"]=getattr(e,"reason",type(e).__name__)
+                  except Exception as e:report["quote_issue"]="stale_demo_quote" if str(e)=="stale_demo_quote" else type(e).__name__
                   with urllib.request.urlopen("http://127.0.0.1:"+str(port)+"/health",timeout=3) as f:h=json.load(f)
                   report["paper_feed_available"]=True;report["signal_fresh"]=bool(h.get("latest_live") and time.time()-h["latest_live"]["signal_observed_at"]<=2)
                   report["paper_feed_connected"]=all(h.get("connected",{}).get(x) is True for x in ("binance_book","delta"))
