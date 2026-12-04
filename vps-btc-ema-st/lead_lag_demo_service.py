@@ -9,6 +9,7 @@ import websocket
 from lead_lag_demo_orders import *
 from preliq import estimate_liquidation,pre_liq_stop,reported_liquidation,stop_crossed
 from public_market import _timestamp
+from lead_lag_demo_fast import ProductionSignals,ReadCache,WalletBudget,Trace,wallet_available,lane_worker,SIGNAL_INTERVAL
 
 WS="wss://socket-ind-pub.testnet.deltaex.org"
 
@@ -244,40 +245,70 @@ def main():
     other.session.close()
     manifest=json.loads((state/"ownership.json").read_text())
     verify_account(api,uid,str(manifest["main_uid"]),uid2)
-    lanes={};locks=[]
+    products={};locks=[]
     for asset in SPECS:
-        p=product_spec(api,asset);pid=int(p["id"])
+        p=product_spec(api,asset);products[asset]=p
         common=root/"shared/state/demo"/("account_"+uid+"_"+asset.lower()+"usd_runner.lock")
         common.parent.mkdir(parents=True,exist_ok=True)
         f=open(common,"a");fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB);locks.append(f)
         lane=Lane(api,uid,asset,state,p)
         if not lane.get("active") and not lane.pending():
-            if position(api,pid)["size"] or active_orders(api,pid):raise SafetyError("startup_foreign_exposure")
-            lev=api.get_leverage(pid)
-            if float(lev["leverage"])!=LEVERAGE:
-                api.set_leverage(pid,LEVERAGE)
-            if float(api.get_leverage(pid)["leverage"])!=LEVERAGE:raise SafetyError("leverage_not_verified")
-        lanes[asset]=lane
-    quotes=Quotes();threading.Thread(target=quotes.run,daemon=True).start()
+            if position(api,lane.pid)["size"] or active_orders(api,lane.pid):raise SafetyError("startup_foreign_exposure")
+            lev=api.get_leverage(lane.pid)
+            if float(lev["leverage"])!=LEVERAGE:api.set_leverage(lane.pid,LEVERAGE)
+            if float(api.get_leverage(lane.pid)["leverage"])!=LEVERAGE:raise SafetyError("leverage_not_verified")
+        lane.j.db.close()
+    api.session.close()
+    def client():
+        c,identity=private_credentials(creds/"multi_btc_a.env")
+        try:
+            if identity!=uid:raise SafetyError("credential_identity_changed")
+            verify_account(c,uid,str(manifest["main_uid"]),uid2)
+            return c
+        except Exception:
+            c.session.close();raise
+    def lane_factory(asset):
+        return Lane(client(),uid,asset,state,products[asset])
+    def read_factory(asset,pid):
+        c=client()
+        return lambda:(position(c,pid),active_orders(c,pid)),c
     stop=threading.Event()
     signal.signal(signal.SIGTERM,lambda *_:stop.set())
     signal.signal(signal.SIGINT,lambda *_:stop.set())
-    while not stop.is_set():
-        for asset,lane in lanes.items():
-            if stop.is_set():break
-            if lane.blocked:continue
-            try:lane.step(quotes,signal_health(asset),time.time())
-            except Exception as exc:
-                lane.error=type(exc).__name__
-                if lane.pending():lane.status="reconciling"
-                else:lane.status="degraded"
-        report={"at":time.time(),"mode":"demo","order_writing_enabled":True,"account":"Subaccount 1","signal_source":"binance_delta_production_l1","demo_quote_role":"execution_safety_only","signal_revision":2,"lanes":{}}
-        for a,l in lanes.items():
-            q,m=quotes.snapshot(a)
-            report["lanes"][a]=dict(status=l.status,error=l.error,owned_size=(l.get("active") or {}).get("size",0),pending=bool(l.pending()),demo_quote_age=round(time.time()-q["timestamp"],3) if q else None,actual_fills_verified=False)
-        tmp=state/"health.tmp";tmp.write_text(json.dumps(report,allow_nan=False));tmp.replace(state/"health.json")
-        stop.wait(1)
-    quotes.stop.set();api.session.close()
+    trace=Trace(state/"decision-audit.jsonl")
+    trace_thread=threading.Thread(target=trace.run,args=(stop,),daemon=True);trace_thread.start()
+    quotes=Quotes();threading.Thread(target=quotes.run,daemon=True).start()
+    signals=ProductionSignals(stop,trace)
+    for a in SPECS:threading.Thread(target=signals.run,args=("binance",a),daemon=True).start()
+    threading.Thread(target=signals.run,args=("delta",),daemon=True).start()
+    wallet_client=client();wallet_cache=ReadCache();budget=WalletBudget(wallet_cache)
+    # Reserve all unknown startup exposure before either worker can enter.
+    for a in SPECS:budget.restore(a)
+    def wallet_reader():
+        try:wallet_cache.run(stop,lambda:wallet_available(wallet_client))
+        finally:wallet_client.session.close()
+    threading.Thread(target=wallet_reader,daemon=True).start()
+    reports={};workers={}
+    for a in SPECS:
+        t=threading.Thread(target=lane_worker,args=(lane_factory,read_factory,a,budget,signals,quotes,trace,stop,reports),name="demo-"+a)
+        workers[a]=t;t.start()
+    try:
+        while not stop.is_set():
+            report={"at":time.time(),"mode":"demo","order_writing_enabled":True,"account":"Subaccount 1",
+                "signal_source":"binance_delta_production_l1","demo_quote_role":"execution_safety_only",
+                "signal_revision":3,"streaming_execution":True,"signal_interval_ms":50,
+                "account_read_interval_ms":750,"decision_audit_dropped":trace.dropped,
+                "delta_signal_transport":signals.delta_endpoint,"lanes":{}}
+            for a,t in workers.items():
+                r=dict(reports.get(a,dict(status="starting",error=None,owned_size=None,pending=True,demo_quote_age=None,actual_fills_verified=False)))
+                r["worker_alive"]=t.is_alive();report["lanes"][a]=r
+            tmp=state/"health.tmp";tmp.write_text(json.dumps(report,allow_nan=False));tmp.replace(state/"health.json")
+            stop.wait(.5)
+    finally:
+        stop.set();quotes.stop.set()
+        for t in workers.values():t.join()
+        trace_thread.join(timeout=2)
+
 if __name__=="__main__":
     try:main()
     except Exception as exc:
