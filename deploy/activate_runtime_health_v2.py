@@ -50,35 +50,48 @@ def original_pythonpath(pid):
 def envflags(pid):
     return {k:v for k,v in (x.split("=",1) for x in Path("/proc/"+pid+"/environ").read_bytes().decode().split(chr(0)) if "=" in x) if k.startswith("DELTA_") and ("DASHBOARD" in k or k=="DELTA_FUTURES_ONLY" or "STATE_ROOT" in k)}
 try:
-    assert old.is_dir() and old.is_relative_to(root)
-    stage=root/"shared/runtime-health-v2/dashboard"/sha;copy_runtime(old,stage)
-    for source,dest in (("dashboard_health_v2.py","dashboard_v2.py"),("dashboard_health_v2.js","dashboard_v2.js"),("dashboard_health_btc_lead.py","dashboard_lead_lag.py"),("dashboard_health_eth_lead.py","dashboard_eth_lead_lag.py"),("dashboard_health_xaut_lead.py","dashboard_xaut_lead_lag.py")):
-        shutil.copy2(src/source,stage/dest)
-    pid,args=procargs(dash);assert "dashboard_v2:app" in args
-    denv=envflags(pid);denv.update(DELTA_R8_DASHBOARD="1",DELTA_XAUT_DASHBOARD="1",DELTA_R6_RSI_DASHBOARD="1",DELTA_DASHBOARD_COALESCE="1",PYTHONPATH=":".join(x for x in (str(stage),str(old),original_pythonpath(pid)) if x))
-    preflight="import dashboard_v2 as d,json,time;assert len(d.LANES)==31;t=time.monotonic();x=d._dashboard();print('DASH_PREFLIGHT',json.dumps(dict(elapsed_s=time.monotonic()-t,paused=x.get('paused_bots'),lanes=[(l['id'],l['state'],l.get('heartbeat_age_seconds')) for l in x['lanes']])),flush=True);assert x['paused_bots']==8;assert not any(l['state']=='stale' and l.get('heartbeat_age_seconds') is not None and l['heartbeat_age_seconds']<0 for l in x['lanes'])"
-    subprocess.run([args[0],"-c",preflight],cwd=stage,env=dict(os.environ,**denv),check=True,timeout=180)
-    drop=units/(dash+".d")/"zzzzzz-runtime-health-v2.conf";assert not drop.exists()
-    drop.parent.mkdir(parents=True,exist_ok=True)
-    drop.write_text("[Service]\nWorkingDirectory="+str(stage)+"\nEnvironment=DELTA_DASHBOARD_COALESCE=1\nEnvironment=PYTHONPATH="+denv["PYTHONPATH"]+"\n")
-    try:
-        ctl("daemon-reload");ctl("restart",dash)
-        deadline=time.monotonic()+240
-        while time.monotonic()<deadline:
-            try:
-                start=time.monotonic();d=health(8765,"/api/dashboard",timeout=100);elapsed=time.monotonic()-start
-                assert len(d["lanes"])==31 and d["paused_bots"]==8
-                assert not any(x["state"]=="stale" and x.get("heartbeat_age_seconds") is not None and x["heartbeat_age_seconds"]<0 for x in d["lanes"])
-                print("DASHBOARD_HEALTH_V2_VERIFIED",json.dumps(dict(elapsed_s=elapsed,counts={k:d.get(k) for k in ("bot_services","healthy_bots","paused_bots","alerts")},lanes=[{k:x.get(k) for k in ("id","state","heartbeat_age_seconds","market_data_status","market_data_error")} for x in d["lanes"]])),flush=True);break
-            except Exception as ex:
-                print("DASH_VERIFY_RETRY",type(ex).__name__,str(ex)[:180],flush=True);time.sleep(4)
-        else:raise RuntimeError("dashboard health verification failed")
-        done.append("dashboard")
-    except Exception:
-        print("DASH_CANDIDATE_STATUS",ctl("show",dash,"-p","ActiveState","-p","SubState","-p","MainPID","-p","ExecMainStatus"),flush=True)
-        logs=subprocess.run(["journalctl","--user","-u",dash,"-n","40","--no-pager","-o","cat"],capture_output=True,text=True,timeout=20)
-        print(logs.stdout,flush=True)
-        drop.unlink(missing_ok=True);ctl("daemon-reload");ctl("restart",dash);raise
+    # The later retirement and UI-count release supersedes this dashboard.
+    # Do not replace it with the old 31-lane backend or override its drop-in.
+    retirement=root/"shared/retired-xaut-lead-lag/retired.json"
+    if retirement.is_file():
+        removed={"XAUT-LEAD-LAG-1M","XAUT-LEAD-LAG-L1"}
+        assert set(json.loads(retirement.read_text()).get("ids",[]))==removed,"invalid retirement marker"
+        current=health(8765,"/api/dashboard",timeout=90)
+        actual=[l["id"] for l in current["lanes"]]
+        assert len(actual)==len(set(actual))==current["bot_services"]==29
+        assert not removed.intersection(actual) and current["paused_bots"]==8
+        print("DASHBOARD_SUPERSEDING_RELEASE_VERIFIED",json.dumps(dict(count=len(actual),paused=current["paused_bots"])),flush=True)
+        done.append("dashboard verification only; newer retirement/UI release preserved")
+    else:
+        assert old.is_dir() and old.is_relative_to(root)
+        stage=root/"shared/runtime-health-v2/dashboard"/sha;copy_runtime(old,stage)
+        for source,dest in (("dashboard_health_v2.py","dashboard_v2.py"),("dashboard_health_v2.js","dashboard_v2.js"),("dashboard_health_btc_lead.py","dashboard_lead_lag.py"),("dashboard_health_eth_lead.py","dashboard_eth_lead_lag.py"),("dashboard_health_xaut_lead.py","dashboard_xaut_lead_lag.py")):
+            shutil.copy2(src/source,stage/dest)
+        pid,args=procargs(dash);assert "dashboard_v2:app" in args
+        denv=envflags(pid);denv.update(DELTA_R8_DASHBOARD="1",DELTA_XAUT_DASHBOARD="1",DELTA_R6_RSI_DASHBOARD="1",DELTA_DASHBOARD_COALESCE="1",PYTHONPATH=":".join(x for x in (str(stage),str(old),original_pythonpath(pid)) if x))
+        preflight="import dashboard_v2 as d,json,time;assert len(d.LANES)==31;t=time.monotonic();x=d._dashboard();print('DASH_PREFLIGHT',json.dumps(dict(elapsed_s=time.monotonic()-t,paused=x.get('paused_bots'),lanes=[(l['id'],l['state'],l.get('heartbeat_age_seconds')) for l in x['lanes']])),flush=True);assert x['paused_bots']==8;assert not any(l['state']=='stale' and l.get('heartbeat_age_seconds') is not None and l['heartbeat_age_seconds']<0 for l in x['lanes'])"
+        subprocess.run([args[0],"-c",preflight],cwd=stage,env=dict(os.environ,**denv),check=True,timeout=180)
+        drop=units/(dash+".d")/"zzzzzz-runtime-health-v2.conf";assert not drop.exists()
+        drop.parent.mkdir(parents=True,exist_ok=True)
+        drop.write_text("[Service]\nWorkingDirectory="+str(stage)+"\nEnvironment=DELTA_DASHBOARD_COALESCE=1\nEnvironment=PYTHONPATH="+denv["PYTHONPATH"]+"\n")
+        try:
+            ctl("daemon-reload");ctl("restart",dash)
+            deadline=time.monotonic()+240
+            while time.monotonic()<deadline:
+                try:
+                    start=time.monotonic();d=health(8765,"/api/dashboard",timeout=100);elapsed=time.monotonic()-start
+                    assert len(d["lanes"])==31 and d["paused_bots"]==8
+                    assert not any(x["state"]=="stale" and x.get("heartbeat_age_seconds") is not None and x["heartbeat_age_seconds"]<0 for x in d["lanes"])
+                    print("DASHBOARD_HEALTH_V2_VERIFIED",json.dumps(dict(elapsed_s=elapsed,counts={k:d.get(k) for k in ("bot_services","healthy_bots","paused_bots","alerts")},lanes=[{k:x.get(k) for k in ("id","state","heartbeat_age_seconds","market_data_status","market_data_error")} for x in d["lanes"]])),flush=True);break
+                except Exception as ex:
+                    print("DASH_VERIFY_RETRY",type(ex).__name__,str(ex)[:180],flush=True);time.sleep(4)
+            else:raise RuntimeError("dashboard health verification failed")
+            done.append("dashboard")
+        except Exception:
+            print("DASH_CANDIDATE_STATUS",ctl("show",dash,"-p","ActiveState","-p","SubState","-p","MainPID","-p","ExecMainStatus"),flush=True)
+            logs=subprocess.run(["journalctl","--user","-u",dash,"-n","40","--no-pager","-o","cat"],capture_output=True,text=True,timeout=20)
+            print(logs.stdout,flush=True)
+            drop.unlink(missing_ok=True);ctl("daemon-reload");ctl("restart",dash);raise
 except Exception as ex:errors.append("dashboard");print("HEALTH_V2_DASH_ERROR",type(ex).__name__,str(ex)[:150],flush=True)
 # Exact pinned book only. No changes to active exchange or EMA services.
 base=root/"shared/state/demo"
