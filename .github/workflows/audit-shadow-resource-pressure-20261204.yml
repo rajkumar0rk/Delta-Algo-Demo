@@ -1,0 +1,74 @@
+name: Audit trading VPS resource pressure
+on:
+  push:
+    branches: ['research/leadlag-eight-shadow-20261204']
+    paths: ['.github/workflows/audit-shadow-resource-pressure-20261204.yml']
+permissions: {}
+jobs:
+  pressure-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    env:
+      HOST: ${{ secrets.VPS_HOST }}
+      LOGIN: ${{ secrets.VPS_USER }}
+      KEY: ${{ secrets.VPS_SSH_KEY }}
+      KNOWN: ${{ secrets.VPS_KNOWN_HOSTS }}
+      PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - name: Sample Linux counters; no service or order actions
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)"; trap 'rm -f "$d/key" "$d/hosts"; rmdir "$d"' EXIT
+          printf '%s\n' "$KEY" > "$d/key"
+          printf '%s\n' "$KNOWN" > "$d/hosts"
+          ssh -i "$d/key" -p "${PORT:-22}" -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/hosts" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 "$LOGIN@$HOST" 'python3 -' <<'PY'
+          import datetime,json,os,re,shutil,time,collections
+          from pathlib import Path
+          P=Path('/proc')
+          def snapshot():
+              raw=(P/'stat').read_text().splitlines()
+              cpu=[int(v) for v in raw[0].split()[1:9]]
+              rq={line.split()[0]:int(line.split()[1]) for line in raw if line.startswith(('procs_running','procs_blocked'))}
+              pressure={}
+              for field in ('cpu','memory','io'):
+                  pp=P/'pressure'/field
+                  if not pp.exists():continue
+                  pressure[field]={}
+                  for l in pp.read_text().splitlines():
+                      name,*v=l.split()
+                      pressure[field][name]={key:float(val) for key,val in (q.split('=') for q in v)}
+              vm=dict((k,int(v)) for l in (P/'vmstat').read_text().splitlines() for k,v in [l.split()] if k in ('pswpin','pswpout','pgmajfault'))
+              return cpu,rq,pressure,vm
+          def procs():
+              out={}
+              for f in P.iterdir():
+                  if not f.name.isdecimal():continue
+                  try:
+                      raw=(f/'stat').read_text(); a,b=raw.rsplit(')',1);fields=b.split();comm=a.split('(',1)[1]
+                      safe=re.sub(r'[^a-zA-Z0-9_./ -]','?',comm)[:20]
+                      out[int(f.name)]=(safe,fields[0],int(fields[11])+int(fields[12]),fields[19])
+                  except (ValueError,IndexError,OSError):continue
+              return out
+          start=snapshot();roots=procs();ts=time.monotonic(); series=[]
+          for _ in range(3):
+              time.sleep(2)
+              n=snapshot()
+              d=[i-j for i,j in zip(n[0],start[0] if not series else prev[0])]
+              total=max(1,sum(d))
+              series.append(dict(cpu_pct=round(100*sum(d[:3]+d[5:7])/total,2),io_wait_pct=round(100*d[4]/total,2),idle_pct=round(100*d[3]/total,2),steal_pct=round(100*d[7]/total,2),**n[1]))
+              prev=n
+          stop=prev; end=procs(); elapsed=time.monotonic()-ts
+          pressure_percent={}
+          for kind,items in stop[2].items():
+              pressure_percent[kind]={label:round((v['total']-start[2][kind][label]['total'])/(elapsed*1e4),2) for label,v in items.items()}
+          clk=os.sysconf('SC_CLK_TCK')
+          cpu_by_comm=collections.Counter()
+          for pid,(comm,state,ticks,identity) in end.items():
+              if pid in roots and roots[pid][3]==identity and ticks>roots[pid][2]:
+                  cpu_by_comm[comm]+=100*(ticks-roots[pid][2])/clk/elapsed
+          mem={k:round(int(l.split()[1])/1024,1) for l in (P/'meminfo').read_text().splitlines() if (k:=l.split(':',1)[0]) in ('MemAvailable','MemTotal','SwapTotal','SwapFree')}
+          out=dict(utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),cores=len(os.sched_getaffinity(0)),load=[round(x,2) for x in os.getloadavg()],samples=series,pressure_pct=pressure_percent,vm_delta={k:stop[3][k]-start[3][k] for k in stop[3]},mem_mib=mem,disk_free_gib=round(shutil.disk_usage(Path.home()).free/1024**3,2),top_cpu_per_one_core_pct=[(k,round(v,1)) for k,v in cpu_by_comm.most_common(5)],tasks_uninterruptible=[k for k,s,_,_ in end.values() if s=='D'][:12])
+          print('SHADOW_RESOURCE_AUDIT '+json.dumps(out,separators=(',',':')))
+          PY
