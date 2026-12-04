@@ -148,9 +148,9 @@ class PaperLane:
                 'max_marked_drawdown_usd':round(self.drawdown,8),'simulated_open':asdict(p) if p else None,
                 'open_more_than_30m':bool(p and now-p.opened_at>1800)}
 
-def write_health(dest,state,lanes,ticks,sig,skips):
+def write_health(dest,state,lanes,ticks,sig,skips,stopped=False):
     now=time.time()
-    d={'mode':'isolated_paper_public_only','live_order_endpoints':False,'capture_raw_quotes':False,'updated_epoch':now,'ticks':ticks,
+    d={'mode':'isolated_paper_public_only','live_order_endpoints':False,'capture_raw_quotes':False,'stopped':stopped,'delta_source':'existing_local_relay' if os.environ.get('LL8_DELTA_REUSE_ONLY')=='1' else 'public_direct_smoke','updated_epoch':now,'ticks':ticks,
        'late_loops':skips,'feeds':{k:{'age_seconds':round(now-b[-1][0],3) if b else None,'updates':state.updates[k]} for k,b in state.books.items()},
        'signals':sig,'paper':{k:v.status(now) for k,v in lanes.items()},
        'depth_samples_retained':{k:len(v) for k,v in state.depth.items()},
@@ -184,8 +184,9 @@ async def serve(dest,duration):
             try:await asyncio.wait_for(stop.wait(),PERIOD)
             except TimeoutError:pass
     finally:
-        feeds.cancel();await asyncio.gather(feeds,return_exceptions=True)
-        write_health(dest,state,lanes,ticks,sig,late)
+        try:write_health(dest,state,lanes,ticks,sig,late,stopped=True)
+        finally:
+            feeds.cancel();await asyncio.gather(feeds,return_exceptions=True)
 def main():
     p=argparse.ArgumentParser();p.add_argument('--state-dir',type=Path,required=True);p.add_argument('--duration',type=int,default=0)
     a=p.parse_args();a.state_dir.mkdir(parents=True,exist_ok=True)
