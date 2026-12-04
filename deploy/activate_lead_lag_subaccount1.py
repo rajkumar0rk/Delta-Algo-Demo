@@ -73,7 +73,7 @@ if ctl("is-active",unit,check=False)=="active":
         ctl("stop",unit);stopped=True
         # Detect a signal/order arriving between the guard and process stop.
         if not local_flat() or not exchange_flat():raise SystemExit("upgrade_deferred_exposure_changed_during_stop")
-        drop.write_text("[Service]\\nWorkingDirectory="+str(app)+"\\nExecStart=\\nExecStart="+str(venv)+" "+str(app/"lead_lag_demo_service.py")+" --root "+str(root)+" --enable-demo-orders\\nEnvironment=PYTHONPATH="+str(newdeps)+"\\n")
+        drop.write_text("[Service]\nWorkingDirectory="+str(app)+"\nExecStart=\nExecStart="+str(venv)+" "+str(app/"lead_lag_demo_service.py")+" --root "+str(root)+" --enable-demo-orders\nEnvironment=PYTHONPATH="+str(newdeps)+"\n")
         changed=True;ctl("daemon-reload");started=time.time();ctl("start",unit);stopped=False
         deadline=time.monotonic()+90
         while time.monotonic()<deadline:
