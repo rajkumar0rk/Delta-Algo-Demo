@@ -36,7 +36,7 @@ check_health() {
  python3 - "$1" <<'PY'
 import json,sys,time
 x=json.load(open(sys.argv[1]))
-assert not x['live_order_endpoints'] and not x['capture_raw_quotes']
+assert not x['live_order_endpoints'] and not x['capture_raw_quotes'] and x['stopped'] and x['delta_source']=='existing_local_relay'
 assert time.time()-x['updated_epoch']<12 and x['ticks']>=100
 assert set(x['paper'])=={'bidask','momentum','unusual_gap','btc_eth','trade_imbalance','book_imbalance','spot_futures','multi_exchange'}
 stale={k:f['age_seconds'] for k,f in x['feeds'].items() if f['age_seconds'] is None or f['age_seconds']>(12 if k=='fx' else 3)}
@@ -69,7 +69,7 @@ install -d -m0700 "$root/canary" "$state"
 for src in service.py feeds.py signals_a.py signals_b.py README.md; do install -m0600 "$source_dir/$src" "$root/$src"; done
 nice -n 16 python3 -m venv "$root/venv"
 nice -n 16 "$root/venv/bin/python" -m pip install --quiet --disable-pip-version-check --no-cache-dir --timeout 8 --retries 1 'websockets==16.0'
-systemd-run --user --quiet --collect --wait --pipe -p Nice=15 -p CPUQuota=10% -p MemoryMax=96M -p RuntimeMaxSec=85s -p NoNewPrivileges=yes \
+systemd-run --user --quiet --collect --wait --pipe -p Nice=15 -p CPUQuota=10% -p MemoryMax=96M -p RuntimeMaxSec=85s -p NoNewPrivileges=yes --setenv=LL8_DELTA_REUSE_ONLY=1 \
   "$root/venv/bin/python" -B "$root/service.py" --state-dir "$root/canary" --duration 60 </dev/null
 check_health "$root/canary/health.json"
 [[ "$(snapshot)" == "$before" ]] || { echo 'An existing service state changed during canary; not enabling shadow';exit 2; }
@@ -82,6 +82,7 @@ StartLimitIntervalSec=180
 StartLimitBurst=3
 [Service]
 Type=simple
+Environment=LL8_DELTA_REUSE_ONLY=1
 ExecStart=%h/delta-algo-demo/research/leadlag-eight-shadow/venv/bin/python -B %h/delta-algo-demo/research/leadlag-eight-shadow/service.py --state-dir %h/delta-algo-demo/research/leadlag-eight-shadow/state
 UMask=0077
 NoNewPrivileges=yes
@@ -103,6 +104,6 @@ systemctl --user is-active --quiet "$unit"
 python3 - "$state/health.json" <<'PY'
 import json,sys
 x=json.load(open(sys.argv[1]))
-assert x['mode']=='isolated_paper_public_only' and not x['live_order_endpoints'] and len(x['paper'])==8
+assert x['mode']=='isolated_paper_public_only' and not x['live_order_endpoints'] and not x['stopped'] and len(x['paper'])==8
 PY
 echo 'LEADLAG_EIGHT_SHADOW_ACTIVE existing_service_fingerprints_unchanged=yes lanes=8 no_live_orders=yes dashboard_unchanged=yes'
