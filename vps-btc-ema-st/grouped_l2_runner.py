@@ -1,7 +1,8 @@
 """One verified L2 stream per asset; independent frozen engines and journals.
 Only explicitly selected flat-migrated lanes are opened. No order API.
 """
-import argparse,json,time,os,math
+import argparse,json,time,os,math,urllib.request
+from protected_gap import RiskFallback, enabled
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 import websocket
@@ -12,6 +13,14 @@ from public_market import PublicMarket,_timestamp
 from optimized_oi_book import DeltaBook,BadBook
 import importlib
 NS=10**9
+PRIMARY="ws://127.0.0.1:8776/ws"
+BACKUP="wss://public-socket.india.delta.exchange"
+def relay_allows_backup():
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:8776/health",timeout=1) as response:
+            data=json.load(response)
+        return data.get("error") not in ("HTTP_403","HTTP_429")
+    except Exception:return True
 def specification(asset):
     if asset not in ("BTC","ETH"):raise ValueError("unsupported asset")
     prefix="" if asset=="BTC" else "eth_"
@@ -36,7 +45,7 @@ def heartbeat(id,e,j,t,queue_ms,book_age_ms):
     h=dict(now=t/NS,profile=id,asset=ASSET,symbol=SYMBOL,paper=True,trading_enabled=False,market_data_source="india_production_public_l2",execution_transport="websocket",execution_timing_revision=2,book_verified=fresh,shared_l2_relay=True,shared_l2_runner=True,shared_oi_rest=True,funding_interval_s=28800,funding_rate=rate[1] if rate and 0<=t-rate[0]<=300*NS else None,index_price=idx[1] if idx and 0<=t-idx[0]<=300*NS else None,sample_count=len(e.rows),last_trade_price=sum(e.quote)/2 if e.quote else None,last_trade_at=e.last/NS if e.last else None,best_bid=e.quote[0] if e.quote else None,best_ask=e.quote[1] if e.quote else None,paper_account=e.snapshot(),gaps=e.gaps,trades_observed=e.trade_count,max_local_queue_ms=queue_ms,max_exchange_book_age_ms=book_age_ms,**j.metrics())
     if id in (R6_ID,R8_ID):
         oi=bool(e.ois and 0<=t-e.ois[-1][0]<=900*NS)
-        h.update(oi=e.ois[-1][1] if oi else None,oi_age_s=(t-e.ois[-1][0])/NS if e.ois else None,oi_poll_interval_s=600,signal_ready=bool(e.rows and e.rows[0][0]<=t-600*NS and len(e.ois)>=2),market_data_status="healthy" if fresh and oi and h["funding_rate"] is not None and h["index_price"] is not None else "warming" if fresh else "degraded")
+        h.update(protected_gap_recovery=enabled(e),protection_quote_age_s=(t-getattr(e,"last_protection_ns",t))/NS if getattr(e,"last_protection_ns",None) is not None else None,oi=e.ois[-1][1] if oi else None,oi_age_s=(t-e.ois[-1][0])/NS if e.ois else None,oi_poll_interval_s=600,signal_ready=bool(e.rows and e.rows[0][0]<=t-600*NS and len(e.ois)>=2),market_data_status="healthy" if fresh and oi and h["funding_rate"] is not None and h["index_price"] is not None else "warming" if fresh else "degraded")
         if id==R8_ID:h["retest_metrics"]=e.retest_metrics(t)
     else:
         f=metrics(e.rows,*e.quote) if e.quote else dict(sample_count=0,signal_ready=False)
@@ -45,7 +54,7 @@ def heartbeat(id,e,j,t,queue_ms,book_age_ms):
     return h
 def main():
     global ASSET,SYMBOL,INDEX,LANES,R6_ID,R8_ID,R19_ID,R23_ID,metrics,HOLD,CHANNELS
-    p=argparse.ArgumentParser();p.add_argument("--state-dir",type=Path,required=True);p.add_argument("--asset",choices=("BTC","ETH"),required=True);p.add_argument("--lanes",nargs="+",required=True);a=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument("--state-dir",type=Path,required=True);p.add_argument("--asset",choices=("BTC","ETH"),required=True);p.add_argument("--lanes",nargs="+",required=True);p.add_argument("--protected-gap-recovery",action="store_true");a=p.parse_args()
     ASSET=a.asset;SYMBOL=ASSET+"USD";INDEX=".DEXBTUSD" if ASSET=="BTC" else ".DEETHUSD"
     all_lanes,metrics,HOLD=specification(ASSET);R6_ID,R8_ID,R19_ID,R23_ID=[i for i,_ in all_lanes]
     LANES=tuple((i,c) for i,c in all_lanes if i in a.lanes)
@@ -55,8 +64,9 @@ def main():
     product();lanes=[];qmax=bmax=0.
     try:
         for id,cls in LANES:
-            j=AsyncPaperJournal(a.state_dir/id);e=cls(j.saved);e.gap(time.time_ns(),"restart");lanes.append((id,e,j));j.save(e,heartbeat(id,e,j,time.time_ns(),qmax,bmax))
-        with ThreadPoolExecutor(max_workers=1) as pool:
+            j=AsyncPaperJournal(a.state_dir/id);e=cls(j.saved);e.protected_gap_recovery=bool(a.protected_gap_recovery and id in (R6_ID,R8_ID));e.gap(time.time_ns(),"restart");lanes.append((id,e,j));j.save(e,heartbeat(id,e,j,time.time_ns(),qmax,bmax))
+        with ThreadPoolExecutor(max_workers=1) as pool, ThreadPoolExecutor(max_workers=1) as risk_pool:
+            fallback=RiskFallback(SYMBOL,lanes,risk_pool);endpoint=PRIMARY
             next_oi=0.;future=None;ready=None;delay=1.;last_hb=0.
             def oi_service(cutoff):
                 nonlocal future,ready,next_oi
@@ -88,7 +98,7 @@ def main():
             while True:
                 ws=None;ingress=None;book=DeltaBook(SYMBOL);started=time.monotonic();last=None
                 try:
-                    ws=websocket.create_connection("ws://127.0.0.1:8776/ws",timeout=8)
+                    ws=websocket.create_connection(endpoint,timeout=3 if a.protected_gap_recovery else 8)
                     ws.send(json.dumps(dict(type="subscribe",payload=dict(channels=CHANNELS))));ws.send('{"type":"enable_heartbeat"}');ws.settimeout(.25)
                     ingress=TradeIngress(ws,websocket,clock=time.time_ns);ingress.start()
                     while True:
@@ -105,8 +115,11 @@ def main():
                                 if msg.get("action")=="snapshot" and book.seq is not None:gap("new_snapshot")
                                 book.update(msg);b,a=book.levels();processed=time.time_ns();book_timestamp(msg,t,processed)
                                 qmax=max(qmax,(processed-t)/1e6);bmax=max(bmax,(processed-stamp)/1e6)
+                                fallback.resume()
                                 for id,e,j in lanes:
+                                    if enabled(e) and t<=(getattr(e,"last_protection_ns",None) or 0):continue
                                     n=len(e.events);e.book(t,b,a);decision_evidence(e,e.events[n:],t,stamp,processed,book.seq)
+                                    for event in e.events[n:]:event["execution_source"]="relay" if endpoint==PRIMARY else "backup_websocket"
                                 last=t;delay=1.
                             elif typ=="trades" and msg.get("sy")==SYMBOL:
                                 for id,e,j in lanes:
@@ -122,8 +135,14 @@ def main():
                     elif ws:ws.close();ws=None
                     gap(type(ex).__name__+":"+str(ex)[:100])
                     print("GROUP_L2_FEED_GAP",type(ex).__name__,str(ex)[:100],flush=True)
-                    until=time.monotonic()+(max(delay,120) if getattr(ex,"status_code",None) in (403,429) else delay)
-                    while time.monotonic()<until:oi_service(time.time_ns());flush();time.sleep(.25)
+                    blocked=getattr(ex,"status_code",None) in (403,429) or not relay_allows_backup()
+                    if a.protected_gap_recovery:
+                        endpoint=BACKUP if endpoint==PRIMARY and not blocked else PRIMARY
+                    until=time.monotonic()+(max(delay,120) if blocked else delay)
+                    while time.monotonic()<until:
+                        oi_service(time.time_ns())
+                        if a.protected_gap_recovery:fallback.step(allow_poll=not blocked)
+                        flush();time.sleep(.25)
                     delay=min(30,delay*2)
                 finally:
                     if ingress:ingress.close()
