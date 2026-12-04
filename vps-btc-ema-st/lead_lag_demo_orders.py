@@ -110,11 +110,15 @@ class IntentJournal:
             rows=self.db.execute("SELECT uid,pid FROM identity").fetchall()
             if not rows:self.db.execute("INSERT INTO identity VALUES(?,?)",(str(uid),int(pid)))
             elif rows!=[(str(uid),int(pid))]:raise SafetyError("journal_identity_mismatch")
-    def submit(self,api,pid,action,owned_size):
+    def submit(self,api,pid,action,owned_size,extra=None):
         if self.db.execute("SELECT 1 FROM intents WHERE status!='reconciled' LIMIT 1").fetchone():raise SafetyError("unresolved_order_intent")
         if api.conf.base_url!=DEMO:raise SafetyError("demo_only")
         cid="llb-"+uuid.uuid4().hex[:24]
         payload=order_payload(pid,action,owned_size,cid)
+        if extra:
+            if action not in ("OPEN_LONG","OPEN_SHORT") or set(extra)!={"bracket_stop_loss_price","bracket_stop_trigger_method"}:
+                raise SafetyError("invalid_bracket_fields")
+            payload.update(extra)
         with self.db:self.db.execute("INSERT INTO intents VALUES(?,?,?,?,?)",(cid,action,json.dumps(payload),"submitted_or_unknown",time.time()))
         order=api.place_order(payload)
         # Never clear the unresolved intent here: position and fill must be verified.
