@@ -4,7 +4,13 @@ Never route around HTTP 403/429; wait before retrying the same official endpoint
 """
 import asyncio,json,time
 from aiohttp import web,ClientSession,ClientTimeout,WSMsgType,WSServerHandshakeError
-from oi_book import DeltaBook,BadBook
+from oi_book import BadBook
+from optimized_oi_book import IndexedBook, BadBook as IndexedBadBook
+
+class DeltaBook(IndexedBook):
+    def update(self, message):
+        try:return super().update(message)
+        except IndexedBadBook as exc:raise BadBook(str(exc)) from exc
 WS="wss://public-socket.india.delta.exchange"
 SYMBOLS=("BTCUSD","ETHUSD")
 INDEX={"BTCUSD":".DEXBTUSD","ETHUSD":".DEETHUSD"}
@@ -91,17 +97,16 @@ class Relay:
             if m["type"]!="subscribe" or len(channels)!=4 or sub!={"ob_updates":[sym],"trades":[sym],"funding_rate":[sym],"spot_price":[INDEX[sym]]}:raise ValueError("unsupported subscription")
             client=self.attach(sym,time.monotonic())
             async def read():
-                async for msg in ws:
-                    if msg.type!=WSMsgType.TEXT:break
-                    if json.loads(msg.data)!={"type":"enable_heartbeat"}:break
+                try:
+                    async for msg in ws:
+                        if msg.type!=WSMsgType.TEXT:break
+                        if json.loads(msg.data)!={"type":"enable_heartbeat"}:break
+                finally:
+                    self.disconnect(client)
             reader=asyncio.create_task(read())
             q=client[1]
             while not ws.closed and not reader.done():
-                task=asyncio.create_task(q.get())
-                done,_=await asyncio.wait((task,reader),return_when=asyncio.FIRST_COMPLETED)
-                if reader in done:
-                    task.cancel();await asyncio.gather(task,return_exceptions=True);break
-                item=task.result()
+                item=await q.get()
                 if item is None:break
                 at,msg=item
                 if time.monotonic()-at>MAX_AGE:break
