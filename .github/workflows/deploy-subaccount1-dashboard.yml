@@ -4,6 +4,8 @@ on:
     paths:
       - vps-btc-ema-st/lead_lag_fill_audit.py
       - vps-btc-ema-st/dashboard_subaccount1.*
+      - vps-btc-ema-st/dashboard_subaccount1_integrated.py
+      - vps-btc-ema-st/tests/test_dashboard_subaccount1_integrated.py
       - vps-btc-ema-st/tests/test_lead_lag_fill_audit.py
       - deploy/activate_subaccount1_dashboard.py
       - .github/workflows/deploy-subaccount1-dashboard.yml
@@ -12,6 +14,8 @@ on:
     paths:
       - vps-btc-ema-st/lead_lag_fill_audit.py
       - vps-btc-ema-st/dashboard_subaccount1.*
+      - vps-btc-ema-st/dashboard_subaccount1_integrated.py
+      - vps-btc-ema-st/tests/test_dashboard_subaccount1_integrated.py
       - deploy/activate_subaccount1_dashboard.py
       - .github/workflows/deploy-subaccount1-dashboard.yml
   workflow_dispatch:
@@ -33,7 +37,7 @@ jobs:
           python -m py_compile deploy/activate_subaccount1_dashboard.py
           node --check vps-btc-ema-st/dashboard_subaccount1.js
           cd vps-btc-ema-st
-          MODE=demo TRADING_ENABLED=false DELTA_DEMO_API_KEY='' DELTA_DEMO_API_SECRET='' python -m pytest -q tests/test_lead_lag_fill_audit.py tests/test_lead_lag_demo_orders.py tests/test_lead_lag_demo_service.py
+          MODE=demo TRADING_ENABLED=false DELTA_DEMO_API_KEY='' DELTA_DEMO_API_SECRET='' python -m pytest -q tests/test_dashboard_subaccount1_integrated.py tests/test_lead_lag_fill_audit.py tests/test_lead_lag_demo_orders.py tests/test_lead_lag_demo_service.py
   deploy:
     if: github.event_name != 'pull_request'
     needs: tests
