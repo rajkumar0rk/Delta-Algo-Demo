@@ -62,5 +62,28 @@ jobs:
                       if r.get("at",0)>=time.time()-600:rows.append(r)
                   except ValueError:pass
           out("DECISION_AUDIT",dict(exists=p.exists(),recent_count=len(rows),reasons=[dict(asset=a,kind=k,action=c,reason=r,count=n) for (a,k,c,r),n in collections.Counter((x.get("asset"),x.get("kind"),x.get("action"),x.get("reason")) for x in rows).most_common(30)],recent=rows[-15:]))
+          # Direct authenticated GET samples; no order writes, no account IDs or response bodies.
+          import subprocess,math
+          unit="delta-algo-demo-lead-lag-subaccount1.service"
+          work=subprocess.check_output(["systemctl","--user","show",unit,"-p","WorkingDirectory","--value"],text=True).strip()
+          sys.path.insert(0,work)
+          from lead_lag_demo_orders import private_credentials,verify_account,product_spec
+          from lead_lag_demo_fast import wallet_available
+          c,uid=private_credentials(root/"shared/lane-env/multi_btc_a.env")
+          d,uid2=private_credentials(root/"shared/lane-env/multi_btc_b.env")
+          try:
+              assert str(d.account_identity()["user_id"])==uid2
+              verify_account(c,uid,json.loads((state/"ownership.json").read_text())["main_uid"],uid2)
+              out("READ_TEST_IDENTITY",True)
+              for name,fn in (("wallet",lambda:wallet_available(c)),("positions",c.account_positions),("orders",c.account_open_orders)):
+                  start=time.monotonic()
+                  try:
+                      v=fn()
+                      out("READ_TEST",dict(kind=name,elapsed_ms=round((time.monotonic()-start)*1000),ok=True,available_usd=v if name=="wallet" else None,count=len(v) if isinstance(v,list) else None))
+                  except Exception as exc:
+                      out("READ_TEST",dict(kind=name,elapsed_ms=round((time.monotonic()-start)*1000),ok=False,error=type(exc).__name__,reason=str(exc) if str(exc) in ("wallet_schema","wallet_balance_invalid","HTTP_429","HTTP_502","DEMO_READ_TIMEOUT_OR_NETWORK") else None))
+              w=c.wallet()
+              out("WALLET_SHAPE",dict(result_type=type(w.get("result")).__name__,usd_rows=sum(r.get("asset_symbol")=="USD" for r in w.get("result",[])),available_field_present=any("available_balance" in r for r in w.get("result",[]) if r.get("asset_symbol")=="USD")))
+          finally:c.session.close();d.session.close()
           PY
           REMOTE
