@@ -21,6 +21,10 @@ Target is 100 points BTC / 5 points ETH; start passive exit attempts after
 Scalper Offer and standard maker fees with GST; funding is excluded and open
 positions may remain unresolved. All thresholds are research defaults.
 
+On the VPS the service reads both Delta instruments from the existing public localhost relay.
+If those relays are unavailable it fails closed instead of opening an alternate Delta connection.
+Unused existing account, writer, dashboard, and collector APIs are not polled.
+
 Use the dedicated shadow service and state directory, not the existing bot,
 dashboard or collector. Require a successful public-feed smoke run and
 unchanged existing service PIDs before activating it persistently.
