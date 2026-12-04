@@ -90,3 +90,39 @@ def apply_rest_quote(engine, quote, now_ns):
     # REST may protect an open paper position, but cannot certify the L2 feed.
     engine.last = None
     return True
+
+class RiskFallback:
+    """One low-rate public REST poll for all protected lanes of an asset."""
+    def __init__(self, symbol, lanes, executor):
+        self.symbol, self.lanes, self.executor = symbol, lanes, executor
+        self.future = None
+        self.next_poll = 0.0
+        self.error = None
+
+    def step(self, *, allow_poll=True):
+        now = time.time_ns()
+        mono = time.monotonic()
+        if self.future is not None and self.future.done():
+            try:
+                quote = self.future.result()
+                self.error = None
+                for _, engine, _ in self.lanes:
+                    apply_rest_quote(engine, quote, now)
+            except Exception as exc:
+                self.error = type(exc).__name__
+            self.future = None
+        # A deadline is based on the last verified executable quote, not on
+        # the duration of a reconnect attempt.
+        for _, engine, _ in self.lanes:
+            if enabled(engine):
+                protection_lost(engine, now, "no_reliable_executable_quote")
+        if (allow_poll and self.future is None and mono >= self.next_poll and
+            any(enabled(engine) and engine.state.get("position") for _, engine, _ in self.lanes)):
+            self.future = self.executor.submit(poll_rest_quote, self.symbol)
+            self.next_poll = mono + 0.75
+
+    def resume(self):
+        # A REST request which finishes after WS recovery is not executable.
+        if self.future is not None:
+            self.future.cancel()
+            self.future = None
