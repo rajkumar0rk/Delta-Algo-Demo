@@ -155,8 +155,8 @@ def main():
             print(json.dumps({"new_fills":new,"estimated_pnl":stats},indent=2))
         finally:db.close()
     else:
-        if args.command=="once" and cfg.trading and cfg.margin_mode=="portfolio":
-            raise SystemExit("Portfolio exchange orders require a single locked supervised runner; once is read-only disabled")
+        if args.command=="once" and cfg.trading and (cfg.margin_mode=="portfolio" or cfg.dedicated_subaccount_confirmed):
+            raise SystemExit("Exchange orders for dedicated or portfolio accounts require a locked supervised runner; once disabled")
         worker=(OptionsPaperBot(cfg) if cfg.market=="options" else
                 FuturesPaperBot(cfg) if cfg.futures_paper and not cfg.trading else Bot(cfg))
         try:
