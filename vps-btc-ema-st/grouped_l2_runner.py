@@ -21,11 +21,17 @@ def relay_allows_backup():
             data=json.load(response)
         return data.get("error") not in ("HTTP_403","HTTP_429")
     except Exception:return True
-def specification(asset):
+def specification(asset,legacy_btc_r19=False):
     if asset not in ("BTC","ETH"):raise ValueError("unsupported asset")
     prefix="" if asset=="BTC" else "eth_"
     mods=[importlib.import_module(prefix+m) for m in ("oi_expansion","oi_retest_r8","flow_reversal_r19","flow_reversal_r23")]
-    return tuple((m.ID,m.Engine) for m in mods),mods[2].metrics,mods[2].HOLD
+    if legacy_btc_r19:
+        if asset!="BTC":raise ValueError("legacy R19 is BTC-only")
+        legacy=importlib.import_module("pinned_btc_r19")
+        if legacy.ID!=mods[2].ID:raise ValueError("pinned R19 identity mismatch")
+        mods[2]=legacy
+    standard=importlib.import_module(prefix+"flow_reversal_r19")
+    return tuple((m.ID,m.Engine) for m in mods),standard.metrics,standard.HOLD
 def poll_oi():
     c=PublicMarket()
     try:q=c.ticker(SYMBOL)
@@ -48,15 +54,19 @@ def heartbeat(id,e,j,t,queue_ms,book_age_ms):
         h.update(protected_gap_recovery=enabled(e),protection_quote_age_s=(t-getattr(e,"last_protection_ns",t))/NS if getattr(e,"last_protection_ns",None) is not None else None,oi=e.ois[-1][1] if oi else None,oi_age_s=(t-e.ois[-1][0])/NS if e.ois else None,oi_poll_interval_s=600,signal_ready=bool(e.rows and e.rows[0][0]<=t-600*NS and len(e.ois)>=2),market_data_status="healthy" if fresh and oi and h["funding_rate"] is not None and h["index_price"] is not None else "warming" if fresh else "degraded")
         if id==R8_ID:h["retest_metrics"]=e.retest_metrics(t)
     else:
-        f=metrics(e.rows,*e.quote) if e.quote else dict(sample_count=0,signal_ready=False)
-        p=e.state["position"];f.update(book_verified=fresh,gaps=e.gaps,trades_observed=e.trade_count,next_eligible_entry=e.state["cool"]/NS,remaining_hold_s=max(0,(p["entry_ns"]+HOLD-t)/NS) if p else None,funding_rate=h["funding_rate"],index_price=h["index_price"])
-        f.update(e.extra_metrics(t));h.update(flow_metrics=f,signal_ready=f["signal_ready"],market_data_status="healthy" if fresh else "degraded")
+        lane_metrics,lane_hold=LEGACY_METRICS if id==R19_ID and LEGACY_METRICS else (metrics,HOLD)
+        f=lane_metrics(e.rows,*e.quote) if e.quote else dict(sample_count=0,signal_ready=False)
+        p=e.state["position"];f.update(book_verified=fresh,gaps=e.gaps,trades_observed=e.trade_count,next_eligible_entry=e.state["cool"]/NS,remaining_hold_s=max(0,(p["entry_ns"]+lane_hold-t)/NS) if p else None,funding_rate=h["funding_rate"],index_price=h["index_price"])
+        f.update(getattr(e,"extra_metrics",lambda _:{ })(t));h.update(flow_metrics=f,signal_ready=f["signal_ready"],market_data_status="healthy" if fresh else "degraded")
     return h
 def main():
-    global ASSET,SYMBOL,INDEX,LANES,R6_ID,R8_ID,R19_ID,R23_ID,metrics,HOLD,CHANNELS
-    p=argparse.ArgumentParser();p.add_argument("--state-dir",type=Path,required=True);p.add_argument("--asset",choices=("BTC","ETH"),required=True);p.add_argument("--lanes",nargs="+",required=True);p.add_argument("--protected-gap-recovery",action="store_true");a=p.parse_args()
+    global ASSET,SYMBOL,INDEX,LANES,R6_ID,R8_ID,R19_ID,R23_ID,metrics,HOLD,CHANNELS,LEGACY_METRICS
+    p=argparse.ArgumentParser();p.add_argument("--state-dir",type=Path,required=True);p.add_argument("--asset",choices=("BTC","ETH"),required=True);p.add_argument("--lanes",nargs="+",required=True);p.add_argument("--protected-gap-recovery",action="store_true");p.add_argument("--legacy-btc-r19",action="store_true");a=p.parse_args()
     ASSET=a.asset;SYMBOL=ASSET+"USD";INDEX=".DEXBTUSD" if ASSET=="BTC" else ".DEETHUSD"
-    all_lanes,metrics,HOLD=specification(ASSET);R6_ID,R8_ID,R19_ID,R23_ID=[i for i,_ in all_lanes]
+    LEGACY_METRICS=None
+    if a.legacy_btc_r19:
+        legacy=importlib.import_module("pinned_btc_r19");LEGACY_METRICS=(legacy.metrics,legacy.HOLD)
+    all_lanes,metrics,HOLD=specification(ASSET,a.legacy_btc_r19);R6_ID,R8_ID,R19_ID,R23_ID=[i for i,_ in all_lanes]
     LANES=tuple((i,c) for i,c in all_lanes if i in a.lanes)
     if len(LANES)!=len(set(a.lanes)) or len(LANES)<2:raise ValueError("invalid group")
     CHANNELS=[dict(name=k,symbols=[SYMBOL]) for k in ("ob_updates","trades","funding_rate")]+[dict(name="spot_price",symbols=[INDEX])]
