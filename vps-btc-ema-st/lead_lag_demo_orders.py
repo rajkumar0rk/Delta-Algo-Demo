@@ -61,7 +61,7 @@ def decision(asset,health,demo_quote,owned_size,now):
     The Demo spread must not determine the production strategy signal.
     """
     module,_,_=SPECS[asset]
-    if owned_size not in (-LOTS,0,LOTS):raise SafetyError("unexpected_position_size")
+    if type(owned_size) is not int or abs(owned_size)>LOTS:raise SafetyError("unexpected_position_size")
     signal=health.get("latest_live")
     if not isinstance(signal,dict) or signal.get("mode")!="synchronized_l1":return "HOLD"
     if not all(health.get("connected",{}).get(x) is True for x in ("binance_book","delta")):return "HOLD"
@@ -82,8 +82,9 @@ def decision(asset,health,demo_quote,owned_size,now):
             long,short=values[0]-d_ask,values[1]-d_bid
             return (long,short) if asset=="BTC" else (long/d_ask,short/d_bid)
         execution=module.action(side,*spreads(values[2],values[3]))
-        if execution in ("OPEN_LONG","CLOSE_SHORT") and asz<LOTS:return "HOLD"
-        if execution in ("OPEN_SHORT","CLOSE_LONG") and bsz<LOTS:return "HOLD"
+        required=abs(owned_size) if owned_size else LOTS
+        if execution in ("OPEN_LONG","CLOSE_SHORT") and asz<required:return "HOLD"
+        if execution in ("OPEN_SHORT","CLOSE_LONG") and bsz<required:return "HOLD"
         if side==0 and max(bid,ask)*SPECS[asset][2]*LOTS/LEVERAGE>CAPITAL_PER_LANE:return "HOLD"
         return execution
     except (KeyError,TypeError,ValueError,OverflowError):return "HOLD"
