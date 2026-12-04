@@ -3,6 +3,7 @@ Paper only. Receive-time ns, 250ms baseline latency, zero extra slip, full displ
 No research end-boundary exit. Funding is a causal public proxy, never actual settlement.
 """
 import collections,math
+from protected_gap import enabled, gap_intent, observe_quote
 NS=10**9
 INTERVAL=28800*NS
 LOT=.001
@@ -49,7 +50,7 @@ class Engine:
         self.peak=float(risk["peak_equity_usd"]);self.dd=float(risk["max_drawdown_fraction"])
     def event(self,kind,**kw):self.events.append(dict(kind=kind,**kw))
     def gap(self,t,reason):
-        self.state["pending"]=None
+        gap_intent(self,t,reason)
         if self.state["position"]:
             self.state["position"]["gap"]=True;self.state["position"]["gap_reason"]=reason
         self.state["cool"]=t+300*NS
@@ -100,11 +101,14 @@ class Engine:
                     unrealized_pnl_usd=unreal,equity_usd=equity,observed_drawdown_pct=100*self.dd,
                     funding_verified=False,liquidation_verified=False,
                     observed_risk_tracking_started_ns=self.state["observed_risk"]["tracking_started_ns"])
-    def book(self,t,b,a):
+    def book(self,t,b,a,*,risk_only=False):
+        if risk_only and not enabled(self):raise ValueError("risk-only mode requires protected recovery")
+        if risk_only and self.state.get("pending") and self.state["pending"][2]=="entry":self.state["pending"]=None
         if self.last is not None and t-self.last>5*NS:self.gap(t,"book_silence")
+        observe_quote(self,t)
         self.last=t;bp,ap=b[0][0],a[0][0];mid=(bp+ap)/2;self.quote=(bp,ap)
         if self.state["observed_risk"]["tracking_started_ns"] is None:self.state["observed_risk"]["tracking_started_ns"]=t
-        evaluate=self.last_eval is None or t-self.last_eval>=15*NS
+        evaluate=not risk_only and (self.last_eval is None or t-self.last_eval>=15*NS)
         sig=0
         if evaluate:
             self.last_eval=t;self.evaluations+=1;self.rows.append((t,mid))
@@ -114,7 +118,7 @@ class Engine:
         p=self.state["position"];account=self.state["paper_account"]
         if p:
             self.funding(t,mid)
-            if p["gap"] and self.state["pending"] is None:self.state["pending"]=[t+250_000_000,-p["side"],"gap_recovery"]
+            if p["gap"] and not enabled(self) and self.state["pending"] is None:self.state["pending"]=[t+250_000_000,-p["side"],"gap_recovery"]
         pending=self.state["pending"]
         if pending and t>=pending[0]:
             _,d,why=pending;self.state["pending"]=None;fill=walk(a if d==1 else b)
@@ -145,7 +149,7 @@ class Engine:
             eq=self.snapshot()["equity_usd"];self.peak=max(self.peak,eq);self.dd=max(self.dd,(self.peak-eq)/self.peak)
             self.state["observed_risk"].update(peak_equity_usd=self.peak,max_drawdown_fraction=self.dd)
             if not self.state["pending"]:
-                why="gap_recovery" if p["gap"] else "stop" if move<=-.005 else "target" if move>=.015 else "timeout" if t/NS-p["entry_at"]>=14400 else None
+                why="gap_recovery" if p["gap"] and not enabled(self) else "stop" if move<=-.005 else "target" if move>=.015 else "timeout" if t/NS-p["entry_at"]>=14400 else None
                 if why:self.state["pending"]=[t+250_000_000,-p["side"],why];self.event("exit_requested",reason=why)
         elif sig and not self.state["pending"] and t>=self.state["cool"] and min(t%INTERVAL,INTERVAL-t%INTERVAL)>15*NS:
             self.state["pending"]=[t+250_000_000,sig,"entry"];self.event("entry_requested",side=sig)
