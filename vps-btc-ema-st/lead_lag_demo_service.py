@@ -271,7 +271,7 @@ def main():
                 lane.error=type(exc).__name__
                 if lane.pending():lane.status="reconciling"
                 else:lane.status="degraded"
-        report={"at":time.time(),"mode":"demo","order_writing_enabled":True,"account":"Subaccount 1","lanes":{}}
+        report={"at":time.time(),"mode":"demo","order_writing_enabled":True,"account":"Subaccount 1","signal_source":"binance_delta_production_l1","demo_quote_role":"execution_safety_only","signal_revision":2,"lanes":{}}
         for a,l in lanes.items():
             q,m=quotes.snapshot(a)
             report["lanes"][a]=dict(status=l.status,error=l.error,owned_size=(l.get("active") or {}).get("size",0),pending=bool(l.pending()),demo_quote_age=round(time.time()-q["timestamp"],3) if q else None,actual_fills_verified=False)

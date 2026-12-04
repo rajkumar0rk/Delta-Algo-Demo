@@ -1,5 +1,5 @@
 """Install only the new Demo order writer; never restart an existing bot."""
-import fcntl,json,os,subprocess,sys,time
+import fcntl,json,os,subprocess,sys,time,sqlite3
 from pathlib import Path
 
 root=Path.home()/"delta-algo-demo"
@@ -20,7 +20,88 @@ def ctl(*a,check=True):
 state=root/"shared/lead-lag-subaccount1";state.mkdir(parents=True,exist_ok=True,mode=0o700)
 lock=open(state/"deploy.lock","a");fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
 unit="delta-algo-demo-lead-lag-subaccount1.service"
-if ctl("is-active",unit,check=False)=="active":raise SystemExit("existing Demo writer already active; not restarting")
+if ctl("is-active",unit,check=False)=="active":
+    # Upgrade only this dedicated Demo service. No new account, no changed
+    # credential or leverage configuration; never stop a known open position.
+    def read_health():
+        return json.loads((state/"health.json").read_text())
+    def local_flat():
+        for asset in ("BTC","ETH"):
+            path=state/(asset+".sqlite3")
+            with sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=3) as db:
+                if db.execute("SELECT 1 FROM intents WHERE status!='reconciled' LIMIT 1").fetchone():return False
+                for k,v in db.execute("SELECT k,v FROM lane_state WHERE k IN ('active','halted')"):
+                    if json.loads(v):return False
+        return True
+    h=read_health()
+    if not 0<=time.time()-h["at"]<10 or h.get("mode")!="demo" or h.get("order_writing_enabled") is not True:
+        raise SystemExit("existing_writer_health_unverified")
+    if h.get("signal_revision")==2:
+        print("LIVE_SIGNAL_ALREADY_ACTIVE",flush=True);sys.exit(0)
+    if set(h["lanes"])!={"BTC","ETH"} or any(l.get("owned_size")!=0 or l.get("pending") or l.get("status")=="halted" for l in h["lanes"].values()) or not local_flat():
+        raise SystemExit("upgrade_deferred_active_position_or_intent")
+    a,uid=private_credentials(root/"shared/lane-env/multi_btc_a.env")
+    b,uid2=private_credentials(root/"shared/lane-env/multi_btc_b.env")
+    try:
+        if str(b.account_identity()["user_id"])!=uid2:raise RuntimeError("subaccount_2_identity")
+    finally:b.session.close()
+    verify_account(a,uid,json.loads((state/"ownership.json").read_text())["main_uid"],uid2)
+    def exchange_flat():
+        return not any(float(p["size"])!=0 for p in a.account_positions()) and not a.account_open_orders()
+    if not exchange_flat():raise SystemExit("upgrade_deferred_exchange_exposure")
+    pid=ctl("show",unit,"-p","MainPID","--value")
+    old=Path(ctl("show",unit,"-p","WorkingDirectory","--value"))
+    if not old.is_relative_to(root/"releases") or not pid.isdigit() or int(pid)<=0:raise RuntimeError("unexpected_running_writer")
+    args=Path("/proc/"+pid+"/cmdline").read_bytes().decode().rstrip(chr(0)).split(chr(0))
+    if len(args)!=5 or Path(args[1]).resolve()!=old/"lead_lag_demo_service.py" or args[2:]!=["--root",str(root),"--enable-demo-orders"]:
+        raise RuntimeError("unexpected_running_writer_command")
+    before={line.split()[0]:ctl("show",line.split()[0],"-p","MainPID","--value") for line in ctl("list-units","--type=service","--state=running","--no-legend","--plain","delta-algo-demo*").splitlines()}
+    deps=old/".lead-lag-deps"
+    if not deps.is_dir():raise RuntimeError("existing_websocket_dependency_missing")
+    newdeps=app/".lead-lag-deps"
+    if not newdeps.exists():newdeps.symlink_to(deps.resolve(),target_is_directory=True)
+    venv=Path(args[0])
+    for path in (app,venv,root,newdeps):
+        if any(c.isspace() or c in '"%$;' for c in str(path)):raise RuntimeError("invalid_path")
+    subprocess.run([str(venv),"-c","import lead_lag_demo_service"],cwd=app,env=dict(os.environ,PYTHONPATH=str(newdeps)),check=True,timeout=30)
+    drop=Path.home()/".config/systemd/user"/(unit+".d")/"zzzz-live-production-signal.conf"
+    drop.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+    prior=drop.read_text() if drop.exists() else None
+    changed=False;stopped=False
+    try:
+        if not local_flat() or not exchange_flat():raise SystemExit("upgrade_deferred_exposure_changed")
+        ctl("stop",unit);stopped=True
+        # Detect a signal/order arriving between the guard and process stop.
+        if not local_flat() or not exchange_flat():raise SystemExit("upgrade_deferred_exposure_changed_during_stop")
+        drop.write_text("[Service]\nWorkingDirectory="+str(app)+"\nExecStart=\nExecStart="+str(venv)+" "+str(app/"lead_lag_demo_service.py")+" --root "+str(root)+" --enable-demo-orders\nEnvironment=PYTHONPATH="+str(newdeps)+"\n")
+        changed=True;ctl("daemon-reload");started=time.time();ctl("start",unit);stopped=False
+        deadline=time.monotonic()+90
+        while time.monotonic()<deadline:
+            try:
+                h=read_health()
+                if started<=h["at"]<=time.time()+1 and time.time()-h["at"]<10 and h.get("signal_revision")==2 and h.get("mode")=="demo" and h.get("signal_source")=="binance_delta_production_l1" and h.get("demo_quote_role")=="execution_safety_only" and h.get("order_writing_enabled") is True and set(h["lanes"])=={"BTC","ETH"}:
+                    print("LIVE_PRODUCTION_SIGNAL_VERIFIED",json.dumps(h),flush=True);break
+            except (OSError,KeyError,ValueError):pass
+            if ctl("is-active",unit,check=False)!="active":raise RuntimeError("upgraded_writer_failed_start")
+            time.sleep(2)
+        else:raise RuntimeError("upgraded_writer_health_unverified")
+        for name,oldpid in before.items():
+            if name!=unit and ctl("show",name,"-p","MainPID","--value")!=oldpid:raise RuntimeError("other_service_pid_changed")
+    except BaseException:
+        if changed:
+            if ctl("is-active",unit,check=False)=="active":
+                if not local_flat() or not exchange_flat():
+                    print("LIVE_SIGNAL_UPGRADE_RETAINED_EXPOSURE_REVIEW",flush=True);raise
+                ctl("stop",unit);stopped=True
+                if not local_flat() or not exchange_flat():
+                    ctl("start",unit);stopped=False;raise
+            if prior is None:drop.unlink(missing_ok=True)
+            else:drop.write_text(prior)
+            ctl("daemon-reload")
+        if stopped or ctl("is-active",unit,check=False)!="active":ctl("start",unit)
+        raise
+    finally:a.session.close()
+    sys.exit(0)
 cred=root/"shared/lane-env"
 a,uid=private_credentials(cred/"multi_btc_a.env");b,uid2=private_credentials(cred/"multi_btc_b.env")
 if str(b.account_identity()["user_id"])!=uid2:raise RuntimeError("subaccount_2_identity")
