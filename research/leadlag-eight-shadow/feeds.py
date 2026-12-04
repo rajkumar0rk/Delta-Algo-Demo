@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import math
+import os
 import random
 import time
 from datetime import datetime
@@ -23,6 +24,7 @@ BPERP_TRADES = "wss://fstream.binance.com/market/ws/btcusdt@aggTrade"
 BSPOT = "wss://data-stream.binance.vision/ws/btcusdt@bookTicker"
 OKX = "wss://ws.okx.com:8443/ws/v5/public"
 DELTA = "wss://public-socket.india.delta.exchange"
+DELTA_LOCAL = ("ws://127.0.0.1:8771/ws", "ws://127.0.0.1:8770/ws")
 FX = "wss://ws-feed.exchange.coinbase.com"
 FX_SUB = {"type": "subscribe", "product_ids": ["USDT-USD"], "channels": ["ticker"]}
 DELTA_SYMBOLS = {"BTCUSD": "delta_btc", "ETHUSD": "delta_eth"}
@@ -153,7 +155,10 @@ def _dispatch(state, kind, raw, stamp):
             return _binance(state, kind, msg, stamp)
         if kind == "okx":
             return _okx(state, msg, stamp)
-        if kind == "delta":
+        if kind in ("delta", "delta_local"):
+            if kind == "delta_local" and msg.get("type") == "ob_l1":
+                age=stamp-_event(msg["ts"],1_000_000)
+                if not 0<=age<=2:return False
             return _delta(state, msg, stamp)
         if kind == "fx":
             return _fx(state, msg, stamp)
@@ -172,10 +177,12 @@ def _invalidate(state, keys):
 
 async def _ws_loop(state, kind, url, keys, sub=None):
     delay = 1.0
+    endpoints=(url,) if isinstance(url,str) else tuple(url)
+    slot=0
     while True:
         cooldown = 0
         try:
-            async with connect(url, open_timeout=8, close_timeout=1, ping_interval=15,
+            async with connect(endpoints[slot], open_timeout=8, close_timeout=1, ping_interval=15,
                                ping_timeout=8, max_queue=16, max_size=64 * 1024,
                                compression=None) as ws:
                 if sub:
@@ -208,6 +215,7 @@ async def _ws_loop(state, kind, url, keys, sub=None):
         finally:
             # Includes task cancellation; delayed old books cannot be reused from this feed.
             _invalidate(state, keys)
+        slot=(slot+1)%len(endpoints)
         await asyncio.sleep(max(delay, cooldown) + random.uniform(0.0, 0.4))
         delay = min(delay * 2, 30.0)
 
@@ -219,5 +227,14 @@ async def feed_tasks(state):
         tasks.create_task(_ws_loop(state, "trades", BPERP_TRADES, ("bperp",)))
         tasks.create_task(_ws_loop(state, "bspot", BSPOT, ("bspot",)))
         tasks.create_task(_ws_loop(state, "okx", OKX, ("okx",), OKX_SUB))
-        tasks.create_task(_ws_loop(state, "delta", DELTA, tuple(DELTA_SYMBOLS.values()), DELTA_SUB))
+        if os.environ.get("LL8_DELTA_REUSE_ONLY")=="1":
+            # Use the exact existing Lead-Lag BTC/ETH hub subscription. No direct
+            # Delta fallback on the VPS: fail closed if both hubs are unavailable.
+            for symbol,key in DELTA_SYMBOLS.items():
+                channels=[{"name":kind,"symbols":[sym]} for kind,sym in (
+                    ("trades",symbol),("ob_l1",symbol),("mark_price","MARK:"+symbol))]
+                sub={"type":"subscribe","payload":{"channels":channels}}
+                tasks.create_task(_ws_loop(state,"delta_local",DELTA_LOCAL,(key,),sub))
+        else:
+            tasks.create_task(_ws_loop(state, "delta", DELTA, tuple(DELTA_SYMBOLS.values()), DELTA_SUB))
         tasks.create_task(_ws_loop(state, "fx", FX, ("fx",), FX_SUB))
