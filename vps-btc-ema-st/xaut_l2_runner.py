@@ -21,7 +21,7 @@ CHANNELS=[dict(name=k,symbols=[SYMBOL]) for k in ("ob_updates","trades","funding
 def heartbeat(id,e,j,t,queue_ms,book_age_ms):
     rate=e.state.get("funding_rate");idx=e.state.get("index")
     fresh=e.last is not None and 0<=t-e.last<=5*NS
-    h=dict(now=t/NS,profile=id,asset="XAUT",symbol=SYMBOL,paper=True,trading_enabled=False,market_data_source="india_production_public_l2",execution_transport="websocket",execution_timing_revision=2,book_verified=fresh,shared_l2_relay=False,shared_l2_runner=True,shared_oi_rest=True,funding_interval_s=14400,funding_rate=rate[1] if rate and 0<=t-rate[0]<=300*NS else None,index_price=idx[1] if idx and 0<=t-idx[0]<=300*NS else None,sample_count=len(e.rows),last_trade_price=sum(e.quote)/2 if e.quote else None,last_trade_at=e.last/NS if e.last else None,best_bid=e.quote[0] if e.quote else None,best_ask=e.quote[1] if e.quote else None,paper_account=e.snapshot(),gaps=e.gaps,trades_observed=e.trade_count,max_local_queue_ms=queue_ms,max_exchange_book_age_ms=book_age_ms,**j.metrics())
+    h=dict(now=t/NS,profile=id,asset="XAUT",symbol=SYMBOL,paper=True,trading_enabled=False,market_data_source="india_production_public_l2",execution_transport="websocket",execution_timing_revision=2,book_verified=fresh,protection_source=getattr(e,"_execution_source",None),shared_l2_relay=False,shared_l2_runner=True,shared_oi_rest=True,funding_interval_s=14400,funding_rate=rate[1] if rate and 0<=t-rate[0]<=300*NS else None,index_price=idx[1] if idx and 0<=t-idx[0]<=300*NS else None,sample_count=len(e.rows),last_trade_price=sum(e.quote)/2 if e.quote else None,last_trade_at=e.last/NS if e.last else None,best_bid=e.quote[0] if e.quote else None,best_ask=e.quote[1] if e.quote else None,paper_account=e.snapshot(),gaps=e.gaps,trades_observed=e.trade_count,max_local_queue_ms=queue_ms,max_exchange_book_age_ms=book_age_ms,**j.metrics())
     if id in (R6_ID,R8_ID):
         oi=bool(e.ois and 0<=t-e.ois[-1][0]<=900*NS)
         h.update(protected_gap_recovery=enabled(e),protection_quote_age_s=(t-getattr(e,"last_protection_ns",t))/NS if getattr(e,"last_protection_ns",None) is not None else None,oi=e.ois[-1][1] if oi else None,oi_age_s=(t-e.ois[-1][0])/NS if e.ois else None,oi_poll_interval_s=600,signal_ready=bool(e.rows and e.rows[0][0]<=t-600*NS and len(e.ois)>=2),market_data_status="healthy" if fresh and oi and h["funding_rate"] is not None and h["index_price"] is not None else "warming" if fresh else "degraded")
@@ -80,6 +80,7 @@ def main():
                             raw,t=item;msg=json.loads(raw)
                             if not 0<=time.time_ns()-t<=2*NS:raise BadBook("stale_local_queue")
                         oi_service(t)
+                        if a.protected_gap_recovery and last is None:fallback.step()
                         if isinstance(msg,dict):
                             typ=msg.get("type")
                             if typ=="ob_updates" and msg.get("sy")==SYMBOL:
@@ -91,6 +92,7 @@ def main():
                                 fallback.resume()
                                 for id,e,j in lanes:
                                     if enabled(e) and t<=(getattr(e,"last_protection_ns",None) or 0):continue
+                                    e._execution_source="direct_websocket"
                                     n=len(e.events);e.book(t,b,a);decision_evidence(e,e.events[n:],t,stamp,processed,book.seq)
                                 last=t;delay=1.
                             elif typ=="trades" and msg.get("sy")==SYMBOL:
