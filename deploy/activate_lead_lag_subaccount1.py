@@ -58,13 +58,18 @@ if memory<150*1024:raise RuntimeError("insufficient_vps_memory")
 manifest=state/"ownership.json"
 tmp=state/"ownership.tmp";tmp.write_text(json.dumps(dict(main_uid=main_uid)));tmp.chmod(0o600);tmp.replace(manifest)
 venv=root/"current/vps-btc-ema-st/.venv/bin/python"
-subprocess.run([str(venv),"-c","import lead_lag_demo_service"],cwd=app,check=True,timeout=20)
+deps=app/".lead-lag-deps"
+deps.mkdir(mode=0o700,exist_ok=True)
+subprocess.run([str(venv),"-m","pip","install","--disable-pip-version-check","--no-deps","--target",str(deps),"websocket-client>=1.8,<2"],check=True,timeout=120)
+import_env=dict(os.environ,PYTHONPATH=str(deps))
+subprocess.run([str(venv),"-c","import lead_lag_demo_service"],cwd=app,env=import_env,check=True,timeout=30)
+print("ISOLATED_WEBSOCKET_DEPENDENCY_VERIFIED",flush=True)
 udir=Path.home()/".config/systemd/user";udir.mkdir(parents=True,exist_ok=True)
 file=udir/unit
 if file.exists():raise RuntimeError("existing_service_definition_requires_review")
 for p in (app,venv,root):
     if any(c.isspace() or c in '"%$;' for c in str(p)):raise RuntimeError("invalid_path")
-file.write_text("[Unit]\nDescription=Delta Demo Subaccount 1 BTC ETH Lead-Lag B order writer\nAfter=network-online.target\n[Service]\nType=simple\nWorkingDirectory="+str(app)+"\nExecStart="+str(venv)+" "+str(app/"lead_lag_demo_service.py")+" --root "+str(root)+" --enable-demo-orders\nEnvironment=MODE=demo\nEnvironment=TRADING_ENABLED=true\nUMask=0077\nRestart=no\nNoNewPrivileges=true\n[Install]\nWantedBy=default.target\n")
+file.write_text("[Unit]\nDescription=Delta Demo Subaccount 1 BTC ETH Lead-Lag B order writer\nAfter=network-online.target\n[Service]\nType=simple\nWorkingDirectory="+str(app)+"\nExecStart="+str(venv)+" "+str(app/"lead_lag_demo_service.py")+" --root "+str(root)+" --enable-demo-orders\nEnvironment=PYTHONPATH="+str(deps)+"\nEnvironment=MODE=demo\nEnvironment=TRADING_ENABLED=true\nUMask=0077\nRestart=no\nNoNewPrivileges=true\n[Install]\nWantedBy=default.target\n")
 ctl("daemon-reload");ctl("start",unit)
 end=time.monotonic()+45
 while time.monotonic()<end:
