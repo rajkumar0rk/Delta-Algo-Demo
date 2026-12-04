@@ -49,11 +49,11 @@ jobs:
           def read(p):return json.loads(p.read_text())
           def ts(t):return datetime.datetime.fromtimestamp(t,datetime.timezone(datetime.timedelta(hours=5,minutes=30))).isoformat()
           paper=root/"shared/lead-lag/state/lead_lag.sqlite3"
-          target=datetime.datetime.fromisoformat("2026-12-04T14:46:00+05:30").timestamp()
+          target=datetime.datetime.fromisoformat("2026-12-04T15:56:00+05:30").timestamp()
           with sqlite3.connect(paper.as_uri()+"?mode=ro",uri=True,timeout=5) as db:
               db.row_factory=sqlite3.Row
               events=[]
-              for r in db.execute("SELECT id,lane,at,kind,payload FROM events WHERE at BETWEEN ? AND ? AND kind IN ('modeled_entry','modeled_trade_closed','entry_unfilled','modeled_exit_requested') ORDER BY at",(target-3600,target+120)):
+              for r in db.execute("SELECT id,lane,at,kind,payload FROM events WHERE at BETWEEN ? AND ? AND kind IN ('modeled_entry','modeled_trade_closed','entry_unfilled','modeled_exit_requested') ORDER BY at",(target-300,target+120)):
                   p=json.loads(r["payload"])
                   events.append(dict(lane=r["lane"],at=ts(r["at"]),kind=r["kind"],payload={k:p.get(k) for k in ("side","entry","exit","entry_at","signal_entry_at","price","reason","signal","quote","gross_usd","net_usd","entry_fee_usd","exit_fee_usd") if k in p}))
               out("PAPER_EVENTS",events[-40:])
@@ -62,14 +62,14 @@ jobs:
               out("DEMO_INTENTS",[dict(action=a,status=b,at=ts(c)) for a,b,c in db.execute("SELECT action,status,created FROM intents ORDER BY created DESC LIMIT 30")])
               out("DEMO_INTENT_COUNT",db.execute("SELECT count(*) FROM intents").fetchone()[0])
           h=read(state/"health.json")
-          out("DEMO_CURRENT_HEALTH",dict(at=ts(h["at"]),lane=h["lanes"]["BTC"]))
+          out("DEMO_CURRENT_HEALTH",dict(at=ts(h["at"]),signal_source=h.get("signal_source"),signal_revision=h.get("signal_revision"),demo_quote_role=h.get("demo_quote_role"),lane=h["lanes"]["BTC"]))
           a=read(state/"fill-audit.json")
           out("DEMO_FILL_AUDIT",dict(at=ts(a["checked_at"]),equity=a["account_equity_usd"],lane={k:v for k,v in a["lanes"]["BTC"].items() if k not in ("orders","fills","round_trips")}))
           # Current signal and Demo quotes cannot establish historical reject reason.
           with urllib.request.urlopen("http://127.0.0.1:8774/health",timeout=15) as r:h=json.load(r)
           out("CURRENT_PROD_SIGNAL",{k:h.get(k) for k in ("latest_live","loop_age_s","binance_book_age_s","connected","market")})
           # Check the service journal for timing/errors; print only classifications, not raw credentials.
-          p=subprocess.run(["journalctl","--user","-u","delta-algo-demo-lead-lag-subaccount1.service","--since","2026-12-04 09:00:00 UTC","--until","2026-12-04 09:20:00 UTC","--no-pager","-o","cat"],capture_output=True,text=True,timeout=20)
+          p=subprocess.run(["journalctl","--user","-u","delta-algo-demo-lead-lag-subaccount1.service","--since","2026-12-04 10:20:00 UTC","--until","2026-12-04 10:30:00 UTC","--no-pager","-o","cat"],capture_output=True,text=True,timeout=20)
           out("DEMO_LOG_SUMMARY",dict(lines=len(p.stdout.splitlines()),errors=sum("error" in x.lower() or "exception" in x.lower() for x in p.stdout.splitlines()),has_decision_trace="decision_reason" in p.stdout))
           PY
           REMOTE
