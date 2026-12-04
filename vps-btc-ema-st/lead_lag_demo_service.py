@@ -261,8 +261,12 @@ def main():
     api.session.close()
     def client():
         c,identity=private_credentials(creds/"multi_btc_a.env")
-        if identity!=uid:raise SafetyError("credential_identity_changed")
-        return c
+        try:
+            if identity!=uid:raise SafetyError("credential_identity_changed")
+            verify_account(c,uid,str(manifest["main_uid"]),uid2)
+            return c
+        except Exception:
+            c.session.close();raise
     def lane_factory(asset):
         return Lane(client(),uid,asset,state,products[asset])
     def read_factory(asset,pid):
