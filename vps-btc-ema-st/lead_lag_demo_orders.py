@@ -56,8 +56,9 @@ def product_spec(api,asset):
     return p
 
 def decision(asset,health,demo_quote,owned_size,now):
-    """Use existing synchronized Binance/Delta signal and recheck executable Demo BBO.
-    No entry if Demo prices do not independently meet the original threshold.
+    """Use only synchronized production Binance and Delta BBO for direction.
+    Demo BBO is execution evidence only: freshness, depth and margin safety.
+    The Demo spread must not determine the production strategy signal.
     """
     module,_,_=SPECS[asset]
     if owned_size not in (-LOTS,0,LOTS):raise SafetyError("unexpected_position_size")
@@ -80,9 +81,7 @@ def decision(asset,health,demo_quote,owned_size,now):
         def spreads(d_bid,d_ask):
             long,short=values[0]-d_ask,values[1]-d_bid
             return (long,short) if asset=="BTC" else (long/d_ask,short/d_bid)
-        paper=module.action(side,*spreads(values[2],values[3]))
-        execution=module.action(side,*spreads(bid,ask))
-        if paper!=execution:return "HOLD"
+        execution=module.action(side,*spreads(values[2],values[3]))
         if execution in ("OPEN_LONG","CLOSE_SHORT") and asz<LOTS:return "HOLD"
         if execution in ("OPEN_SHORT","CLOSE_LONG") and bsz<LOTS:return "HOLD"
         if side==0 and max(bid,ask)*SPECS[asset][2]*LOTS/LEVERAGE>CAPITAL_PER_LANE:return "HOLD"
