@@ -42,13 +42,45 @@ jobs:
           export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
           cd "$APP"
           "$APP/.venv/bin/python" - "$ROOT" <<'PY'
-          import json,os,sys,time,shutil,urllib.request
+          import json,os,sys,time,shutil,urllib.request,collections
           from pathlib import Path
           root=Path(sys.argv[1])
           def report(k,v):print(k,json.dumps(v),flush=True)
           def read_cpu():
               return [int(v) for v in Path("/proc/stat").read_text().splitlines()[0].split()[1:9]]
-          a=read_cpu();time.sleep(1);b=read_cpu()
+          # Sample cumulative process CPU ticks, not lifetime ps averages.
+          def procs():
+              out={}
+              for p in Path("/proc").iterdir():
+                  if not p.name.isdigit():continue
+                  try:
+                      raw=(p/"stat").read_text()
+                      end=raw.rfind(")")
+                      name=raw[raw.find("(")+1:end]
+                      fields=raw[end+2:].split()
+                      ticks=int(fields[11])+int(fields[12])
+                      started=int(fields[19])
+                      cg=(p/"cgroup").read_text().strip().splitlines()
+                      group=cg[-1].split(":",2)[-1]
+                      unit=next((x for x in reversed(group.split("/")) if x.endswith((".service",".scope"))),"unclassified")
+                      out[(int(p.name),started)]=(ticks,name,unit)
+                  except (OSError,ValueError,IndexError):continue
+              return out
+          hz=os.sysconf("SC_CLK_TCK")
+          start=time.monotonic();pa=procs();a=read_cpu()
+          time.sleep(10)
+          b=read_cpu();pb=procs();elapsed=time.monotonic()-start
+          ranked=[];groups=collections.defaultdict(float)
+          for k,(ticks,name,unit) in pb.items():
+              if k not in pa:continue
+              cpu=100*(ticks-pa[k][0])/hz/elapsed
+              if cpu<0:continue
+              groups[unit]+=cpu
+              ranked.append(dict(pid=k[0],process=name,unit=unit,cpu_one_core_pct=round(cpu,2)))
+          report("VPS_CPU_PROCESSES",sorted(ranked,key=lambda x:x["cpu_one_core_pct"],reverse=True)[:25])
+          report("VPS_CPU_SERVICES",[{ "unit":k,"cpu_one_core_pct":round(v,2),"host_cpu_pct":round(v/os.cpu_count(),2)} for k,v in sorted(groups.items(),key=lambda x:x[1],reverse=True)[:25]])
+          report("VPS_CPU_BREAKDOWN",dict(zip(("user","nice","system","idle","iowait","irq","softirq","steal"),[round(100*(y-x)/max(sum(b)-sum(a),1),2) for x,y in zip(a,b)])))
+          report("VPS_CPU_SAMPLE_SECONDS",round(elapsed,2))
           d=[y-x for x,y in zip(a,b)]
           mem={l.split(":")[0]:int(l.split()[1]) for l in Path("/proc/meminfo").read_text().splitlines() if len(l.split())>=2 and l.split()[1].isdigit()}
           disk=shutil.disk_usage(root)
