@@ -19,13 +19,15 @@ from websockets.exceptions import WebSocketException
 
 LOG = logging.getLogger(__name__)
 BPERP_PUBLIC = ("wss://fstream.binance.com/public/stream?"
-                "streams=btcusdt@bookTicker/btcusdt@depth5@100ms")
+                "streams=btcusdt@depth5@100ms")
 BPERP_TRADES = "wss://fstream.binance.com/market/ws/btcusdt@aggTrade"
-BSPOT = "wss://data-stream.binance.vision/ws/btcusdt@bookTicker"
+BSPOT = "wss://data-stream.binance.vision/ws/btcusdt@depth5@100ms"
 OKX = "wss://ws.okx.com:8443/ws/v5/public"
 DELTA = "wss://public-socket.india.delta.exchange"
 DELTA_LOCAL = ("ws://127.0.0.1:8771/ws", "ws://127.0.0.1:8770/ws")
 FX = "wss://ws-feed.exchange.coinbase.com"
+FX_KRAKEN="wss://ws.kraken.com/v2"
+FX_KRAKEN_SUB={"method":"subscribe","params":{"channel":"ticker","symbol":["USDT/USD"],"event_trigger":"bbo","snapshot":True}}
 FX_SUB = {"type": "subscribe", "product_ids": ["USDT-USD"], "channels": ["ticker"]}
 DELTA_SYMBOLS = {"BTCUSD": "delta_btc", "ETHUSD": "delta_eth"}
 DELTA_SUB = {"type": "subscribe", "payload": {"channels": [
@@ -95,10 +97,13 @@ def _binance(state, kind, msg, stamp):
             ask_qty, ask = _depth(msg["a"], bids=False)
             if bid > ask:
                 raise ValueError("crossed partial depth")
+            if "E" in msg and not 0<=stamp-_event(msg["E"],1000)<=2:return False
             state.depth_update("bperp", bid_qty, ask_qty, stamp=stamp)
-            return True
+            return _decode_book(state,"bperp",_levels(msg["b"],msg["a"]),stamp)
         if msg.get("e") != "bookTicker":
             return False
+    elif kind=="bspot" and isinstance(msg.get("lastUpdateId"),int):
+        return _decode_book(state,"bspot",_levels(msg["bids"],msg["asks"]),stamp)
     elif msg.get("s") != "BTCUSDT":
         return False
     if kind == "trades":
@@ -137,6 +142,13 @@ def _delta(state, msg, stamp):
 
 
 def _fx(state, msg, stamp):
+    if msg.get("channel")=="ticker" and msg.get("type") in ("snapshot","update"):
+        [row]=msg["data"]
+        if row.get("symbol")!="USDT/USD":return False
+        if row.get("timestamp"):
+            t=datetime.fromisoformat(row["timestamp"].replace("Z","+00:00"))
+            if t.utcoffset() is None or not -2<=stamp-t.timestamp()<=20:return False
+        return _decode_book(state,"fx",(row["bid"],row["ask"],row["bid_qty"],row["ask_qty"]),stamp)
     if msg.get("type") != "ticker" or msg.get("product_id") != "USDT-USD":
         return False
     book_time = datetime.fromisoformat(msg["time"].replace("Z", "+00:00"))
@@ -157,7 +169,8 @@ def _dispatch(state, kind, raw, stamp):
             return _okx(state, msg, stamp)
         if kind in ("delta", "delta_local"):
             if kind == "delta_local" and msg.get("type") == "ob_l1":
-                age=stamp-_event(msg["ts"],1_000_000)
+                raw_ts=float(msg["ts"])
+                age=stamp-_event(raw_ts,1_000_000 if raw_ts>1e14 else 1000 if raw_ts>1e11 else 1)
                 if not 0<=age<=2:return False
             return _delta(state, msg, stamp)
         if kind == "fx":
@@ -184,9 +197,9 @@ async def _ws_loop(state, kind, url, keys, sub=None):
         try:
             async with connect(endpoints[slot], open_timeout=8, close_timeout=1, ping_interval=15,
                                ping_timeout=8, max_queue=16, max_size=64 * 1024,
-                               compression=None) as ws:
+                               proxy=None if kind=="delta_local" else True, compression=None) as ws:
                 if sub:
-                    await ws.send(json.dumps(sub))
+                    await ws.send(json.dumps(FX_KRAKEN_SUB if endpoints[slot]==FX_KRAKEN else sub))
                 if kind == "delta":
                     # Delta's public websocket heartbeat, not its private order REST heartbeat.
                     await ws.send('{"type":"enable_heartbeat"}')
@@ -194,7 +207,7 @@ async def _ws_loop(state, kind, url, keys, sub=None):
                 while True:
                     timeout = 20 if kind == "okx" else 25
                     try:
-                        raw = await asyncio.wait_for(ws.recv(), timeout)
+                        async with asyncio.timeout(timeout):raw=await ws.recv()
                     except TimeoutError:
                         if kind != "okx":
                             raise
@@ -237,4 +250,4 @@ async def feed_tasks(state):
                 tasks.create_task(_ws_loop(state,"delta_local",DELTA_LOCAL,(key,),sub))
         else:
             tasks.create_task(_ws_loop(state, "delta", DELTA, tuple(DELTA_SYMBOLS.values()), DELTA_SUB))
-        tasks.create_task(_ws_loop(state, "fx", FX, ("fx",), FX_SUB))
+        tasks.create_task(_ws_loop(state, "fx", (FX,FX_KRAKEN), ("fx",), FX_SUB))
