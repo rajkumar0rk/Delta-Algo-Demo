@@ -105,7 +105,7 @@ class Engine:
         if risk_only and not enabled(self):raise ValueError("risk-only mode requires protected recovery")
         if risk_only and self.state.get("pending") and self.state["pending"][2]=="entry":self.state["pending"]=None
         if self.last is not None and t-self.last>5*NS:self.gap(t,"book_silence")
-        observe_quote(self,t)
+        observe_quote(self,t,b,a)
         self.last=t;bp,ap=b[0][0],a[0][0];mid=(bp+ap)/2;self.quote=(bp,ap)
         if self.state["observed_risk"]["tracking_started_ns"] is None:self.state["observed_risk"]["tracking_started_ns"]=t
         evaluate=not risk_only and (self.last_eval is None or t-self.last_eval>=15*NS)
