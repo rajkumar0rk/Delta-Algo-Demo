@@ -85,6 +85,17 @@ jobs:
           mem={l.split(":")[0]:int(l.split()[1]) for l in Path("/proc/meminfo").read_text().splitlines() if len(l.split())>=2 and l.split()[1].isdigit()}
           disk=shutil.disk_usage(root)
           report("VPS_RESOURCE_STATUS",dict(cores=os.cpu_count(),cpu_percent=round(100*(sum(d)-d[3]-d[4])/max(sum(d),1),1),load=os.getloadavg(),ram_total_mib=round(mem["MemTotal"]/1024,1),ram_available_mib=round(mem["MemAvailable"]/1024,1),swap_total_mib=round(mem["SwapTotal"]/1024,1),swap_used_mib=round((mem["SwapTotal"]-mem["SwapFree"])/1024,1),disk_total_gib=round(disk.total/2**30,2),disk_free_gib=round(disk.free/2**30,2),uptime_hours=round(float(Path("/proc/uptime").read_text().split()[0])/3600,2),cpu_pressure=Path("/proc/pressure/cpu").read_text().splitlines()[0]))
+          import sqlite3
+          l2=[]
+          for lane in [a+"-"+x for a in ("BTC","ETH") for x in ("OI-EXPANSION-R6-FROZEN","OI-RETEST-R8-FROZEN","FLOW-REVERSAL-R19-FROZEN","FLOW-REVERSAL-R23-FROZEN")]+["BTC-OI-EXPANSION-R6-RSI"]:
+              try:
+                  p=root/"shared/state/demo"/lane/"version_c.sqlite3"
+                  with sqlite3.connect(p.as_uri()+"?mode=ro",uri=True,timeout=3) as db:
+                      state=json.loads(db.execute("SELECT payload FROM state WHERE id=1").fetchone()[0])
+                      h=json.loads(db.execute("SELECT payload FROM heartbeat WHERE id=1").fetchone()[0])
+                  l2.append(dict(lane=lane,position=bool(state.get("position")),pending=bool(state.get("pending")),paper_verified=h.get("paper") is True and h.get("trading_enabled") is False and h.get("profile")==lane and state.get("profile")==lane,heartbeat_age_s=round(time.time()-h["now"],2),shared=h.get("shared_l2_runner",False),protected=h.get("protected_gap_recovery",False)))
+              except Exception as exc:l2.append(dict(lane=lane,error=type(exc).__name__))
+          report("VPS_L2_EXPOSURE",l2)
           with urllib.request.urlopen("http://127.0.0.1:8765/api/dashboard",timeout=40) as r:dash=json.load(r)
           report("VPS_DASHBOARD_STATUS",{k:dash.get(k) for k in ("bot_services","healthy_bots","paused_bots","alerts","paper_services","order_writing_services","distinct_bot_processes","active_bot_units","dashboard_service")})
           report("VPS_LANES",[{k:l.get(k) for k in ("id","state","service_state","heartbeat_age_seconds","pending","halted")} for l in dash["lanes"]])
