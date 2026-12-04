@@ -9,7 +9,8 @@ import websocket
 from lead_lag_demo_orders import *
 from preliq import estimate_liquidation,pre_liq_stop,reported_liquidation,stop_crossed
 from public_market import _timestamp
-from lead_lag_demo_fast import ProductionSignals,ReadCache,WalletBudget,Trace,wallet_available,lane_worker,SIGNAL_INTERVAL
+from lead_lag_demo_fast import ReadCache,WalletBudget,Trace,wallet_available,lane_worker,SIGNAL_INTERVAL,ConcurrentAccountReader,raw_action
+from lead_lag_shared_signal import SharedSignals
 
 WS="wss://socket-ind-pub.testnet.deltaex.org"
 
@@ -271,16 +272,20 @@ def main():
         return Lane(client(),uid,asset,state,products[asset])
     def read_factory(asset,pid):
         c=client()
-        return lambda:(position(c,pid),active_orders(c,pid)),c
+        try:d=client()
+        except Exception:c.session.close();raise
+        reader=ConcurrentAccountReader(c,d,position,active_orders,pid)
+        return reader.read,reader
     stop=threading.Event()
     signal.signal(signal.SIGTERM,lambda *_:stop.set())
     signal.signal(signal.SIGINT,lambda *_:stop.set())
     trace=Trace(state/"decision-audit.jsonl")
     trace_thread=threading.Thread(target=trace.run,args=(stop,),daemon=True);trace_thread.start()
     quotes=Quotes();threading.Thread(target=quotes.run,daemon=True).start()
-    signals=ProductionSignals(stop,trace)
-    for a in SPECS:threading.Thread(target=signals.run,args=("binance",a),daemon=True).start()
-    threading.Thread(target=signals.run,args=("delta",),daemon=True).start()
+    signals=SharedSignals(stop,trace);signals.open()
+    def audit_packet(asset,live):
+        trace.record(asset,"production_signal",raw_action(asset,{"latest_live":live},0),"shared_paper_bbo" if live else "unsynchronized",live)
+    signal_thread=threading.Thread(target=signals.run,args=(audit_packet,),name="shared-production-signals",daemon=True);signal_thread.start()
     wallet_client=client();wallet_cache=ReadCache();budget=WalletBudget(wallet_cache)
     # Reserve all unknown startup exposure before either worker can enter.
     for a in SPECS:budget.restore(a)
@@ -296,7 +301,7 @@ def main():
         while not stop.is_set():
             report={"at":time.time(),"mode":"demo","order_writing_enabled":True,"account":"Subaccount 1",
                 "signal_source":"binance_delta_production_l1","demo_quote_role":"execution_safety_only",
-                "signal_revision":3,"streaming_execution":True,"signal_interval_ms":50,
+                "signal_revision":4,"streaming_execution":True,"shared_signal_stream":True,"signal_receiver_alive":signal_thread.is_alive(),"signal_interval_ms":50,
                 "account_read_interval_ms":750,"decision_audit_dropped":trace.dropped,
                 "delta_signal_transport":signals.delta_endpoint,"lanes":{}}
             for a,t in workers.items():
@@ -307,6 +312,7 @@ def main():
     finally:
         stop.set();quotes.stop.set()
         for t in workers.values():t.join()
+        signal_thread.join(timeout=2)
         trace_thread.join(timeout=2)
 
 if __name__=="__main__":

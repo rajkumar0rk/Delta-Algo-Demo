@@ -3,6 +3,7 @@ one SQLite/order owner per instrument, and a shared conservative margin guard.
 No paper fills are replayed and no production private API is reachable.
 """
 import json,math,queue,threading,time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import websocket
 from paper_execution_ledger import Quote
@@ -27,7 +28,7 @@ class Trace:
         key=(asset,kind);value=(action,reason)
         with self.lock:
             prev=self.last.get(key);self.last[key]=value
-            if prev==value or (action=="HOLD" and (prev is None or prev[0]=="HOLD")):return
+            if prev==value:return
             item=dict(at=time.time(),asset=asset,kind=kind,action=action,reason=reason,worker_status=self.status.get(asset),**data)
             if live:
                 item.update({k:live[k] for k in ("signal_observed_at","long_spread","short_spread","skew_s") if k in live})
@@ -141,10 +142,31 @@ class ReadCache:
         delay=READ_INTERVAL
         while not stop.is_set():
             try:
-                started=time.time();value=read();self.publish(started,time.time(),value);delay=READ_INTERVAL
+                started=time.time();began=time.monotonic();value=read();self.publish(started,time.time(),value);delay=max(.25,READ_INTERVAL-(time.monotonic()-began))
             except Exception as exc:
                 self.invalidate(type(exc).__name__);delay=min(8.,max(1.5,delay*2))
             stop.wait(delay)
+
+class ConcurrentAccountReader:
+    """Position and open-order GETs use separate sessions in parallel.
+    Old read freshness limits are unchanged; never combine cached old results."""
+    def __init__(self,position_client,orders_client,position_fn,orders_fn,pid):
+        self.position_client=position_client;self.orders_client=orders_client
+        self.position_fn=position_fn;self.orders_fn=orders_fn;self.pid=pid
+        self.pool=ThreadPoolExecutor(max_workers=2,thread_name_prefix="demo-account-read")
+        self.session=self
+    def read(self):
+        a=self.pool.submit(self.position_fn,self.position_client,self.pid)
+        b=self.pool.submit(self.orders_fn,self.orders_client,self.pid)
+        # Finish both reads even if one fails so sessions are never reused concurrently.
+        try:return a.result(),b.result()
+        finally:
+            for f in (a,b):
+                try:f.result()
+                except Exception:pass
+    def close(self):
+        self.pool.shutdown(wait=True)
+        self.position_client.session.close();self.orders_client.session.close()
 
 def wallet_available(api):
     rows=[r for r in api.wallet().get("result",[]) if r.get("asset_symbol")=="USD"]
@@ -276,7 +298,9 @@ class FastLane:
             live_signal_ready=h.get("latest_live") is not None,
             account_snapshot_age_s=round(now-r[0],3) if r else None,
             wallet_ready=self.budget.ready(now),last_evaluation_at=self.last_eval,
-            last_signal_age_ms=self.last_signal_ms,last_submit_ms=self.last_submit_ms)
+            last_signal_age_ms=self.last_signal_ms,last_submit_ms=self.last_submit_ms,
+            account_read_error=getattr(self.account,"error",None),wallet_read_error=self.budget.cache.error,
+            **(self.signals.metrics(self.asset,now) if hasattr(self.signals,"metrics") else {}))
 
 def lane_worker(lane_factory,read_factory,asset,budget,signals,quotes,trace,stop,reports):
     """All DB access stays inside the owner thread; no shared write session."""
@@ -292,7 +316,8 @@ def lane_worker(lane_factory,read_factory,asset,budget,signals,quotes,trace,stop
                 if not l.blocked:l.error=None
             except Exception as exc:
                 l.error=type(exc).__name__;worker.ready=False;worker.after=time.time();worker.sync()
-                worker.status("pending_reconciliation" if worker.pending else "degraded",raw_action(asset,signals.snapshot(asset,time.time()),worker.size))
+                h=signals.snapshot(asset,time.time())
+                worker.status("pending_reconciliation" if worker.pending else "degraded",raw_action(asset,h,worker.size),h.get("latest_live"),error=l.error)
             reports[asset]=worker.report()
             event.wait(SIGNAL_INTERVAL);event.clear()
     except Exception as exc:
