@@ -9,7 +9,7 @@ jobs:
   shadow:
     if: github.repository == 'rajkumar0rk/Delta-Algo-Demo'
     runs-on: ubuntu-latest
-    timeout-minutes: 7
+    timeout-minutes: 8
     env:
       HOST: ${{ secrets.VPS_HOST }}
       LOGIN: ${{ secrets.VPS_USER }}
