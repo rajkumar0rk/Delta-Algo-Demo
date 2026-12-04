@@ -19,8 +19,25 @@ def dbread(path,query):
 ids=["BTC_rsi14_version_c_points","btc_rsi14_fixed_trailing","btc_rsi14_chandelier","btc_rsi14_swing_chandelier_d","eth_rsi14_fixed_trailing","eth_rsi14_chandelier","eth_rsi14_continuation","eth_rsi14_swing_chandelier_d"]
 lanes=get(8765,"/api/dashboard")["lanes"]
 print("AUDIT_BOTS",len(lanes),[(x["id"],x.get("state")) for x in lanes],flush=True)
-assert len(lanes) in (13,15,16,17,22)
-bad=[x["id"] for x in lanes if x.get("state")!="healthy" or x.get("halted")]
+# Retirement-aware inventory; never accept missing or duplicated lane identities.
+expected={"BTC_futures","ETH_futures","BTC_futures_paper15m","ETH_futures_paper15m","BTC_rsi14_version_c","btc_rsi14_fixed_trailing","btc_rsi14_chandelier","btc_rsi14_swing_chandelier_d","eth_rsi14_fixed_trailing","eth_rsi14_chandelier","eth_rsi14_continuation","eth_rsi14_swing_chandelier_d","BTC-OI-EXPANSION-R6-FROZEN","BTC-OI-EXPANSION-R6-RSI","BTC-OI-RETEST-R8-FROZEN","BTC-FLOW-REVERSAL-R19-FROZEN","BTC-FLOW-REVERSAL-R23-FROZEN","BTC-LEAD-LAG-1M","BTC-LEAD-LAG-L1","ETH-OI-EXPANSION-R6-FROZEN","ETH-OI-RETEST-R8-FROZEN","ETH-FLOW-REVERSAL-R19-FROZEN","ETH-FLOW-REVERSAL-R23-FROZEN","ETH-LEAD-LAG-1M","ETH-LEAD-LAG-L1","XAUT-OI-EXPANSION-R6-FROZEN","XAUT-OI-RETEST-R8-FROZEN","XAUT-FLOW-REVERSAL-R19-FROZEN","XAUT-FLOW-REVERSAL-R23-FROZEN","XAUT-LEAD-LAG-1M","XAUT-LEAD-LAG-L1"}
+retired=root/"shared/retired-xaut-lead-lag/retired.json"
+if retired.is_file():
+    retired_ids=set(json.loads(retired.read_text()).get("ids",[]))
+    assert retired_ids=={"XAUT-LEAD-LAG-1M","XAUT-LEAD-LAG-L1"}, "invalid retirement manifest"
+    expected-=retired_ids
+actual=[x["id"] for x in lanes]
+assert len(actual)==len(expected) and set(actual)==expected, "unexpected strategy inventory"
+pause_ids={"BTC_rsi14_version_c",*ids[1:]}
+def verified_pause(x):
+    if x["id"] not in pause_ids or x.get("state")!="paused" or any(x.get(k) for k in ("position","pending","exit_pending","halted")):return False
+    service=x.get("service","")
+    if not service.startswith("delta-algo-demo-") or "/" in service:return False
+    marker=Path.home()/".config/systemd/user"/(service+".d")/"zz-temporary-rsi-pause.conf"
+    return marker.is_file() and "ConditionPathExists=/dev/null/RSI_TEMPORARILY_PAUSED" in marker.read_text() and unit(service)["ActiveState"]=="inactive"
+paused={x["id"] for x in lanes if verified_pause(x)}
+bad=[x["id"] for x in lanes if x["id"] not in paused and (x.get("state")!="healthy" or x.get("halted"))]
+print("AUDIT_VERIFIED_PAUSES",sorted(paused),flush=True)
 for id in ids:
     db=root/"shared/state/demo"/id/"version_c.sqlite3"
     h=json.loads(dbread(db,"SELECT payload FROM heartbeat WHERE id=1")[0][0])
@@ -88,7 +105,7 @@ print("AUDIT_UNTRACKED_ACTIVE_SERVICES",extra,flush=True)
 blockers=[]
 for x in lanes:
     if x.get("position"):blockers.append(x["id"]+":open_position")
-    if x.get("halted") or x.get("state")!="healthy":blockers.append(x["id"]+":unhealthy")
+    if x["id"] not in paused and (x.get("halted") or x.get("state")!="healthy"):blockers.append(x["id"]+":unhealthy")
 for id in ids:
     db=root/"shared/state/demo"/id/"version_c.sqlite3"
     st=json.loads(dbread(db,"SELECT payload FROM state WHERE id=1")[0][0])
@@ -103,7 +120,7 @@ for asset in ("BTC","ETH"):
         if dbread(db,"SELECT count(*) FROM intents WHERE status='submitted_or_unknown'")[0][0]:blockers.append(asset+"_"+suffix+":unresolved_intent")
 print("AUDIT_V3_UPGRADE_PREFLIGHT",{"journal_flat_and_inventory_known":not blockers,"blockers":sorted(set(blockers)),"authenticated_exchange_flatness":"requires_separate_live_read_before_restart","production_outage_authorized":False},flush=True)
 print("AUDIT_DISK_FREE_BYTES",shutil.disk_usage(root).free,flush=True)
-print("AUDIT_HEALTH",{"healthy":len(lanes)-len(bad),"total":len(lanes),"unhealthy":bad},flush=True)
+print("AUDIT_HEALTH",{"healthy":len(lanes)-len(bad)-len(paused),"paused":len(paused),"total":len(lanes),"unhealthy":bad},flush=True)
 if bad:raise SystemExit("AUDIT_HEALTH_FAILED")
 print("AUDIT_READ_ONLY_COMPLETE",flush=True)
 PY
