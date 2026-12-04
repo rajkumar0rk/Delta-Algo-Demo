@@ -1,0 +1,101 @@
+name: Read-only BTC Lead-Lag B paper ledger
+on:
+  push:
+    branches: ["audit/btc-lead-b-20261204"]
+    paths: [".github/workflows/read-btc-lead-b-20261204.yml"]
+permissions: {}
+jobs:
+  ledger:
+    if: github.repository == 'rajkumar0rk/Delta-Algo-Demo'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - name: Read one paper lane and encrypt the result
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          for v in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS"; do
+            [[ -n "$v" ]] || { echo "VPS connection unavailable"; exit 2; }
+          done
+          d="$(mktemp -d)"
+          trap 'rm -f "$d/key" "$d/known" "$d/result" "$d/cert" "$d/cipher"; rmdir "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" > "$d/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$d/known"
+          cat > "$d/cert" <<'CERT'
+          -----BEGIN CERTIFICATE-----
+          MIIELTCCApWgAwIBAgIUFfgBULIikalyoaOYoLAeksQAuCcwDQYJKoZIhvcNAQEL
+          BQAwJjEkMCIGA1UEAwwbT25lLXRpbWUgUGFwZXIgTGVkZ2VyIEF1ZGl0MB4XDTI2
+          MTIwNDAyMjM0NFoXDTI2MTIwNTAyMjM0NFowJjEkMCIGA1UEAwwbT25lLXRpbWUg
+          UGFwZXIgTGVkZ2VyIEF1ZGl0MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKC
+          AYEAoVSppvjU5OACLLdLMvhLOXG+3icCG60EyCpGnG5ISwk12/q3EKoxeJ9o7BBw
+          v/mnvfwdP8PKJh+AKu8coAzELHCkgpRHEDPAaov0lSZRPPxQ9oOmQ4zHZQqBhzO2
+          NBJQGgOyQbaGx45x92UrrEsqQ2HZT3TsY0RPPUu1nyg59ETOScT0b/JkswMvsWY7
+          xviycNki7yonPipKCQPOYIZACg88MTkhv6C2gBsSafR7QGHV3kN9PwReiMxwVR1p
+          /ZcwZwFqgIbckmnz0lImF+2MXgm/2c29Xv1hN2jxr0NU1IjjCA0YNp4v54t2ev/6
+          KxLNJMheypYdsVXbYdMy/CV8FCtzH75foMAE2uMzZ1mt5DGp2CD2iDXQfuY+Iu7I
+          1eWGNOwpQm7QqPvhJOHvh8hOAhRg7yi+GXVQj/Y3E8nWxn/N5aijmcOS6/HJl3Pc
+          hW5434bH+C/cbkc8DaTlO7op6ThiQmL5NVWxGMNu5E4dTMiBAt4mI/GBbvlrdFJM
+          d1rnAgMBAAGjUzBRMB0GA1UdDgQWBBT3ClXbI+6ufhrWfesOYd8lO7euFzAfBgNV
+          HSMEGDAWgBT3ClXbI+6ufhrWfesOYd8lO7euFzAPBgNVHRMBAf8EBTADAQH/MA0G
+          CSqGSIb3DQEBCwUAA4IBgQCJw6EceC81zjfgC4JPNCPOHdkKfX5lX76/HMW/XJAS
+          X594hrjSjZgikhdqmlgi3yUe6dVSuZ/L8IJZ+9RXZ8IXYhN5SpNQ/wbeRW36boiu
+          R+Fa8ylLi+U6q8K6uUFObbEvcrXYQDBm6DOBZZLaSr8E7UTATczs9Whi13fnBM4N
+          u4wnx8pidyM+KIQw04jTFGY/VZ7BE2l2rUsQLRnkVoNfY7j+UBwtIsDM1u5F7zf2
+          XWEQ9swzROnPDQrHnhqQB1cL8R3s9TDqyYGPTSZ4OTJmYezuA+EkzigM27rFK/ON
+          8DftdrENrGCQshhV8UfcnV1/XkcR+8YW7OM65LK2AjAJC5nmjrhqYMdvw3xGIx0U
+          cuU6yOAsG4H2jJ90pb0Gzmx3GTZ14wsKZDtSzI1iz2YIAGFLvjIZgxxeTE/iCdKt
+          Gvv2Zm8YlgJccHaBdknNOm0sT2kRS/A3eccySoonGrBv795RZQCc28bpeU8MUSEp
+          kvMytGrY3HuAq7pqQa2Yp+k=
+          -----END CERTIFICATE-----
+          CERT
+          ssh -i "$d/key" -p "${VPS_PORT:-22}" -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 "$VPS_USER@$VPS_HOST" 'python3 -' > "$d/result" <<'PY'
+          import datetime,json,sqlite3,statistics,subprocess,urllib.request
+          from pathlib import Path
+          lane="BTC-LEAD-LAG-L1"
+          p=Path.home()/"delta-algo-demo/shared/lead-lag/state/lead_lag.sqlite3"
+          record={"lane":lane,"observed_utc":datetime.datetime.now(datetime.timezone.utc).isoformat()}
+          def select(r,keys):
+              return {k:r[k] for k in keys if k in r}
+          try:
+              with sqlite3.connect(p.as_uri()+"?mode=ro",uri=True,timeout=3) as c:
+                  c.execute("PRAGMA query_only=ON")
+                  c.execute("BEGIN")
+                  config,s=c.execute("SELECT config,state FROM lanes WHERE id=?",(lane,)).fetchone()
+                  cfg,state=json.loads(config),json.loads(s)
+                  record["config"]=select(cfg,("starting_capital_usd","leverage","quantity_btc","quantity_eth","contracts","entry_spread","exit_spread"))
+                  record["state"]=select(state,("started_at","cash","closed","unfilled","missing_funding"))
+                  position=state.get("position")
+                  record["position"]=select(position,("side","entry","entry_at","margin","funding","entry_fee","quantity","funding_complete")) if isinstance(position,dict) else None
+                  events=c.execute("SELECT at,payload FROM events WHERE lane=? AND kind='modeled_trade_closed' ORDER BY at, id LIMIT 10001",(lane,)).fetchall()
+                  rr=[dict(at=at,**select(json.loads(r),("entry","exit","entry_at","side","quantity","gross_usd","entry_fee_usd","exit_fee_usd","funding_usd","net_usd","reason","actual_fill"))) for at,r in events]
+                  n=[r["net_usd"] for r in rr if isinstance(r.get("net_usd"),(float,int))]
+                  record["closed_count"]=len(rr)
+                  record["unresolved_closed"]=len(rr)-len(n)
+                  record["coverage_truncated"]=len(rr)==10001
+                  record["priced_closed_net"]=sum(n)
+                  record["wins"]=sum(v>0 for v in n);record["losses"]=sum(v<0 for v in n)
+                  equity=peak=float(cfg.get("starting_capital_usd",100));maxdd=0
+                  for v in n:
+                      equity+=v;peak=max(equity,peak);maxdd=max(maxdd,peak-equity)
+                  record["drawdown_closed_usd"]=maxdd
+                  record["first_closed_utc_epoch"]=rr[0]["at"] if rr else None
+                  record["last"]=rr[-10:]
+          except Exception as e:
+              record["journal_error_type"]=type(e).__name__
+          try:
+              record["service"]=subprocess.run(["systemctl","--user","is-active","delta-algo-demo-btc-lead-lag.service"],capture_output=True,text=True,timeout=5).stdout.strip()
+              with urllib.request.urlopen("http://127.0.0.1:8774/health",timeout=5) as f: health=json.load(f)
+              record["feed"]=select(health,("connected","loop_age_s"))
+          except Exception as e:
+              record["health_error_type"]=type(e).__name__
+          print(json.dumps(record,separators=(",",":")))
+          PY
+          openssl cms -encrypt -binary -aes-256-cbc -in "$d/result" -outform DER -out "$d/cipher" "$d/cert"
+          python3 -c 'import sys,textwrap;from pathlib import Path; h=Path(sys.argv[1]).read_bytes().hex().translate(str.maketrans("0123456789abcdef","abcdefghijklmnop")); print("\n".join("AUDIT_CIPHER "+x for x in textwrap.wrap(h,180)))' "$d/cipher"
