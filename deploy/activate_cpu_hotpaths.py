@@ -44,6 +44,7 @@ def safe(s):
     return s and not any(c.isspace() or c in '"\\;%$' for c in s)
 def stage_copy(old,stage):
     assert old.is_relative_to(root) and old.is_dir()
+    if old.resolve()==stage.resolve():return stage
     stage.mkdir(parents=True,mode=0o700,exist_ok=True)
     for p in old.iterdir():
         dest=stage/p.name
@@ -58,12 +59,15 @@ def wait(fn,seconds=75):
         except Exception:pass
         time.sleep(2)
     raise RuntimeError("health_verification_timeout")
+class AlreadyOptimized(Exception):pass
 before=running();changed=set();done=[];deferred=[];errors=[]
 # Dashboard only: no exchange API or trading loop changes.
 dash="delta-algo-demo-dashboard.service"
 try:
     original=http(8765,"/api/dashboard");ids={l["id"] for l in original["lanes"]}
     old=Path(ctl("show",dash,"-p","WorkingDirectory","--value"))
+    if ("setInterval(()=>{if(!document.hidden)refresh()},30000);" in (old/"dashboard_v2.js").read_text() and "await Promise.all([worker(),worker()]);" in (old/"dashboard_v3.js").read_text() and "Promise.all([worker(),worker()])" in http(8765,"/dashboard-v3.js")):
+        raise AlreadyOptimized()
     stage=stage_copy(old,root/"shared/cpu-hotpaths"/sha/"dashboard")
     j=stage/"dashboard_v2.js";v3=stage/"dashboard_v3.js"
     a,b=patch_dashboard(j.read_text(),v3.read_text());j.write_text(a);v3.write_text(b)
@@ -84,6 +88,8 @@ try:
         if prior is None:drop.unlink(missing_ok=True)
         else:drop.write_text(prior)
         ctl("daemon-reload");ctl("restart",dash);raise
+except AlreadyOptimized:
+    done.append("dashboard");print("CPU_ALREADY_OPTIMIZED dashboard",flush=True)
 except Exception as exc:
     errors.append("dashboard");print("CPU_DASHBOARD_ERROR",type(exc).__name__,str(exc)[:100],flush=True)
 # Restart only the paper signal processes, one at a time and only with flat
@@ -91,6 +97,13 @@ except Exception as exc:
 for asset,port,db in (("BTC",8774,root/"shared/lead-lag/state/lead_lag.sqlite3"),("ETH",8775,root/"shared/state/demo/eth-lead-lag/lead_lag.sqlite3")):
     unit="delta-algo-demo-"+asset.lower()+"-lead-lag.service"
     try:
+        if unit in before:
+            old=Path(ctl("show",unit,"-p","WorkingDirectory","--value"))
+            args=Path("/proc/"+before[unit]+"/cmdline").read_bytes().decode().rstrip(chr(0)).split(chr(0))
+            if len(args)>=2 and Path(args[1]).is_file() and "self.position_presence=PositionPresence(self.ledger)" in Path(args[1]).read_text():
+                h=http(port,"/health")
+                if h["paper_only"] is True and h["trading_enabled"] is False:
+                    done.append(asset);print("CPU_ALREADY_OPTIMIZED",asset,flush=True);continue
         if unit not in before or not flat(db) or not writer_flat(asset):
             deferred.append((asset,"paper or Demo exposure/freshness guard"));continue
         old=Path(ctl("show",unit,"-p","WorkingDirectory","--value"));pid=before[unit]
