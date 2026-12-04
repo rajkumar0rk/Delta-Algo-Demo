@@ -1,0 +1,65 @@
+name: Consolidate remaining BTC L2 paper engines and indexed relay
+on:
+  pull_request:
+    paths:
+      - vps-btc-ema-st/l2_cpu_candidate/**
+      - deploy/activate_btc_l2_cpu.py
+      - .github/workflows/deploy-btc-l2-cpu.yml
+  push:
+    branches: [main]
+    paths:
+      - vps-btc-ema-st/l2_cpu_candidate/**
+      - deploy/activate_btc_l2_cpu.py
+      - .github/workflows/deploy-btc-l2-cpu.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps
+  cancel-in-progress: false
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -m pip install -r vps-btc-ema-st/requirements.txt
+          python -m py_compile deploy/activate_btc_l2_cpu.py
+          cd vps-btc-ema-st
+          for f in l2_cpu_candidate/*.py; do
+            if [[ $(basename "$f") == test_* ]]; then cp "$f" tests/; else cp "$f" .; fi
+          done
+          MODE=demo TRADING_ENABLED=false DELTA_DEMO_API_KEY='' DELTA_DEMO_API_SECRET='' python -m pytest -q tests/
+  deploy:
+    if: github.event_name != 'pull_request'
+    needs: tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Migrate only eligible BTC paper lanes and optimize indexed relay
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          for v in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS"; do [[ -n "$v" ]]; done
+          key="$RUNNER_TEMP/lead_key";known="$RUNNER_TEMP/lead_known"
+          printf '%s\n' "$VPS_SSH_KEY" > "$key";printf '%s\n' "$VPS_KNOWN_HOSTS" > "$known"
+          chmod 600 "$key" "$known"
+          trap 'rm -f "$key" "$known"' EXIT
+          port="${VPS_PORT:-22}"
+          [[ "$port" =~ ^[0-9]+$ ]]
+          opts=(-i "$key" -p "$port" -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$known" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15)
+          host="$VPS_USER@$VPS_HOST"
+          ssh "${opts[@]}" "$host" "mkdir -p \$HOME/delta-algo-demo/releases/$GITHUB_SHA"
+          rsync -az -e "ssh -i $key -p $port -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$known -o IdentitiesOnly=yes -o BatchMode=yes" --exclude='.git/' --exclude='.env' --exclude='lane-env/' --exclude='state/' --exclude='.venv/' ./ "$host:delta-algo-demo/releases/$GITHUB_SHA/"
+          ssh "${opts[@]}" "$host" "\$HOME/delta-algo-demo/current/vps-btc-ema-st/.venv/bin/python \$HOME/delta-algo-demo/releases/$GITHUB_SHA/deploy/activate_btc_l2_cpu.py '$GITHUB_SHA'"
