@@ -29,6 +29,8 @@ jobs:
           cg=Path('/sys/fs/cgroup')
           def label(name):
               v=name.lower()
+              if v.startswith('session-'): return 'login session'
+              if v.startswith('docker-'): return 'container workload'
               if v.startswith('user@'): return 'user service manager' 
               if v in ('docker.service','containerd.service'): return 'container runtime'
               for k in ('lead-lag','leadlag','compaction','collector','dashboard','relay','supertrend','donchian','vwap','rsi','ema','r19','r23','r6','r8','feed','watchdog'):
@@ -43,7 +45,7 @@ jobs:
               for root, dirs, files in os.walk(cg):
                   p=Path(root)
                   if p.name.endswith(('.service','.scope')):
-                          try:
+                  try:
                           val=int(next(l.split()[1] for l in (p/'cpu.stat').read_text().splitlines() if l.startswith('usage_usec ')))
                           units[root]=val
                       except (OSError,ValueError,StopIteration): pass
@@ -66,8 +68,8 @@ jobs:
               groups=[dict(group=k,one_core_pct=round(sum(v),2),services=len(v),busiest_unit_pct=round(max(v),2)) for k,v in rows.items() if sum(v)>=.1]
               return dict(seconds=round(elapsed,1),load_1m=round(os.getloadavg()[0],2),guest_busy_pct=round(100*sum(delta[i] for i in (0,1,2,5,6))/total,2),host_steal_pct=round(100*delta[7]/total,2),disk_wait_pct=round(100*delta[4]/total,2),service_count=len(a[2].keys() & b[2].keys()),groups=sorted(groups,key=lambda x:-x['one_core_pct']))
           first=prev=snap()
-          for n in range(3):
-              time.sleep(10)
+          for n in range(2):
+              time.sleep(7)
               end=snap()
               print('CPU_WINDOW '+json.dumps(report(prev,end)),flush=True)
               prev=end
