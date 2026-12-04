@@ -1,7 +1,7 @@
 """Install independent read-only audit timer and add dashboard-only overlay.
 Never restart, stop or modify any order-writing service.
 """
-import fcntl,json,os,shutil,subprocess,sys,time,urllib.request
+import fcntl,json,os,re,shutil,subprocess,sys,time,urllib.request
 from pathlib import Path
 root=Path.home()/"delta-algo-demo";sha=sys.argv[1]
 assert len(sha)==40 and all(c in "0123456789abcdef" for c in sha)
@@ -27,14 +27,15 @@ before=running()
 assert dash in before and writer in before
 old=Path(ctl("show",dash,"-p","WorkingDirectory","--value"))
 assert old.is_dir() and old.is_relative_to(root)
-base=http("/api/dashboard");original_ids={l["id"] for l in base["lanes"]}
-assert len(original_ids)==base["bot_services"]
+base=http("/api/dashboard");new_ids={"BTC-LEAD-LAG-L1-SUB1","ETH-LEAD-LAG-L1-SUB1"}
+original_ids={l["id"] for l in base["lanes"]}-new_ids
+assert len(original_ids) in (29,31)
 stage=root/"shared/dashboard-subaccount1"/sha;stage.mkdir(parents=True,exist_ok=True,mode=0o700)
 for p in old.iterdir():
     if p.is_file() and p.suffix in (".py",".js",".html",".css"):shutil.copy2(p,stage/p.name)
     elif p.is_dir() and p.name in ("static","templates"):shutil.copytree(p,stage/p.name,dirs_exist_ok=True)
     elif p.is_dir() and p.name!="__pycache__" and not (stage/p.name).exists():(stage/p.name).symlink_to(p.resolve(),target_is_directory=True)
-for name in ("dashboard_subaccount1.py","dashboard_subaccount1.js"):shutil.copy2(src/name,stage/name)
+for name in ("dashboard_subaccount1.py","dashboard_subaccount1_integrated.py"):shutil.copy2(src/name,stage/name)
 backend=stage/"dashboard_v2.py";s=backend.read_text()
 if '"/api/dashboard/subaccount1"' not in s:
     s+="""
@@ -50,15 +51,34 @@ def subaccount1_dashboard():
 def subaccount1_script():
     return FileResponse(APP_DIR/"dashboard_subaccount1.js",media_type="text/javascript",headers={"Cache-Control":"no-store","X-Content-Type-Options":"nosniff"})
 """
+if "install_subaccount1_native(globals())" not in s:
+    s+="\nfrom dashboard_subaccount1_integrated import install as install_subaccount1_native\ninstall_subaccount1_native(globals())\n"
 backend.write_text(s)
 html=stage/"dashboard_v2.html";s=html.read_text()
-if 'id="subaccount1-lead-lag"' not in s:
-    needle='<section class="view" id="view-overview">'
-    assert s.count(needle)==1
-    s=s.replace(needle,needle+'\n<div class="section-head"><div><h2>Subaccount 1 · Demo exchange execution</h2><p>Two dedicated Lead-Lag B strategies, independent of the paper lanes below</p></div></div><div id="subaccount1-lead-lag" aria-live="polite">Loading authenticated fill evidence…</div>')
-    assert s.count("</body>")==1
-    s=s.replace("</body>",'<script src="/dashboard-subaccount1.js" defer></script>\n</body>')
+s=re.sub(r'<div class="section-head"><div><h2>Subaccount 1 · Demo exchange execution</h2>.*?<div id="subaccount1-lead-lag" aria-live="polite">.*?</div>',"",s,flags=re.S)
+s=s.replace('<script src="/dashboard-subaccount1.js" defer></script>','')
+assert 'id="subaccount1-lead-lag"' not in s
 html.write_text(s)
+js=stage/"dashboard_v2.js";s=js.read_text()
+# Preserve actual deployed renderer; change only account-specific labels.
+s=s.replace('s.paper?"Independent simulated wallet":"Shared Delta Portfolio Margin"','s.paper?"Independent simulated wallet":s.account==="Subaccount 1"?"Subaccount 1 · shared isolated balance":"Shared Delta Portfolio Margin"')
+s=s.replace('"Delta "+s.asset+"USD · observed L1 PAPER"','"Delta "+s.asset+"USD · "+(s.paper?"observed L1 PAPER":"Demo exchange orders")')
+s=s.replace('"None · modeled liquidation protection"','s.paper?"None · modeled liquidation protection":"No fixed SL/TP · native liquidation protection"')
+s=s.replace('"Modeled; missing evidence not treated as zero"','s.paper?"Modeled; missing evidence not treated as zero":"Excluded until authenticated reconciliation"')
+s=s.replace('s.paper?"Independent hypothetical wallet":"Shared Portfolio Margin"','s.paper?"Independent hypothetical wallet":s.account==="Subaccount 1"?"Isolated · Subaccount 1":"Shared Portfolio Margin"')
+needle='if(s.configuration_error)appendTextRow(config,'
+assert needle in s
+s=s.replace(needle,'''if(s.account==="Subaccount 1"){
+  appendTextRow(config,"Account","Subaccount 1 · isolated");
+  appendTextRow(config,"Actual fill evidence",s.fill_audit?.actual_fills_verified?"Verified":s.fill_audit?.coverage_complete?"No fills yet":"Unavailable / incomplete");
+  appendTextRow(config,"Authenticated fills",number(s.fill_audit?.fill_count));
+  appendTextRow(config,"Attributed fills",number(s.fill_audit?.owned_fill_count));
+  appendTextRow(config,"Open exchange orders",number(s.fill_audit?.open_orders));
+  appendTextRow(config,"Recorded intents",number(s.fill_audit?.order_intents));
+  appendTextRow(config,"Demo quote age",s.demo_quote_age==null?"—":number(s.demo_quote_age,3)+" s");
+ }
+ '''+needle,1)
+js.write_text(s)
 # Audit uses its own immutable release, old venv, GET-only client and independent journal.
 service="delta-lead-lag-subaccount1-fill-audit.service";timer=service.replace(".service",".timer")
 for p in (src,stage,py,root):
@@ -85,12 +105,17 @@ try:
     deadline=time.monotonic()+180
     while time.monotonic()<deadline:
         try:
-            assert 'id="subaccount1-lead-lag"' in http("/",False)
-            assert "/api/dashboard/subaccount1" in http("/dashboard-subaccount1.js",False)
+            assert 'id="subaccount1-lead-lag"' not in http("/",False)
+            assert "Actual fill evidence" in http("/dashboard.js",False)
             report=http("/api/dashboard/subaccount1")
             assert {l["asset"] for l in report["lanes"]}=={"BTC","ETH"}
             d=http("/api/dashboard")
-            assert {l["id"] for l in d["lanes"]}==original_ids and d["bot_services"]==len(original_ids)
+            assert {l["id"] for l in d["lanes"]}==original_ids|new_ids and d["bot_services"]==len(original_ids)+2
+            assert all(l["account"]=="Subaccount 1" and not l["paper"] for l in d["lanes"] if l["id"] in new_ids)
+            for lid in new_ids:
+                assert http("/api/dashboard/history?lane="+lid+"&kind=fills")["lane"]==lid
+                assert http("/api/dashboard/v3/trades?lane="+lid+"&kind=round_trips")["lane"]==lid
+                assert http("/api/dashboard/v3/performance?lane="+lid)["attribution"]=="verified_strategy_order_ids"
             break
         except Exception as exc:print("DASHBOARD_RETRY",type(exc).__name__,flush=True);time.sleep(3)
     else:raise RuntimeError("dashboard_verification_failed")
@@ -101,5 +126,5 @@ except Exception:
 after=running()
 changed=[n for n,p in before.items() if n!=dash and after.get(n)!=p]
 assert not changed,"existing_bot_pid_changed"
-print("SUBACCOUNT1_DASHBOARD_VERIFIED",json.dumps(dict(existing_lanes=len(original_ids),new_separate_lanes=2,audit_fresh=report["audit_fresh"],writer_enabled=report["order_writing_enabled"],lanes=[dict(asset=l["asset"],status=l["status"],audit={k:v for k,v in l["audit"].items() if k not in ("fills","orders","round_trips")}) for l in report["lanes"]],unchanged_bot_pids=True)),flush=True)
+print("SUBACCOUNT1_DASHBOARD_VERIFIED",json.dumps(dict(existing_lanes=len(original_ids),new_native_lanes=2,audit_fresh=report["audit_fresh"],writer_enabled=report["order_writing_enabled"],lanes=[dict(asset=l["asset"],status=l["status"],audit={k:v for k,v in l["audit"].items() if k not in ("fills","orders","round_trips")}) for l in report["lanes"]],unchanged_bot_pids=True)),flush=True)
 if not report["audit_fresh"] or any(l["audit"].get("status")!="checked" for l in report["lanes"]):raise RuntimeError("dashboard_installed_but_fill_audit_unverified")
