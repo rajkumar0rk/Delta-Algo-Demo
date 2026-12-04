@@ -1,0 +1,66 @@
+name: Audit streaming Lead-Lag Demo runtime and rejection reasons
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/audit-lead-lag-runtime.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit-diagnosis:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read current worker health, recent decision reasons and exchange fills
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          for v in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS";do
+            [[ -n "$v" ]] || exit 2
+          done
+          key="$RUNNER_TEMP/inspect_eth_key";known="$RUNNER_TEMP/inspect_eth_hosts"
+          printf '%s\n' "$VPS_SSH_KEY" > "$key";printf '%s\n' "$VPS_KNOWN_HOSTS" > "$known"
+          chmod 600 "$key" "$known"
+          trap 'rm -f "$key" "$known"' EXIT
+          ssh -i "$key" -p "${VPS_PORT:-22}" -o StrictHostKeyChecking=yes \
+            -o "UserKnownHostsFile=$known" -o IdentitiesOnly=yes \
+            -o BatchMode=yes -o ConnectTimeout=15 \
+            "$VPS_USER@$VPS_HOST" 'bash -s' <<'REMOTE'
+          set -Eeuo pipefail
+          ROOT="$HOME/delta-algo-demo"
+          APP="$ROOT/current/vps-btc-ema-st"
+          export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          cd "$APP"
+          "$APP/.venv/bin/python" - "$ROOT" <<'PY'
+          import json,sys,time,sqlite3,collections,datetime
+          from pathlib import Path
+          root=Path(sys.argv[1]);state=root/"shared/lead-lag-subaccount1"
+          def out(k,v):print(k,json.dumps(v),flush=True)
+          def ts(t):return datetime.datetime.fromtimestamp(t,datetime.timezone(datetime.timedelta(hours=5,minutes=30))).isoformat()
+          h=json.loads((state/"health.json").read_text())
+          out("STREAMING_HEALTH",dict(h,health_age_s=round(time.time()-h["at"],3)))
+          a=json.loads((state/"fill-audit.json").read_text())
+          out("FILL_AUDIT",dict(at=ts(a["checked_at"]),age_s=round(time.time()-a["checked_at"],3),equity=a["account_equity_usd"],identity_verified=a["identity_verified"],lanes={k:{x:y for x,y in v.items() if x not in ("orders","fills","round_trips")} for k,v in a["lanes"].items()}))
+          for asset in ("BTC","ETH"):
+              with sqlite3.connect((state/(asset+".sqlite3")).as_uri()+"?mode=ro",uri=True,timeout=5) as db:
+                  out("INTENTS",dict(asset=asset,count=db.execute("SELECT count(*) FROM intents").fetchone()[0],recent=[dict(action=x,status=y,at=ts(z)) for x,y,z in db.execute("SELECT action,status,created FROM intents ORDER BY created DESC LIMIT 10")]))
+          p=state/"decision-audit.jsonl";rows=[]
+          if p.exists():
+              for line in p.read_text().splitlines():
+                  try:
+                      r=json.loads(line)
+                      if r.get("at",0)>=time.time()-600:rows.append(r)
+                  except ValueError:pass
+          out("DECISION_AUDIT",dict(exists=p.exists(),recent_count=len(rows),reasons=[dict(asset=a,kind=k,action=c,reason=r,count=n) for (a,k,c,r),n in collections.Counter((x.get("asset"),x.get("kind"),x.get("action"),x.get("reason")) for x in rows).most_common(30)],recent=rows[-15:]))
+          PY
+          REMOTE
