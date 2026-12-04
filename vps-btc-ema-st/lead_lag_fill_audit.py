@@ -90,7 +90,7 @@ def analyze_fills(rows,owned,expected,unknown,position_size,value):
     for r in trips:r["attribution"]="verified_strategy_order_ids"
     net=sum(r["net_pnl_usd"] for r in trips) if complete else None
     public=[dict((k,v) for k,v in r.items() if k not in ("fill_id","order_id"))|{"attribution":owned.get(r["order_id"],"unattributed")} for r in reversed(rows)]
-    return dict(fill_count=len(rows),owned_fill_count=len(known),unattributed_fill_count=unowned,missing_fill_orders=missing,unverified_orders=unknown,inventory_matches=abs(inventory-position_size)<1e-8,coverage_complete=complete,actual_fills_verified=bool(known) and complete,closed_trades=len(trips) if complete else None,net_before_funding_usd=round(net,4) if net is not None else None,commissions_usd=round(sum(r["commission"] for r in known),6) if complete else None,estimated_gst_usd=round(sum(r["commission"] for r in known)*.18,6) if complete else None,round_trips=list(reversed(trips[-100:])),fills=public[:100])
+    return dict(fill_count=len(rows),owned_fill_count=len(known),unattributed_fill_count=unowned,missing_fill_orders=missing,unverified_orders=unknown,inventory_matches=abs(inventory-position_size)<1e-8,coverage_complete=complete,actual_fills_verified=bool(known) and complete,closed_trades=len(trips) if complete else None,net_before_funding_usd=round(net,4) if net is not None else None,commissions_usd=round(sum(r["commission"] for r in known),6) if complete else None,estimated_gst_usd=round(sum(r["commission"] for r in known)*.18,6) if complete else None,round_trips=list(reversed(trips)),fills=public)
 
 def audit(root):
     root=Path(root);state=root/"shared/lead-lag-subaccount1";state.mkdir(mode=0o700,parents=True,exist_ok=True)
@@ -134,7 +134,7 @@ def audit(root):
             require(isinstance(orders,list) and all(int(o["product_id"])==pid for o in orders),"order_schema")
             # No raw account/order IDs in dashboard snapshot.
             item=analyze_fills(fills,owned,expected,unknown,size,value)
-            item.update(status="checked",position_contracts=size,position_entry_price=float(pos["entry_price"]) if size else None,open_orders=len(orders),order_intents=len(timeline),orders=timeline[-100:][::-1])
+            item.update(status="checked",position_contracts=size,position_entry_price=float(pos["entry_price"]) if size else None,open_orders=len(orders),order_intents=len(timeline),orders=timeline[::-1])
         except Exception as exc:item=dict(status="unavailable",error_type=type(exc).__name__)
         report["lanes"][asset]=item
     api.session.close()
