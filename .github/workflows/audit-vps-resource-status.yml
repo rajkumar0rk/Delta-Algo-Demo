@@ -1,0 +1,62 @@
+name: Read-only VPS resource and strategy status
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/audit-vps-resource-status.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit-diagnosis:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read resource usage and dashboard health without modifying services
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          for v in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS";do
+            [[ -n "$v" ]] || exit 2
+          done
+          key="$RUNNER_TEMP/inspect_eth_key";known="$RUNNER_TEMP/inspect_eth_hosts"
+          printf '%s\n' "$VPS_SSH_KEY" > "$key";printf '%s\n' "$VPS_KNOWN_HOSTS" > "$known"
+          chmod 600 "$key" "$known"
+          trap 'rm -f "$key" "$known"' EXIT
+          ssh -i "$key" -p "${VPS_PORT:-22}" -o StrictHostKeyChecking=yes \
+            -o "UserKnownHostsFile=$known" -o IdentitiesOnly=yes \
+            -o BatchMode=yes -o ConnectTimeout=15 \
+            "$VPS_USER@$VPS_HOST" 'bash -s' <<'REMOTE'
+          set -Eeuo pipefail
+          ROOT="$HOME/delta-algo-demo"
+          APP="$ROOT/current/vps-btc-ema-st"
+          export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          cd "$APP"
+          "$APP/.venv/bin/python" - "$ROOT" <<'PY'
+          import json,os,sys,time,shutil,urllib.request
+          from pathlib import Path
+          root=Path(sys.argv[1])
+          def report(k,v):print(k,json.dumps(v),flush=True)
+          def read_cpu():
+              return [int(v) for v in Path("/proc/stat").read_text().splitlines()[0].split()[1:9]]
+          a=read_cpu();time.sleep(1);b=read_cpu()
+          d=[y-x for x,y in zip(a,b)]
+          mem={l.split(":")[0]:int(l.split()[1]) for l in Path("/proc/meminfo").read_text().splitlines() if len(l.split())>=2 and l.split()[1].isdigit()}
+          disk=shutil.disk_usage(root)
+          report("VPS_RESOURCE_STATUS",dict(cores=os.cpu_count(),cpu_percent=round(100*(sum(d)-d[3]-d[4])/max(sum(d),1),1),load=os.getloadavg(),ram_total_mib=round(mem["MemTotal"]/1024,1),ram_available_mib=round(mem["MemAvailable"]/1024,1),swap_total_mib=round(mem["SwapTotal"]/1024,1),swap_used_mib=round((mem["SwapTotal"]-mem["SwapFree"])/1024,1),disk_total_gib=round(disk.total/2**30,2),disk_free_gib=round(disk.free/2**30,2),uptime_hours=round(float(Path("/proc/uptime").read_text().split()[0])/3600,2),cpu_pressure=Path("/proc/pressure/cpu").read_text().splitlines()[0]))
+          with urllib.request.urlopen("http://127.0.0.1:8765/api/dashboard",timeout=40) as r:dash=json.load(r)
+          report("VPS_DASHBOARD_STATUS",{k:dash.get(k) for k in ("bot_services","healthy_bots","paused_bots","alerts","paper_services","order_writing_services","distinct_bot_processes","active_bot_units","dashboard_service")})
+          report("VPS_LANES",[{k:l.get(k) for k in ("id","state","service_state","heartbeat_age_seconds","pending","halted")} for l in dash["lanes"]])
+          with urllib.request.urlopen("http://127.0.0.1:8765/api/dashboard/subaccount1",timeout=20) as r:sub=json.load(r)
+          report("VPS_SUBACCOUNT",dict(equity=sub.get("account_equity_usd"),enabled=sub.get("order_writing_enabled"),audit_fresh=sub.get("audit_fresh"),lanes=[dict(asset=l["asset"],status=l["status"],quote_age=l["demo_quote_age"],audit={k:l["audit"].get(k) for k in ("position_contracts","open_orders","order_intents","fill_count","closed_trades","coverage_complete","actual_fills_verified","net_before_funding_usd")}) for l in sub["lanes"]]))
+          PY
+          REMOTE
