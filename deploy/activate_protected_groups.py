@@ -175,7 +175,7 @@ def main():
             if not all(flat(i) for i in ids):
                 deferred.append((asset,"existing group has open position or pending intent"));continue
             new_ids=[i for i in all_ids if i in ids or i in extra]
-            stage=home/"protected-releases"/sha/asset
+            stage=home/"protected-releases"/sha/(asset+"-"+"".join(str(all_ids.index(i)) for i in new_ids))
             stage.mkdir(parents=True,exist_ok=True,mode=0o700)
             for p in src.glob("*.py"):shutil.copy2(p,stage/p.name)
             if legacy:shutil.copy2(legacy,stage/"pinned_btc_r19.py")
@@ -200,14 +200,14 @@ if asset=='XAUT':
     from xaut_l2_runner import LANES
 else:
     LANES=specification(asset,legacy)[0]
-states=json.loads(sys.argv[3])
+states=json.load(sys.stdin)
 for i,cls in LANES:
     if i in states:
         e=cls(states[i])
         assert e.state['profile']==i and not e.state.get('position') and not e.state.get('pending')
         assert all(callable(getattr(e,n,None)) for n in ('book','gap','public','snapshot'))
 """
-            subprocess.run([python,"-c",code,asset,str(int(bool(legacy))),json.dumps({i:journal(i,"state") for i in new_ids})],cwd=stage,env=env,check=True,timeout=45)
+            subprocess.run([python,"-c",code,asset,str(int(bool(legacy)))],input=json.dumps({i:journal(i,"state") for i in new_ids}),text=True,cwd=stage,env=env,check=True,timeout=45)
             safe_backup(new_ids,stage)
             old_manifest=manifest.read_text() if manifest.exists() else "{}"
             owners=json.loads(old_manifest)
@@ -239,7 +239,7 @@ for i,cls in LANES:
                     except Exception:pass
                     time.sleep(2)
                 else:raise RuntimeError("candidate fresh-book verification failed")
-                for u in extra.values():ctl("disable",u)
+                for u in extra.values():ctl("disable",u,check=False)
                 done.append({"asset":asset,"lanes":new_ids,"processes_removed":len(extra)})
                 log("PROTECTED_GROUP_VERIFIED",asset=asset,lanes=new_ids,processes_removed=len(extra))
             except Exception:
