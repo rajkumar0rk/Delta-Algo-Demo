@@ -45,7 +45,7 @@ jobs:
               for root, dirs, files in os.walk(cg):
                   p=Path(root)
                   if p.name.endswith(('.service','.scope')):
-                  try:
+                      try:
                           val=int(next(l.split()[1] for l in (p/'cpu.stat').read_text().splitlines() if l.startswith('usage_usec ')))
                           units[root]=val
                       except (OSError,ValueError,StopIteration): pass
