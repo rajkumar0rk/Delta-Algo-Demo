@@ -1,0 +1,285 @@
+"""Single dedicated Demo subaccount service for BTC/ETH Lead-Lag B.
+Reads existing production signal services; obtains executable Demo BBO and mark
+from a single public Demo WS. Only owner loop can write orders. Fail closed on
+unknown intent, unexpected exposure or foreign order. Never touches live API.
+"""
+import argparse,fcntl,json,math,os,signal,threading,time,urllib.request,uuid
+from pathlib import Path
+import websocket
+from lead_lag_demo_orders import *
+from preliq import estimate_liquidation,pre_liq_stop,reported_liquidation,stop_crossed
+from public_market import _timestamp
+
+WS="wss://socket-ind-pub.testnet.deltaex.org"
+
+class Quotes:
+    def __init__(self):
+        self.lock=threading.Lock();self.quotes={};self.marks={};self.stop=threading.Event()
+    def accept(self,msg,now):
+        try:
+            asset=msg["sy"].removeprefix("MARK:").removesuffix("USD")
+            if asset not in SPECS:return
+            at=_timestamp(msg["ts"])
+            if not 0<=now-at<=2:return
+            if msg["type"]=="ob_l1" and msg["sy"]==asset+"USD":
+                bid,ask,bsz,asz=(float(msg[k]) for k in ("bp","ap","bs","as"))
+                if not all(math.isfinite(x) and x>0 for x in (bid,ask,bsz,asz)) or bid>ask:return
+                with self.lock:
+                    if at>=self.quotes.get(asset,{}).get("timestamp",0):
+                        self.quotes[asset]=dict(bid=bid,ask=ask,bid_size=bsz,ask_size=asz,timestamp=at)
+            elif msg["type"]=="mark_price" and msg["sy"]=="MARK:"+asset+"USD":
+                mark=float(msg["p"])
+                if math.isfinite(mark) and mark>0:
+                    with self.lock:
+                        if at>=self.marks.get(asset,(0,0))[1]:self.marks[asset]=(mark,at)
+        except (KeyError,ValueError,TypeError,AttributeError,RuntimeError):return
+    def snapshot(self,asset):
+        with self.lock:return self.quotes.get(asset),self.marks.get(asset)
+    def run(self):
+        delay=1
+        while not self.stop.is_set():
+            ws=None
+            try:
+                ws=websocket.create_connection(WS,timeout=6)
+                ws.send(json.dumps({"type":"subscribe","payload":{"channels":[{"name":"ob_l1","symbols":["BTCUSD","ETHUSD"]},{"name":"mark_price","symbols":["MARK:BTCUSD","MARK:ETHUSD"]}]}}))
+                while not self.stop.is_set():
+                    raw=ws.recv()
+                    if not raw:break
+                    self.accept(json.loads(raw),time.time());delay=1
+            except Exception:pass
+            finally:
+                with self.lock:self.quotes.clear();self.marks.clear()
+                if ws:
+                    try:ws.close(timeout=1)
+                    except Exception:pass
+            self.stop.wait(delay);delay=min(30,delay*2)
+
+def position(api,pid):
+    p=api.position(pid)
+    if isinstance(p,list):
+        if not p:return {"size":0}
+        if len(p)!=1:raise SafetyError("position_schema")
+        p=p[0]
+    if not isinstance(p,dict) or "size" not in p:raise SafetyError("position_schema")
+    n=float(p["size"])
+    if not math.isfinite(n) or n!=int(n) or abs(n)>LOTS:raise SafetyError("unexpected_position_size")
+    if n and int(p.get("product_id",pid))!=pid:raise SafetyError("wrong_product_position")
+    return dict(p,size=int(n))
+
+def active_orders(api,pid):
+    rows=api.open_orders(pid)
+    if not isinstance(rows,list) or any(int(o["product_id"])!=pid for o in rows):raise SafetyError("order_product_mismatch")
+    return rows
+
+def owned_stop(o,active,pid):
+    return (int(o["product_id"])==pid and o.get("reduce_only") is True and
+        o.get("side")==("sell" if active["size"]>0 else "buy") and
+        o.get("stop_order_type")=="stop_loss_order" and o.get("stop_trigger_method")=="mark_price" and
+        int(o["size"])==abs(active["size"]) and
+        int(o["id"])==int(active["stop_id"]))
+
+def get_order(api,cid,pid,payload):
+    o=api.order_by_client_id(cid)
+    if not isinstance(o,dict) or str(o.get("client_order_id"))!=cid or int(o["product_id"])!=pid or o["side"]!=payload["side"] or int(o["size"])!=int(payload["size"]):
+        raise SafetyError("order_identity_mismatch")
+    if o.get("state") not in ("closed","cancelled"):return None
+    unfilled=int(o["unfilled_size"])
+    if not 0<=unfilled<=int(payload["size"]):raise SafetyError("order_fill_size_invalid")
+    return o,int(payload["size"])-unfilled
+
+class Lane:
+    def __init__(self,api,uid,asset,root,product):
+        self.api=api;self.asset=asset;self.product=product;self.pid=int(product["id"]);self.tick=float(product["tick_size"])
+        self.j=IntentJournal(root/(asset+".sqlite3"),uid,self.pid)
+        self.j.db.execute("CREATE TABLE IF NOT EXISTS lane_state(k TEXT PRIMARY KEY,v TEXT)")
+        self.j.db.commit()
+        self.status="starting";self.error=None;self.last_check=0;self.next_check=0
+        self.blocked=self.get("halted")
+    def get(self,k):
+        r=self.j.db.execute("SELECT v FROM lane_state WHERE k=?",(k,)).fetchone()
+        return json.loads(r[0]) if r else None
+    def put(self,k,v):
+        self.j.db.execute("INSERT OR REPLACE INTO lane_state VALUES(?,?)",(k,json.dumps(v,allow_nan=False)))
+    def halt(self,reason):
+        self.blocked=reason
+        with self.j.db:self.put("halted",reason)
+        self.status="halted";self.error=reason
+    def pending(self):
+        rows=self.j.db.execute("SELECT cid,action,payload,created FROM intents WHERE status!='reconciled'").fetchall()
+        if len(rows)>1:raise SafetyError("multiple_unresolved_intents")
+        return rows[0] if rows else None
+    def submit(self,action,size,extra=None):
+        if self.pending():raise SafetyError("unresolved_intent")
+        if self.api.conf.base_url!=DEMO:raise SafetyError("demo_only")
+        if action.startswith("OPEN"):
+            return self.j.submit(self.api,self.pid,action,size,extra)
+        if not size or action not in ("CLOSE_LONG","CLOSE_SHORT") or (action=="CLOSE_LONG")!=(size>0):raise SafetyError("close_ownership")
+        cid="llb-"+uuid.uuid4().hex[:24]
+        payload=dict(product_id=self.pid,size=abs(size),side="sell" if size>0 else "buy",order_type="market_order",reduce_only=True,client_order_id=cid)
+        with self.j.db:self.j.db.execute("INSERT INTO intents VALUES(?,?,?,?,?)",(cid,action,json.dumps(payload),"submitted_or_unknown",time.time()))
+        return cid,self.api.place_order(payload)
+    def finish(self,cid,active):
+        with self.j.db:
+            self.put("active",active)
+            self.j.db.execute("UPDATE intents SET status='reconciled' WHERE cid=?",(cid,))
+    def reconcile(self,p,orders,now):
+        active=self.get("active");row=self.pending()
+        size=p["size"]
+        if row:
+            cid,action,raw,created=row;payload=json.loads(raw)
+            try:result=get_order(self.api,cid,self.pid,payload)
+            except Exception:
+                if now-created>30:self.halt("unresolved_exchange_order")
+                return False
+            if result is None:
+                if now-created>30:self.halt("unresolved_exchange_order")
+                return False
+            o,filled=result
+            if action.startswith("OPEN"):
+                sign=1 if payload["side"]=="buy" else -1
+                if size!=sign*filled:
+                    if now-created>30:self.halt("entry_fill_position_mismatch")
+                    return False
+                if not size:
+                    if orders:self.halt("unexpected_order_after_unfilled_entry");return False
+                    self.finish(cid,None);return False
+                # Bracket belongs to the uniquely identified opening order.
+                # No other position/order was present immediately before entry.
+                if len(orders)!=1:
+                    if now-created>12:
+                        self.finish(cid,dict(size=size,entry=float(p["entry_price"]),stop_id=None,entry_cid=cid,emergency=True))
+                    return False
+                stop=orders[0]
+                candidate=dict(size=size,entry=float(p["entry_price"]),stop_id=int(stop["id"]),entry_cid=cid,stop_price=float(payload["bracket_stop_loss_price"]))
+                if not owned_stop(stop,candidate,self.pid) or abs(float(stop["stop_price"])-candidate["stop_price"])>self.tick/2:
+                    self.halt("unverified_native_bracket");return False
+                self.finish(cid,candidate);return False
+            if not active or payload["size"]!=abs(active["size"]):
+                self.halt("close_journal_mismatch");return False
+            expected=active["size"]-((1 if active["size"]>0 else -1)*filled)
+            if size!=expected:
+                if now-created>30:self.halt("exit_fill_position_mismatch")
+                return False
+            if size:
+                self.halt("partial_or_unfilled_close");return False
+            # Retain native stop until confirmed flat. Cancel only known owned stop.
+            for o in orders:
+                if active.get("stop_id") is None or not owned_stop(o,active,self.pid):
+                    self.halt("foreign_order_after_close");return False
+                self.api.cancel_order(self.pid,int(o["id"]))
+                return False
+            self.finish(cid,None);return False
+        if active:
+            if size==0:
+                # Native stop may have executed; don't infer fill from flat alone.
+                self.halt("flat_without_reconciled_exit");return False
+            if size!=active["size"]:
+                self.halt("owned_position_size_changed");return False
+            if active.get("emergency") and not orders:
+                self.submit("CLOSE_LONG" if size>0 else "CLOSE_SHORT",size)
+                return False
+            if len(orders)!=1 or not owned_stop(orders[0],active,self.pid):
+                if not orders:
+                    self.submit("CLOSE_LONG" if size>0 else "CLOSE_SHORT",size)
+                else:self.halt("unowned_or_changed_stop")
+                return False
+            side="buy" if size>0 else "sell"
+            liq=reported_liquidation(p,side,active["entry"])
+            desired=pre_liq_stop(side,liq,1 if self.asset=="BTC" else .2,self.tick)
+            old=float(orders[0]["stop_price"])
+            if (size>0 and old<desired) or (size<0 and old>desired):
+                # No ambiguous stop edit: keep verified original and reduce exposure.
+                self.submit("CLOSE_LONG" if size>0 else "CLOSE_SHORT",size)
+                return False
+        elif size or orders:
+            self.halt("foreign_position_or_orders");return False
+        return True
+    def step(self,quotes,health,now):
+        if self.blocked:return
+        p=position(self.api,self.pid);orders=active_orders(self.api,self.pid)
+        self.last_check=time.time()
+        if not self.reconcile(p,orders,self.last_check):
+            self.status="halted" if self.blocked else "reconciling";return
+        q,mark=quotes.snapshot(self.asset)
+        now=time.time()
+        if not q or not mark or not 0<=now-mark[1]<=2 or not 0<=now-q["timestamp"]<=2:
+            self.status="waiting_demo_quote";return
+        size=p["size"];action=decision(self.asset,health,q,size,now)
+        if action=="HOLD":self.status="monitoring";return
+        if size:
+            self.submit(action,size);self.status="reconciling";return
+        # Shared $100 account; no compounding and fixed five lots. Actual
+        # available USD margin plus fee reserve must cover this order.
+        w=self.api.wallet()
+        rows=[r for r in w.get("result",[]) if r.get("asset_symbol")=="USD"]
+        if len(rows)!=1:self.status="waiting_wallet_schema";return
+        avail=float(rows[0]["available_balance"]);price=q["ask"] if action=="OPEN_LONG" else q["bid"]
+        notional=price*SPECS[self.asset][2]*LOTS
+        if not math.isfinite(avail) or avail<notional/LEVERAGE+notional*.002:
+            self.status="insufficient_available_margin";return
+        side="buy" if action=="OPEN_LONG" else "sell"
+        liq=estimate_liquidation(price,side,LEVERAGE,float(self.product["maintenance_margin"]))
+        stop=pre_liq_stop(side,liq,1 if self.asset=="BTC" else .2,self.tick)
+        q2,m2=quotes.snapshot(self.asset);now=time.time()
+        if not q2 or not m2 or not 0<=now-m2[1]<=2 or decision(self.asset,health,q2,0,now)!=action:return
+        if stop_crossed(side,m2[0],stop):return
+        self.submit(action,0,dict(bracket_stop_loss_price=str(stop),bracket_stop_trigger_method="mark_price"))
+        self.status="reconciling"
+
+def signal_health(asset):
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:"+str(SPECS[asset][1])+"/health",timeout=.8) as r:return json.load(r)
+    except Exception:return {}
+
+def main():
+    ap=argparse.ArgumentParser();ap.add_argument("--root",type=Path,required=True);ap.add_argument("--enable-demo-orders",action="store_true");args=ap.parse_args()
+    if not args.enable_demo_orders:raise SafetyError("explicit_demo_enable_required")
+    root=args.root.resolve();state=root/"shared/lead-lag-subaccount1";state.mkdir(mode=0o700,parents=True,exist_ok=True)
+    os.umask(0o077)
+    lock=open(state/"runner.lock","a");fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    creds=root/"shared/lane-env"
+    api,uid=private_credentials(creds/"multi_btc_a.env")
+    other,uid2=private_credentials(creds/"multi_btc_b.env")
+    if str(other.account_identity()["user_id"])!=uid2:raise SafetyError("other_account_mismatch")
+    other.session.close()
+    manifest=json.loads((state/"ownership.json").read_text())
+    verify_account(api,uid,str(manifest["main_uid"]),uid2)
+    lanes={};locks=[]
+    for asset in SPECS:
+        p=product_spec(api,asset);pid=int(p["id"])
+        common=root/"shared/state/demo"/("account_"+uid+"_"+asset.lower()+"usd_runner.lock")
+        common.parent.mkdir(parents=True,exist_ok=True)
+        f=open(common,"a");fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB);locks.append(f)
+        lane=Lane(api,uid,asset,state,p)
+        if not lane.get("active") and not lane.pending():
+            if position(api,pid)["size"] or active_orders(api,pid):raise SafetyError("startup_foreign_exposure")
+            lev=api.get_leverage(pid)
+            if float(lev["leverage"])!=LEVERAGE:
+                api.set_leverage(pid,LEVERAGE)
+            if float(api.get_leverage(pid)["leverage"])!=LEVERAGE:raise SafetyError("leverage_not_verified")
+        lanes[asset]=lane
+    quotes=Quotes();threading.Thread(target=quotes.run,daemon=True).start()
+    stop=threading.Event()
+    signal.signal(signal.SIGTERM,lambda *_:stop.set())
+    signal.signal(signal.SIGINT,lambda *_:stop.set())
+    while not stop.is_set():
+        for asset,lane in lanes.items():
+            if stop.is_set():break
+            if lane.blocked:continue
+            try:lane.step(quotes,signal_health(asset),time.time())
+            except Exception as exc:
+                lane.error=type(exc).__name__
+                if lane.pending():lane.status="reconciling"
+                else:lane.status="degraded"
+        report={"at":time.time(),"mode":"demo","order_writing_enabled":True,"account":"Subaccount 1","lanes":{}}
+        for a,l in lanes.items():
+            q,m=quotes.snapshot(a)
+            report["lanes"][a]=dict(status=l.status,error=l.error,owned_size=(l.get("active") or {}).get("size",0),pending=bool(l.pending()),demo_quote_age=round(time.time()-q["timestamp"],3) if q else None,actual_fills_verified=False)
+        tmp=state/"health.tmp";tmp.write_text(json.dumps(report,allow_nan=False));tmp.replace(state/"health.json")
+        stop.wait(1)
+    quotes.stop.set();api.session.close()
+if __name__=="__main__":
+    try:main()
+    except Exception as exc:
+        print("DEMO_LEAD_LAG_START_FAILED",type(exc).__name__,flush=True)
+        raise SystemExit(1)

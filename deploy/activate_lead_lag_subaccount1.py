@@ -1,0 +1,83 @@
+"""Install only the new Demo order writer; never restart an existing bot."""
+import fcntl,json,os,subprocess,sys,time
+from pathlib import Path
+
+root=Path.home()/"delta-algo-demo"
+sha=sys.argv[1]
+if len(sha)!=40 or any(x not in "0123456789abcdef" for x in sha):raise SystemExit("invalid release")
+app=root/"releases"/sha/"vps-btc-ema-st"
+sys.path.insert(0,str(app))
+from dotenv import dotenv_values
+from types import SimpleNamespace
+from lead_lag_demo_orders import Delta,DEMO,DemoSession,private_credentials,verify_account,product_spec
+os.umask(0o077)
+os.environ.setdefault("XDG_RUNTIME_DIR",f"/run/user/{os.getuid()}")
+os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS","unix:path="+os.environ["XDG_RUNTIME_DIR"]+"/bus")
+def ctl(*a,check=True):
+    p=subprocess.run(["systemctl","--user",*a],capture_output=True,text=True,timeout=35)
+    if p.returncode and check:raise RuntimeError("systemd_"+a[0])
+    return p.stdout.strip()
+state=root/"shared/lead-lag-subaccount1";state.mkdir(parents=True,exist_ok=True,mode=0o700)
+lock=open(state/"deploy.lock","a");fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+unit="delta-algo-demo-lead-lag-subaccount1.service"
+if ctl("is-active",unit,check=False)=="active":raise SystemExit("existing Demo writer already active; not restarting")
+cred=root/"shared/lane-env"
+a,uid=private_credentials(cred/"multi_btc_a.env");b,uid2=private_credentials(cred/"multi_btc_b.env")
+if str(b.account_identity()["user_id"])!=uid2:raise RuntimeError("subaccount_2_identity")
+b.session.close()
+# Identify the currently trading main/shared account, using its existing
+# local credentials. No secrets or account IDs are printed.
+ids=set()
+before={}
+units=ctl("list-units","--type=service","--state=running","--no-legend","--plain","delta-algo-demo*")
+for line in units.splitlines():
+    name=line.split()[0];pid=ctl("show",name,"-p","MainPID","--value")
+    before[name]=pid
+    if not pid.isdigit() or int(pid)<=0:continue
+    data=Path("/proc/"+pid+"/environ").read_bytes().decode().split(chr(0))
+    env=dict(v.split("=",1) for v in data if "=" in v)
+    if env.get("TRADING_ENABLED","").lower() not in ("true","1","yes"):continue
+    work=Path(ctl("show",name,"-p","WorkingDirectory","--value"))
+    if not work.is_relative_to(root):raise RuntimeError("unexpected_trading_service")
+    local=dotenv_values(work/".env",interpolate=False) if (work/".env").is_file() else {}
+    local.update(env)
+    if local.get("MODE","demo")!="demo":raise RuntimeError("non_demo_existing_writer")
+    key=local.get("DELTA_DEMO_API_KEY");secret=local.get("DELTA_DEMO_API_SECRET")
+    if not key or not secret:raise RuntimeError("cannot_verify_existing_writer")
+    d=Delta(SimpleNamespace(base_url=DEMO,key=key,secret=secret));d.session.close();d.session=DemoSession()
+    try:ids.add(str(d.account_identity()["user_id"]))
+    finally:d.session.close()
+if len(ids)!=1 or uid in ids or uid2 in ids:raise RuntimeError("main_account_not_uniquely_verified")
+main_uid=next(iter(ids))
+verify_account(a,uid,main_uid,uid2)
+if any(float(p["size"])!=0 for p in a.account_positions()) or a.account_open_orders():raise RuntimeError("subaccount_1_not_flat")
+for asset in ("BTC","ETH"):product_spec(a,asset)
+a.session.close()
+memory=int(next(l.split()[1] for l in Path("/proc/meminfo").read_text().splitlines() if l.startswith("MemAvailable:")))
+if memory<150*1024:raise RuntimeError("insufficient_vps_memory")
+manifest=state/"ownership.json"
+tmp=state/"ownership.tmp";tmp.write_text(json.dumps(dict(main_uid=main_uid)));tmp.chmod(0o600);tmp.replace(manifest)
+venv=root/"current/vps-btc-ema-st/.venv/bin/python"
+subprocess.run([str(venv),"-c","import lead_lag_demo_service"],cwd=app,check=True,timeout=20)
+udir=Path.home()/".config/systemd/user";udir.mkdir(parents=True,exist_ok=True)
+file=udir/unit
+if file.exists():raise RuntimeError("existing_service_definition_requires_review")
+for p in (app,venv,root):
+    if any(c.isspace() or c in '"%$;' for c in str(p)):raise RuntimeError("invalid_path")
+file.write_text("[Unit]\nDescription=Delta Demo Subaccount 1 BTC ETH Lead-Lag B order writer\nAfter=network-online.target\n[Service]\nType=simple\nWorkingDirectory="+str(app)+"\nExecStart="+str(venv)+" "+str(app/"lead_lag_demo_service.py")+" --root "+str(root)+" --enable-demo-orders\nEnvironment=MODE=demo\nEnvironment=TRADING_ENABLED=true\nUMask=0077\nRestart=no\nNoNewPrivileges=true\n[Install]\nWantedBy=default.target\n")
+ctl("daemon-reload");ctl("start",unit)
+end=time.monotonic()+45
+while time.monotonic()<end:
+    if ctl("is-active",unit,check=False)!="active":raise RuntimeError("demo_writer_failed_start")
+    try:
+        h=json.loads((state/"health.json").read_text())
+        if time.time()-h["at"]<10 and h["order_writing_enabled"] is True and set(h["lanes"])=={"BTC","ETH"}:
+            print("SUBACCOUNT1_DEMO_WRITER",json.dumps(h),flush=True)
+            break
+    except (OSError,ValueError,KeyError):pass
+    time.sleep(2)
+else:raise RuntimeError("writer_started_but_health_not_verified")
+for name,pid in before.items():
+    if ctl("show",name,"-p","MainPID","--value")!=pid:raise RuntimeError("existing_service_pid_changed")
+ctl("enable",unit)
+print("SUBACCOUNT1_DEMO_SERVICE_VERIFIED",flush=True)
