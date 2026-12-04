@@ -288,7 +288,8 @@ def lane_worker(lane_factory,read_factory,asset,budget,signals,quotes,trace,stop
         event=signals.events[asset]
         while not stop.is_set():
             try:
-                worker.tick();l.error=None
+                worker.tick()
+                if not l.blocked:l.error=None
             except Exception as exc:
                 l.error=type(exc).__name__;worker.ready=False;worker.after=time.time();worker.sync()
                 worker.status("pending_reconciliation" if worker.pending else "degraded",raw_action(asset,signals.snapshot(asset,time.time()),worker.size))
