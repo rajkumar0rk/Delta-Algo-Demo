@@ -3,6 +3,7 @@ One upstream subscription, verified sequence/CRC; explicit disconnect on gaps.
 Never route around HTTP 403/429; wait before retrying the same official endpoint.
 """
 import asyncio,json,time
+from shared_recovery_quotes import RecoveryQuotes,fetch_ticker
 from aiohttp import web,ClientSession,ClientTimeout,WSMsgType,WSServerHandshakeError
 from optimized_oi_book import DeltaBook,BadBook
 WS="wss://public-socket.india.delta.exchange"
@@ -135,12 +136,23 @@ def create_app():
     app=web.Application();relay=Relay()
     async def lifecycle(app):
         async with ClientSession(timeout=ClientTimeout(total=15,connect=8)) as session:
+            app['recovery_quotes']=RecoveryQuotes(lambda s:fetch_ticker(session,s))
             tasks=[asyncio.create_task(relay.upstream(session,s)) for s in SYMBOLS]
             try:yield
             finally:
                 for task in tasks:task.cancel()
                 await asyncio.gather(*tasks,return_exceptions=True)
+                await app['recovery_quotes'].close()
     async def health(request):return web.json_response(relay.status(time.monotonic()))
-    app.cleanup_ctx.append(lifecycle);app.router.add_get("/health",health);app.router.add_get("/ws",relay.subscribe)
+    async def risk_quote(request):
+        symbol=request.match_info["symbol"]
+        if symbol not in ("BTCUSD","ETHUSD","XAUTUSD"):raise web.HTTPNotFound()
+        # REST is only on explicit demand; do not poll when verified L2 is fresh.
+        if symbol in SYMBOLS and relay.status(time.monotonic())["symbols"][symbol]["book_verified"]:
+            return web.json_response(dict(source="primary_l2",rest_needed=False),status=409)
+        q=await request.app["recovery_quotes"].quote(symbol)
+        if q is None:return web.json_response(dict(error="no_fresh_executable_quote"),status=503)
+        return web.json_response(q,headers={"Cache-Control":"no-store"})
+    app.cleanup_ctx.append(lifecycle);app.router.add_get("/health",health);app.router.add_get("/ws",relay.subscribe);app.router.add_get("/risk-quote/{symbol}",risk_quote)
     return app
 if __name__=="__main__":web.run_app(create_app(),host="127.0.0.1",port=8776,access_log=None)
