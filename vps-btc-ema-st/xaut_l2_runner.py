@@ -87,13 +87,13 @@ def main():
                                 stamp=book_timestamp(msg,t,time.time_ns())
                                 if last is not None and t<last:raise BadBook("receive_clock_reversed")
                                 if msg.get("action")=="snapshot" and book.seq is not None:gap("new_snapshot")
-                                book.update(msg);b,a=book.levels();processed=time.time_ns();book_timestamp(msg,t,processed)
+                                book.update(msg);bids,asks=book.levels();processed=time.time_ns();book_timestamp(msg,t,processed)
                                 qmax=max(qmax,(processed-t)/1e6);bmax=max(bmax,(processed-stamp)/1e6)
                                 fallback.resume()
                                 for id,e,j in lanes:
                                     if enabled(e) and t<=(getattr(e,"last_protection_ns",None) or 0):continue
                                     e._execution_source="direct_websocket"
-                                    n=len(e.events);e.book(t,b,a);decision_evidence(e,e.events[n:],t,stamp,processed,book.seq)
+                                    n=len(e.events);e.book(t,bids,asks);decision_evidence(e,e.events[n:],t,stamp,processed,book.seq)
                                 last=t;delay=1.
                             elif typ=="trades" and msg.get("sy")==SYMBOL:
                                 for id,e,j in lanes:
