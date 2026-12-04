@@ -8,6 +8,7 @@ import argparse
 import contextlib
 import json
 import math
+import fcntl
 import os
 from pathlib import Path
 import sqlite3
@@ -32,14 +33,14 @@ def load_manifest(path):
     if set(obj)!={"version","main_account_id","accounts"} or obj["version"]!=1:
         raise ValueError("invalid account manifest")
     main=str(obj["main_account_id"])
-    if not main.isdigit() or int(main)<=0:raise ValueError("invalid manual account id")
+    if not main.isdigit() or int(main)<=0 or str(int(main))!=main:raise ValueError("invalid manual account id")
     rows=obj["accounts"]
     if not isinstance(rows,list) or len(rows)<2:raise ValueError("at least two dedicated accounts required")
     if any(not isinstance(r,dict) or set(r)!={"id","asset","account_id"} for r in rows):
         raise ValueError("invalid account row")
     lanes=validate_lanes([{"id":r["id"],"asset":r["asset"]} for r in rows])
     ids=[str(r["account_id"]) for r in rows]
-    if len(set(ids))!=len(ids) or any(not i.isdigit() or int(i)<=0 or i==main for i in ids):
+    if len(set(ids))!=len(ids) or any(not i.isdigit() or int(i)<=0 or str(int(i))!=i or i==main for i in ids):
         raise ValueError("each bot must have a distinct dedicated subaccount")
     return main,[dict(lane,account_id=account) for lane,account in zip(lanes,ids)]
 
@@ -160,15 +161,19 @@ def main():
     ap.add_argument("--root",type=Path,default=Path.home()/"delta-algo-demo")
     ap.add_argument("--mode",choices=("preflight","register","activate","status"),default="preflight")
     a=ap.parse_args();root=a.root.resolve()
+    os.environ.setdefault("XDG_RUNTIME_DIR",f"/run/user/{os.getuid()}")
+    os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS","unix:path="+os.environ["XDG_RUNTIME_DIR"]+"/bus")
     manifest=root/"shared/multi-subaccounts/accounts.json"
     if not manifest.is_file():
         print("SUBACCOUNT_BLOCKED=missing_private_account_manifest",flush=True)
         return 4
-    if manifest.is_symlink() or manifest.stat().st_mode&0o077:raise ValueError("manifest must be private")
+    if manifest.is_symlink() or manifest.stat().st_uid!=os.getuid() or manifest.stat().st_mode&0o077:raise ValueError("manifest must be private")
     main,rows=load_manifest(manifest)
     if a.mode=="status":
         for r in rows:print("SUBACCOUNT_STATUS",r["id"],command("is-active",unit(r)).stdout.strip())
         return 0
+    lock=open(root/"shared/multi-subaccounts/.batch.lock","a")
+    fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     preflight(root,rows,main)
     if a.mode=="register":register(root,rows)
     if a.mode=="activate":
