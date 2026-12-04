@@ -1,0 +1,39 @@
+name: Audit existing Lead-Lag public feeds
+on:
+  push:
+    branches: ['research/leadlag-eight-shadow-20261204']
+    paths: ['.github/workflows/audit-leadlag-shadow-inputs-20261204.yml']
+permissions: {}
+jobs:
+  feed-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    env:
+      HOST: ${{ secrets.VPS_HOST }}
+      LOGIN: ${{ secrets.VPS_USER }}
+      KEY: ${{ secrets.VPS_SSH_KEY }}
+      KNOWN: ${{ secrets.VPS_KNOWN_HOSTS }}
+      PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - name: Read public-data source health only
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)"; trap 'rm -f "$d/key" "$d/hosts"; rmdir "$d"' EXIT
+          printf '%s\n' "$KEY" > "$d/key"
+          printf '%s\n' "$KNOWN" > "$d/hosts"
+          ssh -i "$d/key" -p "${PORT:-22}" -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/hosts" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 "$LOGIN@$HOST" 'python3 -' <<'PY'
+          import json,os,urllib.request,concurrent.futures,pathlib
+          def get(p):
+              try:
+                  with urllib.request.urlopen(f'http://127.0.0.1:{p}/health',timeout=4) as f:x=json.load(f)
+                  def only(y,k):return {i:y[i] for i in k if i in y} if isinstance(y,dict) else {}
+                  return {'found':True,'streams':only(x,('connected','clients','generation','gaps','loop_age_s','binance_book_age_s','last_trade_at')), 'symbols':{k:only(v,('book_verified','ages')) for k,v in x.get('symbols',{}).items() if k in ('BTCUSD','ETHUSD')}}
+              except Exception as e:return {'found':False,'reason':type(e).__name__}
+          ports=(8770,8771,8774,8775,8776)
+          with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+              health=dict(zip(ports,pool.map(get,ports)))
+          free=int(next(x.split()[1] for x in pathlib.Path('/proc/meminfo').read_text().splitlines() if x.startswith('MemAvailable:')))//1024
+          print('SHADOW_FEED_AUDIT '+json.dumps({'public_health':health,'mem_available_mib':free,'load_1min':os.getloadavg()[0],'online_cpus':len(os.sched_getaffinity(0))},separators=(',',':')))
+          PY
