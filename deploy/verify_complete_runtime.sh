@@ -26,6 +26,18 @@ if retired.is_file():
     retired_ids=set(json.loads(retired.read_text()).get("ids",[]))
     assert retired_ids=={"XAUT-LEAD-LAG-1M","XAUT-LEAD-LAG-L1"}, "invalid retirement manifest"
     expected-=retired_ids
+# Explicit, non-secret registered account inventory; reject malformed additions.
+import re
+registration=Path.home()/"delta-algo-demo/shared/multi-subaccounts/lanes.json"
+if registration.exists():
+    obj=json.loads(registration.read_text())
+    assert set(obj)=={"version","lanes"} and obj["version"]==1 and isinstance(obj["lanes"],list)
+    extra_ids=[]
+    for row in obj["lanes"]:
+        assert set(row)=={"id","asset"} and row["asset"] in ("BTC","ETH") and re.fullmatch(r"multi_[a-z][a-z0-9_]{0,24}",row["id"])
+        extra_ids.append(row["id"])
+    assert len(extra_ids)==len(set(extra_ids)) and not set(extra_ids)&expected
+    expected.update(extra_ids)
 actual=[x["id"] for x in lanes]
 assert len(actual)==len(expected) and set(actual)==expected, "unexpected strategy inventory"
 pause_ids={"BTC_rsi14_version_c",*ids[1:]}

@@ -1,5 +1,6 @@
 """Independent R8 retest paper engine. R6 execution and causal funding model retained."""
 import collections,math
+from protected_gap import enabled, gap_intent, observe_quote
 from oi_retest_signal import Retest,evaluate as retest_evaluate
 NS=10**9
 INTERVAL=14400*NS
@@ -49,7 +50,7 @@ class Engine:
     def event(self,kind,**kw):self.events.append(dict(kind=kind,**kw))
     def gap(self,t,reason):
         self.retest.reset();self.retest_context=None
-        self.state["pending"]=None
+        gap_intent(self,t,reason)
         if self.state["position"]:
             self.state["position"]["gap"]=True;self.state["position"]["gap_reason"]=reason
         self.state["cool"]=t+300*NS
@@ -104,11 +105,14 @@ class Engine:
         p=self.state["position"];setup=self.retest.setup;c=self.retest_context or {}
         spread=(self.quote[1]-self.quote[0])/(sum(self.quote)/2) if self.quote else None
         return dict(oi_change=c.get("oi_change"),range_high=c.get("high"),range_low=c.get("low"),breakout_direction=setup[0] if setup else c.get("breakout_direction",0),retest_level=setup[1] if setup else None,setup_created_at=setup[2]/NS if setup else None,retest_touched=setup[3] if setup else False,setup_remaining_s=max(0,300-(t-setup[2])/NS) if setup else None,reclaim_price=setup[1]*(1+setup[0]*.0005) if setup else None,spread=spread,remaining_hold_s=max(0,14400-(t/NS-p["entry_at"])) if p else None,mfe_points=p.get("mfe_points") if p else None,mae_points=p.get("mae_points") if p else None,tp_reached_pct=p.get("tp_reached_pct") if p else None)
-    def book(self,t,b,a):
+    def book(self,t,b,a,*,risk_only=False):
+        if risk_only and not enabled(self):raise ValueError("risk-only mode requires protected recovery")
+        if risk_only and self.state.get("pending") and self.state["pending"][2]=="entry":self.state["pending"]=None
         if self.last is not None and t-self.last>5*NS:self.gap(t,"book_silence")
+        observe_quote(self,t,b,a)
         self.last=t;bp,ap=b[0][0],a[0][0];mid=(bp+ap)/2;self.quote=(bp,ap)
         if self.state["observed_risk"]["tracking_started_ns"] is None:self.state["observed_risk"]["tracking_started_ns"]=t
-        evaluate=self.last_eval is None or t-self.last_eval>=15*NS
+        evaluate=not risk_only and (self.last_eval is None or t-self.last_eval>=15*NS)
         sig=0
         if evaluate:
             self.last_eval=t;self.evaluations+=1;self.rows.append((t,mid))
@@ -123,7 +127,7 @@ class Engine:
             p["mae_points"]=max(p.get("mae_points",0.),-move_points)
             p["tp_reached_pct"]=100*p["mfe_points"]/(p["entry"]*.015)
             self.funding(t,mid)
-            if p["gap"] and self.state["pending"] is None:self.state["pending"]=[t+250_000_000,-p["side"],"gap_recovery"]
+            if p["gap"] and not enabled(self) and self.state["pending"] is None:self.state["pending"]=[t+250_000_000,-p["side"],"gap_recovery"]
         pending=self.state["pending"]
         if pending and t>=pending[0]:
             _,d,why=pending;self.state["pending"]=None;fill=walk(a if d==1 else b)
@@ -154,7 +158,7 @@ class Engine:
             eq=self.snapshot()["equity_usd"];self.peak=max(self.peak,eq);self.dd=max(self.dd,(self.peak-eq)/self.peak)
             self.state["observed_risk"].update(peak_equity_usd=self.peak,max_drawdown_fraction=self.dd)
             if not self.state["pending"]:
-                why="gap_recovery" if p["gap"] else "stop" if move<=-.005 else "target" if move>=.015 else "timeout" if t/NS-p["entry_at"]>=14400 else None
+                why="gap_recovery" if p["gap"] and not enabled(self) else "stop" if move<=-.005 else "target" if move>=.015 else "timeout" if t/NS-p["entry_at"]>=14400 else None
                 if why:self.state["pending"]=[t+250_000_000,-p["side"],why];self.event("exit_requested",reason=why)
         elif sig and not self.state["pending"] and t>=self.state["cool"] and min(t%INTERVAL,INTERVAL-t%INTERVAL)>15*NS:
             self.state["pending"]=[t+250_000_000,sig,"entry"];self.event("entry_requested",side=sig)
