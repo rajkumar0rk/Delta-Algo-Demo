@@ -37,7 +37,8 @@ check_health() {
 import json,sys,time
 x=json.load(open(sys.argv[1]))
 assert not x['live_order_endpoints'] and not x['capture_raw_quotes'] and x['stopped'] and x['delta_source']=='existing_local_relay'
-assert time.time()-x['updated_epoch']<12 and x['ticks']>=100
+print('SHADOW_DIAGNOSTICS '+json.dumps({'ticks':x['ticks'],'late_loops':x['late_loops'],'age':round(time.time()-x['updated_epoch'],2),'feeds':x['feeds'],'depth':x['depth_samples_retained']['bperp'],'trades':x['trade_samples_retained']},separators=(',',':')),flush=True)
+assert time.time()-x['updated_epoch']<12 and x['ticks']>=100, 'canary clock or loop budget insufficient'
 assert set(x['paper'])=={'bidask','momentum','unusual_gap','btc_eth','trade_imbalance','book_imbalance','spot_futures','multi_exchange'}
 stale={k:f['age_seconds'] for k,f in x['feeds'].items() if f['age_seconds'] is None or f['age_seconds']>(12 if k=='fx' else 3)}
 if stale:raise SystemExit(f'No activation: missing/stale public feeds {stale}')
