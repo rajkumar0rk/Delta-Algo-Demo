@@ -49,7 +49,10 @@ class Engine:
     def event(self,kind,**kw):self.events.append(dict(kind=kind,**kw))
     def gap(self,t,reason):
         self.retest.reset();self.retest_context=None
-        self.state["pending"]=None
+        # A feed gap invalidates entry signals, not an already requested protective exit.
+        pending=self.state["pending"]
+        if not self.state["position"] or (pending and pending[2]=="entry"):
+            self.state["pending"]=None
         if self.state["position"]:
             self.state["position"]["gap"]=True;self.state["position"]["gap_reason"]=reason
         self.state["cool"]=t+300*NS
