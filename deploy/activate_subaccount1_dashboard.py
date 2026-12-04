@@ -1,0 +1,105 @@
+"""Install independent read-only audit timer and add dashboard-only overlay.
+Never restart, stop or modify any order-writing service.
+"""
+import fcntl,json,os,shutil,subprocess,sys,time,urllib.request
+from pathlib import Path
+root=Path.home()/"delta-algo-demo";sha=sys.argv[1]
+assert len(sha)==40 and all(c in "0123456789abcdef" for c in sha)
+src=root/"releases"/sha/"vps-btc-ema-st"
+py=root/"current/vps-btc-ema-st/.venv/bin/python"
+units=Path.home()/".config/systemd/user"
+os.umask(0o077)
+os.environ.setdefault("XDG_RUNTIME_DIR",f"/run/user/{os.getuid()}")
+os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS","unix:path="+os.environ["XDG_RUNTIME_DIR"]+"/bus")
+lock=open(root/"shared/.subaccount1_dashboard_deploy.lock","a");fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+def ctl(*a,check=True):
+    p=subprocess.run(["systemctl","--user",*a],capture_output=True,text=True,timeout=90)
+    if p.returncode and check:raise RuntimeError("systemd_"+a[0])
+    return p.stdout.strip()
+def running():
+    return {n:ctl("show",n,"-p","MainPID","--value") for n in (l.split()[0] for l in ctl("list-units","--type=service","--state=running","--no-legend","--plain","delta-algo-demo*").splitlines())}
+def http(path,decode=True):
+    with urllib.request.urlopen("http://127.0.0.1:8765"+path,timeout=30) as r:
+        return json.load(r) if decode else r.read().decode()
+dash="delta-algo-demo-dashboard.service"
+writer="delta-algo-demo-lead-lag-subaccount1.service"
+before=running()
+assert dash in before and writer in before
+old=Path(ctl("show",dash,"-p","WorkingDirectory","--value"))
+assert old.is_dir() and old.is_relative_to(root)
+base=http("/api/dashboard");original_ids={l["id"] for l in base["lanes"]}
+assert len(original_ids)==base["bot_services"]
+stage=root/"shared/dashboard-subaccount1"/sha;stage.mkdir(parents=True,exist_ok=True,mode=0o700)
+for p in old.iterdir():
+    if p.is_file() and p.suffix in (".py",".js",".html",".css"):shutil.copy2(p,stage/p.name)
+    elif p.is_dir() and p.name in ("static","templates"):shutil.copytree(p,stage/p.name,dirs_exist_ok=True)
+    elif p.is_dir() and p.name!="__pycache__" and not (stage/p.name).exists():(stage/p.name).symlink_to(p.resolve(),target_is_directory=True)
+for name in ("dashboard_subaccount1.py","dashboard_subaccount1.js"):shutil.copy2(src/name,stage/name)
+backend=stage/"dashboard_v2.py";s=backend.read_text()
+if '"/api/dashboard/subaccount1"' not in s:
+    s+="""
+
+from dashboard_subaccount1 import snapshot as subaccount1_snapshot
+
+@app.get("/api/dashboard/subaccount1")
+def subaccount1_dashboard():
+    active=(_systemd().get("delta-algo-demo-lead-lag-subaccount1.service") or {}).get("active")=="active"
+    return subaccount1_snapshot(Path.home()/"delta-algo-demo",active)
+
+@app.get("/dashboard-subaccount1.js")
+def subaccount1_script():
+    return FileResponse(APP_DIR/"dashboard_subaccount1.js",media_type="text/javascript",headers={"Cache-Control":"no-store","X-Content-Type-Options":"nosniff"})
+"""
+backend.write_text(s)
+html=stage/"dashboard_v2.html";s=html.read_text()
+if 'id="subaccount1-lead-lag"' not in s:
+    needle='<section class="view" id="view-overview">'
+    assert s.count(needle)==1
+    s=s.replace(needle,needle+'\n<div class="section-head"><div><h2>Subaccount 1 · Demo exchange execution</h2><p>Two dedicated Lead-Lag B strategies, independent of the paper lanes below</p></div></div><div id="subaccount1-lead-lag" aria-live="polite">Loading authenticated fill evidence…</div>')
+    assert s.count("</body>")==1
+    s=s.replace("</body>",'<script src="/dashboard-subaccount1.js" defer></script>\n</body>')
+html.write_text(s)
+# Audit uses its own immutable release, old venv, GET-only client and independent journal.
+service="delta-lead-lag-subaccount1-fill-audit.service";timer=service.replace(".service",".timer")
+for p in (src,stage,py,root):
+    assert not any(c.isspace() or c in '"%$;' for c in str(p))
+# Confirm module imports without changing the shared virtualenv.
+subprocess.run([str(py),"-c","import lead_lag_fill_audit"],cwd=src,check=True,timeout=30)
+(units/service).write_text("[Unit]\nDescription=Read-only Delta Demo Lead-Lag fill audit\n[Service]\nType=oneshot\nWorkingDirectory="+str(src)+"\nExecStart="+str(py)+" "+str(src/"lead_lag_fill_audit.py")+" --root "+str(root)+"\nUMask=0077\nTimeoutStartSec=180\nNoNewPrivileges=true\nNice=10\n")
+(units/timer).write_text("[Unit]\nDescription=Refresh independent Demo fill evidence\n[Timer]\nOnBootSec=1min\nOnUnitInactiveSec=60s\nAccuracySec=5s\nUnit="+service+"\n[Install]\nWantedBy=timers.target\n")
+ctl("daemon-reload");ctl("enable","--now",timer)
+# A failed audit is visible as unavailable; do not stop the trading service.
+r=subprocess.run(["systemctl","--user","start",service],capture_output=True,text=True,timeout=200)
+print("INITIAL_READ_ONLY_AUDIT",r.returncode,flush=True)
+pid=before[dash]
+env=dict(x.split("=",1) for x in Path("/proc/"+pid+"/environ").read_bytes().decode().split(chr(0)) if "=" in x)
+pp=":".join(x for x in (str(stage),str(old),env.get("PYTHONPATH")) if x)
+denv={k:v for k,v in env.items() if k.startswith("DELTA_") and ("DASHBOARD" in k or k=="DELTA_FUTURES_ONLY" or "STATE_ROOT" in k)}
+denv["PYTHONPATH"]=pp
+subprocess.run([str(py),"-c","import dashboard_v2 as d;assert any(getattr(r,'path',None)=='/api/dashboard/subaccount1' for r in d.app.routes)"],cwd=stage,env=dict(os.environ,**denv),check=True,timeout=90)
+drop=units/(dash+".d")/"zzzzzzzzzzzzzz-subaccount1-dashboard.conf";drop.parent.mkdir(parents=True,exist_ok=True)
+prior=drop.read_text() if drop.exists() else None
+drop.write_text("[Service]\nWorkingDirectory="+str(stage)+"\nEnvironment=PYTHONPATH="+pp+"\n")
+try:
+    ctl("daemon-reload");ctl("restart",dash)
+    deadline=time.monotonic()+180
+    while time.monotonic()<deadline:
+        try:
+            assert 'id="subaccount1-lead-lag"' in http("/",False)
+            assert "/api/dashboard/subaccount1" in http("/dashboard-subaccount1.js",False)
+            report=http("/api/dashboard/subaccount1")
+            assert {l["asset"] for l in report["lanes"]}=={"BTC","ETH"}
+            d=http("/api/dashboard")
+            assert {l["id"] for l in d["lanes"]}==original_ids and d["bot_services"]==len(original_ids)
+            break
+        except Exception as exc:print("DASHBOARD_RETRY",type(exc).__name__,flush=True);time.sleep(3)
+    else:raise RuntimeError("dashboard_verification_failed")
+except Exception:
+    if prior is None:drop.unlink(missing_ok=True)
+    else:drop.write_text(prior)
+    ctl("daemon-reload");ctl("restart",dash);raise
+after=running()
+changed=[n for n,p in before.items() if n!=dash and after.get(n)!=p]
+assert not changed,"existing_bot_pid_changed"
+print("SUBACCOUNT1_DASHBOARD_VERIFIED",json.dumps(dict(existing_lanes=len(original_ids),new_separate_lanes=2,audit_fresh=report["audit_fresh"],writer_enabled=report["order_writing_enabled"],lanes=[dict(asset=l["asset"],status=l["status"],audit={k:v for k,v in l["audit"].items() if k not in ("fills","orders","round_trips")}) for l in report["lanes"]],unchanged_bot_pids=True)),flush=True)
+if not report["audit_fresh"] or any(l["audit"].get("status")!="checked" for l in report["lanes"]):raise RuntimeError("dashboard_installed_but_fill_audit_unverified")
