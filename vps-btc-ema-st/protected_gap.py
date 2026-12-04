@@ -88,6 +88,7 @@ def apply_rest_quote(engine, quote, now_ns):
     if sum(q for _, q in (bids if p["side"] == 1 else asks)) < p["contracts"]:
         return False
     engine._last_rest_stamp = stamp
+    engine._execution_source = "rest_exit_only"
     n = len(engine.events)
     engine.book(received, bids, asks, risk_only=True)
     for event in engine.events[n:]:
