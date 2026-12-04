@@ -147,9 +147,8 @@ def create_app():
     async def risk_quote(request):
         symbol=request.match_info["symbol"]
         if symbol not in ("BTCUSD","ETHUSD","XAUTUSD"):raise web.HTTPNotFound()
-        # REST is only on explicit demand; do not poll when verified L2 is fresh.
-        if symbol in SYMBOLS and relay.status(time.monotonic())["symbols"][symbol]["book_verified"]:
-            return web.json_response(dict(source="primary_l2",rest_needed=False),status=409)
+        # Explicit caller demand only. A locally stalled consumer may need a
+        # risk quote even while the upstream book is verified; no background poll.
         q=await request.app["recovery_quotes"].quote(symbol)
         if q is None:return web.json_response(dict(error="no_fresh_executable_quote"),status=503)
         return web.json_response(q,headers={"Cache-Control":"no-store"})
