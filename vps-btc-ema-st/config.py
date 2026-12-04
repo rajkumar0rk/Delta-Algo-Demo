@@ -148,12 +148,14 @@ class Config:
         # A current shared-account Portfolio Margin test is explicitly a
         # DIFFERENT risk model: LEVERAGE is a notional ceiling, $10 is not
         # reserved collateral, and positions net by instrument.
-        if market=="futures" and trading and strategy_profile=="ema20_st_1h_100_50":
+        if market=="futures" and trading and (dedicated or strategy_profile=="ema20_st_1h_100_50"):
             if instance=="default" or not os.getenv("STATE_DIR","").strip():
-                raise ValueError("1h exchange strategy requires STRATEGY_INSTANCE_ID and persistent STATE_DIR")
+                raise ValueError("Dedicated or 1h exchange strategy requires STRATEGY_INSTANCE_ID and persistent STATE_DIR")
             if dedicated:
+                if expected_id:expected_id=str(int(expected_id))
+                if manual_id:manual_id=str(int(manual_id))
                 if not (expected_id and manual_id and expected_id!=manual_id):
-                    raise ValueError("Dedicated 1h subaccount requires distinct authenticated account IDs")
+                    raise ValueError("Dedicated subaccount requires distinct authenticated account IDs")
                 if margin_mode!="isolated":
                     raise ValueError("Dedicated 100x strategy requires Isolated Margin")
                 if shared_ack:
