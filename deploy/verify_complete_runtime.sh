@@ -26,6 +26,11 @@ if retired.is_file():
     retired_ids=set(json.loads(retired.read_text()).get("ids",[]))
     assert retired_ids=={"XAUT-LEAD-LAG-1M","XAUT-LEAD-LAG-L1"}, "invalid retirement manifest"
     expected-=retired_ids
+native_subaccount_marker=root/"shared/lead-lag-subaccount1/native-dashboard.json"
+if native_subaccount_marker.is_file():
+    marker=json.loads(native_subaccount_marker.read_text())
+    assert marker.get("ids")==["BTC-LEAD-LAG-L1-SUB1","ETH-LEAD-LAG-L1-SUB1"], "invalid Subaccount 1 dashboard registration"
+    expected.update(marker["ids"])
 actual=[x["id"] for x in lanes]
 assert len(actual)==len(expected) and set(actual)==expected, "unexpected strategy inventory"
 pause_ids={"BTC_rsi14_version_c",*ids[1:]}
