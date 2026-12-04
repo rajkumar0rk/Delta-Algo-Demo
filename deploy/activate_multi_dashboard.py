@@ -43,7 +43,6 @@ denv["PYTHONPATH"]=pp
 preflight=subprocess.run([str(py),"-c","import dashboard_v2 as d,json;assert len(d.LANES)==29+len(d.MULTI_ACCOUNT_LANES);assert len(d.BY_ID)==len(d.LANES);print(json.dumps(sorted(d.BY_ID)))"],cwd=stage,env=dict(os.environ,**denv),capture_output=True,text=True,check=True,timeout=90)
 expected=set(json.loads(preflight.stdout.strip().splitlines()[-1]))
 drop=units/(dash+".d")/"zzzzzzzzzzzz-multi-subaccount.conf"
-if old.resolve()==stage.resolve():raise SystemExit("Dashboard stage already active; use a new release for inventory reload")
 old_drop=drop.read_text() if drop.exists() else None
 drop.write_text("[Service]\nWorkingDirectory="+str(stage)+"\nEnvironment=PYTHONPATH="+pp+"\n")
 try:
