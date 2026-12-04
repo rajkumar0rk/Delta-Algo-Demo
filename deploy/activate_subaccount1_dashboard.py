@@ -126,5 +126,7 @@ except Exception:
 after=running()
 changed=[n for n,p in before.items() if n!=dash and after.get(n)!=p]
 assert not changed,"existing_bot_pid_changed"
+marker=root/"shared/lead-lag-subaccount1/native-dashboard.json"
+tmp=marker.with_suffix(".tmp");tmp.write_text(json.dumps({"ids":sorted(new_ids)}));tmp.replace(marker)
 print("SUBACCOUNT1_DASHBOARD_VERIFIED",json.dumps(dict(existing_lanes=len(original_ids),new_native_lanes=2,audit_fresh=report["audit_fresh"],writer_enabled=report["order_writing_enabled"],lanes=[dict(asset=l["asset"],status=l["status"],audit={k:v for k,v in l["audit"].items() if k not in ("fills","orders","round_trips")}) for l in report["lanes"]],unchanged_bot_pids=True)),flush=True)
 if not report["audit_fresh"] or any(l["audit"].get("status")!="checked" for l in report["lanes"]):raise RuntimeError("dashboard_installed_but_fill_audit_unverified")
