@@ -35,12 +35,15 @@ def gap_intent(engine, now, reason):
         engine.state["pending"] = None
     protection_lost(engine, now, reason)
 
-def observe_quote(engine, now):
+def observe_quote(engine, now, bids, asks):
     if enabled(engine):
         last = getattr(engine, "last_protection_ns", None)
         if last is not None and now <= last:
             raise ValueError("nonmonotonic protection quote")
         protection_lost(engine, now, "verified_quote_gap")
+        p = engine.state.get("position")
+        if p and sum(q for _, q in (bids if p["side"] == 1 else asks)) < p["contracts"]:
+            return
         engine.last_protection_ns = now
 
 def parse_rest_quote(payload, symbol, now_ns):
@@ -81,6 +84,9 @@ def apply_rest_quote(engine, quote, now_ns):
         return False
     if received <= (getattr(engine, "last_protection_ns", None) or 0) or stamp <= getattr(engine, "_last_rest_stamp", 0):
         return False
+    p = engine.state["position"]
+    if sum(q for _, q in (bids if p["side"] == 1 else asks)) < p["contracts"]:
+        return False
     engine._last_rest_stamp = stamp
     n = len(engine.events)
     engine.book(received, bids, asks, risk_only=True)
@@ -110,6 +116,8 @@ class RiskFallback:
                     apply_rest_quote(engine, quote, now)
             except Exception as exc:
                 self.error = type(exc).__name__
+                if str(exc) in ("REST_HTTP_403", "REST_HTTP_429"):
+                    self.next_poll = mono + 120
             self.future = None
         # A deadline is based on the last verified executable quote, not on
         # the duration of a reconnect attempt.
