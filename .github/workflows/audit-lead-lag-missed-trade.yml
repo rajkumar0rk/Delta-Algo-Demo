@@ -49,7 +49,7 @@ jobs:
           def read(p):return json.loads(p.read_text())
           def ts(t):return datetime.datetime.fromtimestamp(t,datetime.timezone(datetime.timedelta(hours=5,minutes=30))).isoformat()
           paper=root/"shared/lead-lag/state/lead_lag.sqlite3"
-          target=datetime.datetime.fromisoformat("2026-12-04T15:56:00+05:30").timestamp()
+          target=datetime.datetime.fromisoformat("2026-12-04T20:40:00+05:30").timestamp()
           with sqlite3.connect(paper.as_uri()+"?mode=ro",uri=True,timeout=5) as db:
               db.row_factory=sqlite3.Row
               events=[]
@@ -65,11 +65,20 @@ jobs:
           out("DEMO_CURRENT_HEALTH",dict(at=ts(h["at"]),signal_source=h.get("signal_source"),signal_revision=h.get("signal_revision"),demo_quote_role=h.get("demo_quote_role"),lane=h["lanes"]["BTC"]))
           a=read(state/"fill-audit.json")
           out("DEMO_FILL_AUDIT",dict(at=ts(a["checked_at"]),equity=a["account_equity_usd"],lane={k:v for k,v in a["lanes"]["BTC"].items() if k not in ("orders","fills","round_trips")}))
+          audit=state/"decision-audit.jsonl";rows=[]
+          for p in (audit.with_suffix(".jsonl.1"),audit):
+              if not p.exists():continue
+              for line in p.read_text().splitlines():
+                  try:
+                      d=json.loads(line)
+                      if target-15<=d.get("at",0)<=target+90 and d.get("asset")=="BTC":rows.append(d)
+                  except ValueError:pass
+          out("TARGET_DECISION_AUDIT",rows[-100:])
           # Current signal and Demo quotes cannot establish historical reject reason.
           with urllib.request.urlopen("http://127.0.0.1:8774/health",timeout=15) as r:h=json.load(r)
           out("CURRENT_PROD_SIGNAL",{k:h.get(k) for k in ("latest_live","loop_age_s","binance_book_age_s","connected","market")})
           # Check the service journal for timing/errors; print only classifications, not raw credentials.
-          p=subprocess.run(["journalctl","--user","-u","delta-algo-demo-lead-lag-subaccount1.service","--since","2026-12-04 10:20:00 UTC","--until","2026-12-04 10:30:00 UTC","--no-pager","-o","cat"],capture_output=True,text=True,timeout=20)
+          p=subprocess.run(["journalctl","--user","-u","delta-algo-demo-lead-lag-subaccount1.service","--since","2026-12-04 15:08:00 UTC","--until","2026-12-04 15:15:00 UTC","--no-pager","-o","cat"],capture_output=True,text=True,timeout=20)
           out("DEMO_LOG_SUMMARY",dict(lines=len(p.stdout.splitlines()),errors=sum("error" in x.lower() or "exception" in x.lower() for x in p.stdout.splitlines()),has_decision_trace="decision_reason" in p.stdout))
           PY
           REMOTE
