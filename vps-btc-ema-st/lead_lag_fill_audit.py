@@ -4,8 +4,13 @@ No writes to exchange or execution journals. Publish sanitized snapshot atomical
 import argparse,fcntl,json,math,os,sqlite3,time
 from datetime import datetime,timezone
 from pathlib import Path
-from lead_lag_demo_orders import private_credentials,verify_account,product_spec,SPECS
+from lead_lag_demo_orders import private_credentials,verify_account,product_spec,SPECS,DemoSession
 from exchange_trades import reconstruct_completed_round_trips
+
+class AuditSession(DemoSession):
+    def request(self,method,url,*args,**kwargs):
+        if method.upper()!="GET":raise RuntimeError("audit_get_only")
+        return super().request(method,url,*args,**kwargs)
 
 def utc(ts):return datetime.fromtimestamp(ts,timezone.utc).isoformat()
 def require(condition,reason):
@@ -92,14 +97,18 @@ def audit(root):
     lock=open(state/"audit.lock","a");fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     api,uid=private_credentials(root/"shared/lane-env/multi_btc_a.env")
     other,uid2=private_credentials(root/"shared/lane-env/multi_btc_b.env")
+    api.session.close();api.session=AuditSession()
+    other.session.close()
     # The verified writer manifest records the independently authenticated main account.
     verify_account(api,uid,str(json.loads((state/"ownership.json").read_text())["main_uid"]),uid2)
-    other.session.close()
     # Dedicated service file was created just before the first writer start.
     unit=Path.home()/".config/systemd/user/delta-algo-demo-lead-lag-subaccount1.service"
     start=unit.stat().st_mtime-60
     cache_path=state/"audit-order-cache.json"
-    cache=json.loads(cache_path.read_text()) if cache_path.exists() else {}
+    raw_cache=json.loads(cache_path.read_text()) if cache_path.exists() else {}
+    if raw_cache:
+        require(raw_cache.get("uid")==str(uid),"audit_cache_identity_mismatch")
+    cache=raw_cache.get("orders",{})
     health={}
     try:health=json.loads((state/"health.json").read_text())
     except (OSError,ValueError):pass
@@ -129,7 +138,7 @@ def audit(root):
         except Exception as exc:item=dict(status="unavailable",error_type=type(exc).__name__)
         report["lanes"][asset]=item
     api.session.close()
-    for path,data in ((cache_path,cache),(state/"fill-audit.json",report)):
+    for path,data in ((cache_path,{"uid":str(uid),"orders":cache}),(state/"fill-audit.json",report)):
         tmp=path.with_suffix(".tmp");tmp.write_text(json.dumps(data,allow_nan=False));tmp.chmod(0o600);tmp.replace(path)
     print("LEAD_LAG_FILL_AUDIT",json.dumps({"lanes":{a:{k:v for k,v in l.items() if k not in ("orders","fills","round_trips")} for a,l in report["lanes"].items()},"identity_verified":True}),flush=True)
     if any(l["status"]!="checked" for l in report["lanes"].values()):raise SystemExit(2)
