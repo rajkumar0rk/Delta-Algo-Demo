@@ -1,0 +1,78 @@
+name: Restore existing read-only collector and verify migration headroom
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/restore-collector-for-migration.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps-migration
+  cancel-in-progress: false
+jobs:
+  restore:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    env:
+      HOST: ${{ secrets.TARGET_VPS_HOST }}
+      USERNAME: ${{ secrets.TARGET_VPS_USER }}
+      KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      KNOWN: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - name: Start only existing read-only collector and measure host load
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$KEY" > "$d/key"
+          printf '%s\n' "$KNOWN" > "$d/known"
+          ssh -i "$d/key" -o "UserKnownHostsFile=$d/known" -o StrictHostKeyChecking=yes -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=15 "$USERNAME@$HOST" 'python3 -' <<'PY'
+          import os,subprocess,json,time,re,shutil
+          from pathlib import Path
+          def run(*args,check=True):
+              p=subprocess.run(args,capture_output=True,text=True,timeout=35)
+              if check and p.returncode:raise RuntimeError("command_failed_"+args[0])
+              return p.stdout.strip()
+          unit="btc-market-data.service"
+          def prop(p):return run("sudo","-n","systemctl","show",unit,"-p",p,"--value")
+          assert prop("LoadState")=="loaded" and prop("User")=="btcdata"
+          command=prop("ExecStart")
+          assert "collector.py" in command and "--output /var/lib/btc-market-data" in command and "--dual-delta" in command and "--with-eth" in command and "--live-only" in command
+          assert shutil.disk_usage("/").free>3*1024**3
+          assert prop("ActiveState") in ("inactive","active")
+          assert not (Path.home()/"delta-algo-demo").exists()
+          start=time.time()
+          if prop("ActiveState")=="inactive":
+              assert prop("Result")=="success"
+              run("sudo","-n","systemctl","start",unit)
+              print("COLLECTOR_STARTED_EXISTING_UNIT",flush=True)
+          else:print("COLLECTOR_ALREADY_ACTIVE",flush=True)
+          def snapshot():
+              raw=run("sudo","-n","cat","/var/lib/btc-market-data/collector_status.json")
+              s=json.loads(raw);seen=s.get("last_seen_ns",{})
+              now=time.time_ns()
+              lanes=("delta","delta_backup","eth_delta","eth_delta_backup")
+              fresh={k: isinstance(seen.get(k+".valid_book"),int) and 0<=now-seen[k+".valid_book"]<=30*10**9 for k in lanes}
+              return s,fresh
+          deadline=time.monotonic()+120
+          while time.monotonic()<deadline:
+              try:
+                  s,fresh=snapshot()
+                  if prop("ActiveState")=="active" and time.time()-s["timestamp_ns"]/1e9<30 and all(fresh.values()):break
+              except (ValueError,RuntimeError,KeyError):pass
+              time.sleep(5)
+          else:raise SystemExit("COLLECTOR_NOT_FULLY_FRESH")
+          print("COLLECTOR_FOUR_FEEDS_VERIFIED",json.dumps(fresh),flush=True)
+          def cpu():return list(map(int,Path("/proc/stat").read_text().splitlines()[0].split()[1:9]))
+          a=cpu();time.sleep(20);b=cpu()
+          d=[y-x for x,y in zip(a,b)];total=max(1,sum(d))
+          mem={l.split(":")[0]:int(l.split()[1]) for l in Path("/proc/meminfo").read_text().splitlines() if ":" in l}
+          s,fresh=snapshot()
+          result=dict(collector_active=prop("ActiveState")=="active",feed_freshness=fresh,heartbeat_age_s=round(time.time()-s["timestamp_ns"]/1e9,2),memory_available_mib=round(mem["MemAvailable"]/1024,1),swap_used_mib=round((mem["SwapTotal"]-mem["SwapFree"])/1024,1),cpu_nonidle_pct=round(100*(total-d[3]-d[4])/total,2),cpu_steal_pct=round(100*d[7]/total,2),cpu_pressure_avg10=float(re.search(r"some avg10=([0-9.]+)",Path("/proc/pressure/cpu").read_text()).group(1)),collector_rss_mib=round(s.get("resources",{}).get("collector_rss_bytes",0)/2**20,1))
+          result["headroom_pass"]=bool(result["collector_active"] and all(fresh.values()) and result["heartbeat_age_s"]<=30 and result["memory_available_mib"]>=424 and result["cpu_nonidle_pct"]<=65 and result["cpu_steal_pct"]<=10 and result["cpu_pressure_avg10"]<=20)
+          print("COLLECTOR_POST_START_HEADROOM",json.dumps(result),flush=True)
+          assert result["headroom_pass"],"collector_or_capacity_not_ready"
+          PY
