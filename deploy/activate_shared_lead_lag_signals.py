@@ -49,15 +49,21 @@ def demo_flat():
 try:
     for asset,port,db in lanes:
         unit="delta-algo-demo-"+asset.lower()+"-lead-lag.service"
-        if publisher_ok(port):
-            print("SHARED_PUBLISHER_ALREADY_ACTIVE",asset,flush=True);continue
-        if not paper_flat(db) or not demo_flat():raise SystemExit("publisher_upgrade_deferred_"+asset+"_exposure")
         pid=before[unit];old=Path(ctl("show",unit,"-p","WorkingDirectory","--value"))
         args=Path("/proc/"+pid+"/cmdline").read_bytes().decode().rstrip(chr(0)).split(chr(0))
         assert old.is_relative_to(root) and len(args)>=2 and all(safe(x) for x in args)
         runner=Path(args[1])
         assert runner.name in ("lead_lag_service.py","eth_lead_lag_service.py","lead_lag_continuity_service.py","eth_lead_lag_continuity_service.py") and runner.is_file() and runner.resolve().is_relative_to(root)
         raw=runner.read_text()
+        # Existing publisher is already installed: a temporarily stale public
+        # feed must not trigger an unrelated paper-service restart during a
+        # writer-only recovery. The new writer separately verifies live packets.
+        module=old/"lead_lag_shared_signal.py"
+        if (patch_paper(raw,asset)==raw and module.is_file()
+                and module.read_bytes()==(src/"lead_lag_shared_signal.py").read_bytes()
+                and ctl("is-active",unit,check=False)=="active"):
+            print("SHARED_PUBLISHER_ALREADY_INSTALLED",asset,flush=True);continue
+        if not paper_flat(db) or not demo_flat():raise SystemExit("publisher_upgrade_deferred_"+asset+"_exposure")
         stage=root/"shared/lead-lag-publishers"/sha/asset.lower()
         stage.mkdir(mode=0o700,parents=True,exist_ok=True)
         for p in old.iterdir():
