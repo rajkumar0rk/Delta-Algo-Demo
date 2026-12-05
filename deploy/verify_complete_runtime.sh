@@ -31,6 +31,12 @@ if native_subaccount_marker.is_file():
     marker=json.loads(native_subaccount_marker.read_text())
     assert marker.get("ids")==["BTC-LEAD-LAG-L1-SUB1","ETH-LEAD-LAG-L1-SUB1"], "invalid Subaccount 1 dashboard registration"
     expected.update(marker["ids"])
+profile=root/"shared/retired-strategies/retired.json"
+retired_ids=set()
+if profile.is_file():
+    retired_ids=set(json.loads(profile.read_text())["ids"])
+    assert retired_ids<=set(["BTC-OI-EXPANSION-R6-FROZEN","BTC-LEAD-LAG-1M","BTC-FLOW-REVERSAL-R19-FROZEN","BTC-FLOW-REVERSAL-R23-FROZEN","ETH-OI-EXPANSION-R6-FROZEN","ETH-LEAD-LAG-1M","ETH-FLOW-REVERSAL-R19-FROZEN","ETH-FLOW-REVERSAL-R23-FROZEN","ETH-OI-RETEST-R8-FROZEN","XAUT-OI-RETEST-R8-FROZEN","XAUT-FLOW-REVERSAL-R23-FROZEN","BTC-OI-EXPANSION-R6-RSI","BTC_futures_paper15m","BTC_futures","ETH_futures"])
+    expected-=retired_ids
 actual=[x["id"] for x in lanes]
 assert len(actual)==len(expected) and set(actual)==expected, "unexpected strategy inventory"
 pause_ids={"BTC_rsi14_version_c",*ids[1:]}
@@ -78,13 +84,13 @@ for group in wallet_groups.values():
     print("AUDIT_DEDUPLICATED_DEMO_WALLET",{"lanes":group["lanes"],"unique_transactions":len(rows),"funding_records_by_currency":funding,"conflicts":group["conflicts"],"history_complete":False,"strategy_attribution_verified":False},flush=True)
 
 r19=root/"shared/state/demo/BTC-FLOW-REVERSAL-R19-FROZEN/version_c.sqlite3"
-if r19.is_file():
+if r19.is_file() and "BTC-FLOW-REVERSAL-R19-FROZEN" not in retired_ids:
     h19=json.loads(dbread(r19,"SELECT payload FROM heartbeat WHERE id=1")[0][0])
     print("AUDIT_R19",{"paper_only":h19.get("paper") is True and h19.get("trading_enabled") is False,"profile":h19.get("profile"),"book_verified":h19.get("book_verified"),"flow":h19.get("flow_metrics")},flush=True)
     assert h19["profile"]=="BTC-FLOW-REVERSAL-R19-FROZEN" and h19["paper"] and h19["trading_enabled"] is False
     assert 0<=time.time()-h19["now"]<=10 and h19["book_verified"]
 r23=root/"shared/state/demo/BTC-FLOW-REVERSAL-R23-FROZEN/version_c.sqlite3"
-if r23.is_file():
+if r23.is_file() and "BTC-FLOW-REVERSAL-R23-FROZEN" not in retired_ids:
     h23=json.loads(dbread(r23,"SELECT payload FROM heartbeat WHERE id=1")[0][0])
     print("AUDIT_R23",{"paper_only":h23.get("paper") is True and h23.get("trading_enabled") is False,"profile":h23.get("profile"),"book_verified":h23.get("book_verified"),"flow":h23.get("flow_metrics")},flush=True)
     assert h23["profile"]=="BTC-FLOW-REVERSAL-R23-FROZEN" and h23["paper"] and h23["trading_enabled"] is False
@@ -115,10 +121,11 @@ for id in ids:
     db=root/"shared/state/demo"/id/"version_c.sqlite3"
     st=json.loads(dbread(db,"SELECT payload FROM state WHERE id=1")[0][0])
     if any(st.get(k) for k in ("position","pending_entry","pending_exit","setup")):blockers.append(id+":occupied_or_setup")
-if s.get("position") or s.get("pending"):blockers.append("OI:occupied")
+if "BTC-OI-EXPANSION-R6-FROZEN" not in retired_ids and (s.get("position") or s.get("pending")):blockers.append("OI:occupied")
 for name in extra:blockers.append(name+":untracked")
 for asset in ("BTC","ETH"):
     for suffix in ("futures_exchange","futures_paper15m"):
+        if asset+("_futures" if suffix=="futures_exchange" else "_futures_paper15m") in retired_ids:continue
         db=root/"shared/state/demo"/(asset+"_"+suffix)/"bot.sqlite3"
         rows=dbread(db,"SELECT key,value FROM kv WHERE key IN ('active','pending','exit_pending','paper_position','halted')")
         if any(json.loads(v) for k,v in rows):blockers.append(asset+"_"+suffix+":journal_not_flat")

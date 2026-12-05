@@ -29,7 +29,9 @@ old=Path(ctl("show",dash,"-p","WorkingDirectory","--value"))
 assert old.is_dir() and old.is_relative_to(root)
 base=http("/api/dashboard");new_ids={"BTC-LEAD-LAG-L1-SUB1","ETH-LEAD-LAG-L1-SUB1"}
 original_ids={l["id"] for l in base["lanes"]}-new_ids
-assert len(original_ids) in (29,31)
+profile=root/"shared/retired-strategies/retired.json"
+retired_count=len(json.loads(profile.read_text())["ids"]) if profile.is_file() else 0
+assert len(original_ids)+retired_count in (29,31)
 # Already installed integrated dashboard: update only the independent reader
 # when UI modules are byte-identical. No dashboard or trading worker restart.
 if new_ids <= {l["id"] for l in base["lanes"]} and all((old/name).is_file() and (old/name).read_bytes()==(src/name).read_bytes() for name in ("dashboard_subaccount1.py","dashboard_subaccount1_integrated.py")):

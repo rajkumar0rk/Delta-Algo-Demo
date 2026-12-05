@@ -482,7 +482,7 @@ def main():
     signal.signal(signal.SIGTERM,lambda *_:stop.set())
     signal.signal(signal.SIGINT,lambda *_:stop.set())
     failure_thread=threading.Thread(target=failure_log.run,args=(stop,),daemon=True);failure_thread.start()
-    failure_log.record("SHARED","startup","failure_logging_ready",critical=True,revision=11,rotation_bytes=524288,retained_files_per_lane=3)
+    failure_log.record("SHARED","startup","failure_logging_ready",critical=True,revision=12,rotation_bytes=524288,retained_files_per_lane=3)
     trace=Trace(state/"decision-audit.jsonl")
     trace_thread=threading.Thread(target=trace.run,args=(stop,),daemon=True);trace_thread.start()
     quotes=Quotes();threading.Thread(target=quotes.run,daemon=True).start()
@@ -505,7 +505,7 @@ def main():
         while not stop.is_set():
             report={"at":time.time(),"mode":"demo","order_writing_enabled":True,"account":"Subaccount 1",
                 "signal_source":"binance_delta_production_l1","demo_quote_role":"execution_safety_only",
-                "signal_revision":11,"streaming_execution":True,"shared_signal_stream":True,"signal_receiver_alive":signal_thread.is_alive(),"signal_interval_ms":50,
+                "signal_revision":12,"streaming_execution":True,"shared_signal_stream":True,"signal_receiver_alive":signal_thread.is_alive(),"signal_interval_ms":50,
                 "account_read_interval_ms":750,"decision_audit_dropped":trace.dropped,"failure_log_dropped":failure_log.dropped,"failure_log_suppressed":failure_log.suppressed,"failure_log_alive":failure_thread.is_alive(),
                 "delta_signal_transport":signals.delta_endpoint,"lanes":{}}
             for a,t in workers.items():

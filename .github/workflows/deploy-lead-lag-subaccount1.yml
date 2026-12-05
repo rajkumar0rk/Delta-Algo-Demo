@@ -5,6 +5,8 @@ on:
       - vps-btc-ema-st/lead_lag_demo_orders.py
       - vps-btc-ema-st/lead_lag_demo_service.py
       - vps-btc-ema-st/lead_lag_demo_fast.py
+      - vps-btc-ema-st/retired_strategy_profile.py
+      - deploy/retire_requested_strategies.py
       - vps-btc-ema-st/lead_lag_poll.py
       - vps-btc-ema-st/lead_lag_production_adapter.py
       - vps-btc-ema-st/lead_lag_exit_recovery.py
@@ -24,6 +26,8 @@ on:
       - vps-btc-ema-st/lead_lag_demo_orders.py
       - vps-btc-ema-st/lead_lag_demo_service.py
       - vps-btc-ema-st/lead_lag_demo_fast.py
+      - vps-btc-ema-st/retired_strategy_profile.py
+      - deploy/retire_requested_strategies.py
       - vps-btc-ema-st/lead_lag_poll.py
       - vps-btc-ema-st/lead_lag_production_adapter.py
       - vps-btc-ema-st/lead_lag_exit_recovery.py
@@ -48,9 +52,9 @@ jobs:
           python-version: '3.12'
       - run: |
           python -m pip install -r vps-btc-ema-st/requirements.txt
-          python -m py_compile deploy/activate_lead_lag_subaccount1.py deploy/activate_shared_lead_lag_signals.py
+          python -m py_compile deploy/activate_lead_lag_subaccount1.py deploy/activate_shared_lead_lag_signals.py deploy/retire_requested_strategies.py
           cd vps-btc-ema-st
-          MODE=demo TRADING_ENABLED=false DELTA_DEMO_API_KEY='' DELTA_DEMO_API_SECRET='' python -m pytest -q tests/test_lead_lag_demo_orders.py tests/test_lead_lag_demo_service.py tests/test_lead_lag_demo_fast.py tests/test_lead_lag_demo_shared_signal.py tests/test_lead_lag_demo_exit_recovery.py tests/test_lead_lag_demo_failure_log.py tests/test_lead_lag_demo_auto_recovery.py tests/test_lead_lag_demo_protection.py tests/test_lead_lag_demo_poll_and_production.py tests/test_lead_lag_demo_bounded_entry.py
+          MODE=demo TRADING_ENABLED=false DELTA_DEMO_API_KEY='' DELTA_DEMO_API_SECRET='' python -m pytest -q tests/test_lead_lag_demo_orders.py tests/test_lead_lag_demo_service.py tests/test_lead_lag_demo_fast.py tests/test_lead_lag_demo_shared_signal.py tests/test_lead_lag_demo_exit_recovery.py tests/test_lead_lag_demo_failure_log.py tests/test_lead_lag_demo_auto_recovery.py tests/test_lead_lag_demo_protection.py tests/test_lead_lag_demo_poll_and_production.py tests/test_lead_lag_demo_bounded_entry.py tests/test_lead_lag_demo_retirement_profile.py
   deploy:
     if: github.event_name != 'pull_request'
     needs: tests
@@ -80,7 +84,13 @@ jobs:
           host="$VPS_USER@$VPS_HOST"
           ssh "${opts[@]}" "$host" "mkdir -p \$HOME/delta-algo-demo/releases/$GITHUB_SHA"
           rsync -az -e "ssh -i $key -p $port -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$known -o IdentitiesOnly=yes -o BatchMode=yes" --exclude='.git/' --exclude='.env' --exclude='lane-env/' --exclude='state/' --exclude='.venv/' ./ "$host:delta-algo-demo/releases/$GITHUB_SHA/"
+          # Apply explicit retirements before the writer upgrade, even if a
+          # retained lane needs a later guarded retry.
+          retirement_rc=0
+          ssh "${opts[@]}" "$host" "\$HOME/delta-algo-demo/current/vps-btc-ema-st/.venv/bin/python \$HOME/delta-algo-demo/releases/$GITHUB_SHA/deploy/retire_requested_strategies.py '$GITHUB_SHA'" || retirement_rc=$?
+          if [[ "$retirement_rc" != 0 && "$retirement_rc" != 3 ]]; then exit "$retirement_rc"; fi
           ssh "${opts[@]}" "$host" "\$HOME/delta-algo-demo/current/vps-btc-ema-st/.venv/bin/python \$HOME/delta-algo-demo/releases/$GITHUB_SHA/deploy/activate_shared_lead_lag_signals.py '$GITHUB_SHA'"
           ssh "${opts[@]}" "$host" "\$HOME/delta-algo-demo/current/vps-btc-ema-st/.venv/bin/python \$HOME/delta-algo-demo/releases/$GITHUB_SHA/deploy/activate_lead_lag_subaccount1.py '$GITHUB_SHA'"
           # Public only; no production credential discovery or order writes.
           ssh "${opts[@]}" "$host" "\$HOME/delta-algo-demo/current/vps-btc-ema-st/.venv/bin/python \$HOME/delta-algo-demo/releases/$GITHUB_SHA/vps-btc-ema-st/lead_lag_production_adapter.py"
+          if [[ "$retirement_rc" != 0 ]]; then echo "Some requested retirements remain safely deferred"; exit "$retirement_rc"; fi

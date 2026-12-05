@@ -297,7 +297,7 @@ class FastLane:
         now=time.time();h=self.signals.snapshot(a,now);live=h.get("latest_live")
         q,m=self.quotes.snapshot(a)
         r2=self.account.get(now,self.after)
-        if r2 is None or r2[0]!=started:
+        if r2 is None or (r2[0]!=started and not (self.size==0 and not self.pending and self.ready and p["size"]==0 and not orders and r2[2][0]["size"]==0 and not r2[2][1])):
             self.status("account_snapshot_changed",raw,live);return
         if self.stop.is_set() or not q or not m or not 0<=now-m[1]<=2 or decision(a,h,q,self.size,now)!=raw:
             self.status("signal_or_quote_changed",raw,live);return
@@ -354,6 +354,8 @@ def lane_worker(lane_factory,read_factory,asset,budget,signals,quotes,trace,stop
         worker=FastLane(l,cache,budget,signals,quotes,trace,stop)
         event=signals.events[asset]
         while not stop.is_set():
+            # Clear before evaluating so arrivals during tick remain signaled.
+            event.clear()
             try:
                 worker.tick()
                 if not l.blocked:l.error=None
@@ -363,7 +365,7 @@ def lane_worker(lane_factory,read_factory,asset,budget,signals,quotes,trace,stop
                 h=signals.snapshot(asset,time.time())
                 worker.status("pending_reconciliation" if worker.pending else "degraded",raw_action(asset,h,worker.size),h.get("latest_live"),error=l.error)
             reports[asset]=worker.report()
-            event.wait(SIGNAL_INTERVAL);event.clear()
+            event.wait(SIGNAL_INTERVAL)
     except Exception as exc:
         reports[asset]=dict(status="worker_failed",error=type(exc).__name__,owned_size=None,pending=True,
             demo_quote_age=None,actual_fills_verified=False,live_signal_ready=False,account_snapshot_age_s=None,wallet_ready=False,last_evaluation_at=time.time())

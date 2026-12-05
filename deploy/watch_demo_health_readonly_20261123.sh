@@ -28,6 +28,15 @@ if retired.is_file():
     marker=json.loads(retired.read_text())
     if set(marker.get("ids",[]))!={"XAUT-LEAD-LAG-1M","XAUT-LEAD-LAG-L1"}:raise SystemExit("HEALTH_WATCH_FAILURE=invalid_retirement_manifest")
     expected.difference_update(marker["ids"])
+native=Path.home()/"delta-algo-demo/shared/lead-lag-subaccount1/native-dashboard.json"
+if native.is_file():
+    n=json.loads(native.read_text());assert n.get("ids")==["BTC-LEAD-LAG-L1-SUB1","ETH-LEAD-LAG-L1-SUB1"]
+    expected.update(n["ids"])
+profile=Path.home()/"delta-algo-demo/shared/retired-strategies/retired.json"
+if profile.is_file():
+    retired_ids=set(json.loads(profile.read_text())["ids"])
+    assert retired_ids<=set(["BTC-OI-EXPANSION-R6-FROZEN","BTC-LEAD-LAG-1M","BTC-FLOW-REVERSAL-R19-FROZEN","BTC-FLOW-REVERSAL-R23-FROZEN","ETH-OI-EXPANSION-R6-FROZEN","ETH-LEAD-LAG-1M","ETH-FLOW-REVERSAL-R19-FROZEN","ETH-FLOW-REVERSAL-R23-FROZEN","ETH-OI-RETEST-R8-FROZEN","XAUT-OI-RETEST-R8-FROZEN","XAUT-FLOW-REVERSAL-R23-FROZEN","BTC-OI-EXPANSION-R6-RSI","BTC_futures_paper15m","BTC_futures","ETH_futures"])
+    expected-=retired_ids
 if not isinstance(lanes,list):
     raise SystemExit("HEALTH_WATCH_FAILURE=missing_strategy_inventory")
 actual=[l.get("id") for l in lanes]
