@@ -1,0 +1,97 @@
+name: Backup trading SQLite ledgers to staged destination (no service changes)
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/backup-migration-ledgers.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps-migration
+  cancel-in-progress: false
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+      TARGET_VPS_HOST: ${{ secrets.TARGET_VPS_HOST }}
+      TARGET_VPS_USER: ${{ secrets.TARGET_VPS_USER }}
+      TARGET_VPS_SSH_KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      TARGET_VPS_KNOWN_HOSTS: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - name: Make consistent read-only SQLite backups and verify destination integrity
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" > "$d/sk"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$d/sh"
+          printf '%s\n' "$TARGET_VPS_SSH_KEY" > "$d/tk"
+          printf '%s\n' "$TARGET_VPS_KNOWN_HOSTS" > "$d/th"
+          opts=(-o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15)
+          src=("${opts[@]}" -i "$d/sk" -o "UserKnownHostsFile=$d/sh" -p "${VPS_PORT:-22}" "$VPS_USER@$VPS_HOST")
+          dst=("${opts[@]}" -i "$d/tk" -o "UserKnownHostsFile=$d/th" "$TARGET_VPS_USER@$TARGET_VPS_HOST")
+          ssh "${src[@]}" 'sha256sum /etc/machine-id' > "$d/source-id"
+          ssh "${dst[@]}" 'sha256sum /etc/machine-id' > "$d/target-id"
+          ! cmp -s "$d/source-id" "$d/target-id"
+          ssh "${dst[@]}" 'test ! -e "$HOME/delta-algo-demo" && systemctl is-active --quiet btc-market-data.service'
+          ssh "${src[@]}" 'python3 -' <<'PY' | ssh "${dst[@]}" "umask 077; mkdir -p \$HOME/delta-migration-ledgers/$GITHUB_SHA; tar -xf - -C \$HOME/delta-migration-ledgers/$GITHUB_SHA"
+          import os,sqlite3,tempfile,tarfile,json,time,sys,hashlib
+          from pathlib import Path
+          os.umask(0o077)
+          root=Path.home()/"delta-algo-demo"/"shared"
+          assert root.is_dir()
+          # Only SQLite ledgers, never .env files, arbitrary configuration,
+          # log files, API keys, or other private configuration files.
+          paths=[]
+          for directory,dirs,files in os.walk(root,followlinks=False):
+              dirs[:]=[n for n in dirs if n not in ("lane-env",".venv",".git","__pycache__") and not (Path(directory)/n).is_symlink()]
+              for name in files:
+                  p=Path(directory)/name
+                  if p.suffix not in (".sqlite",".sqlite3",".db") or p.is_symlink() or not p.is_file():continue
+                  with p.open("rb") as f:
+                      if f.read(16)!=b"SQLite format 3\x00":continue
+                  paths.append(p)
+          assert len(paths)>=2
+          with tempfile.TemporaryDirectory(prefix="ledger-backup-") as tmp:
+              dst=Path(tmp);entries=[]
+              for p in sorted(paths):
+                  rel=p.relative_to(root)
+                  out=dst/rel
+                  out.parent.mkdir(parents=True,exist_ok=True)
+                  with sqlite3.connect(p.as_uri()+"?mode=ro",uri=True,timeout=10) as source,sqlite3.connect(out) as target:
+                      # Reject databases that appear to store credential data.
+                      tables=source.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                      assert not any(any(x in n.lower() for x in ("credential","secret","api_key","password","token")) for (n,) in tables)
+                      source.backup(target,pages=128,sleep=0.05)
+                      assert target.execute("PRAGMA quick_check").fetchall()==[("ok",)]
+                  out.chmod(0o600)
+                  entries.append(dict(path=str(rel),bytes=out.stat().st_size,sha256=hashlib.file_digest(out.open("rb"),"sha256").hexdigest()))
+              (dst/"backup-manifest.json").write_text(json.dumps(dict(created_at=time.time(),snapshot_only=True,ledgers=entries)))
+              with tarfile.open(fileobj=sys.stdout.buffer,mode="w|") as t:
+                  for e in entries:t.add(dst/e["path"],arcname=e["path"],recursive=False)
+                  t.add(dst/"backup-manifest.json",arcname="backup-manifest.json")
+          PY
+          ssh "${dst[@]}" "python3 - $GITHUB_SHA" <<'PY'
+          import hashlib,json,sqlite3,sys,os
+          from pathlib import Path
+          base=Path.home()/"delta-migration-ledgers"/sys.argv[1]
+          m=json.loads((base/"backup-manifest.json").read_text())
+          assert m["snapshot_only"]
+          total=0
+          for e in m["ledgers"]:
+              p=base/e["path"]
+              assert p.resolve().is_relative_to(base.resolve()) and not p.is_symlink()
+              assert p.stat().st_size==e["bytes"]
+              with p.open("rb") as f:assert hashlib.file_digest(f,"sha256").hexdigest()==e["sha256"]
+              with sqlite3.connect(p.as_uri()+"?mode=ro",uri=True,timeout=10) as c:assert c.execute("PRAGMA quick_check").fetchall()==[("ok",)]
+              total+=e["bytes"]
+          print("LEDGER_SNAPSHOT_VERIFIED",json.dumps(dict(databases=len(m["ledgers"]),mib=round(total/2**20,2),checksums_match=True,integrity_ok=True,snapshot_only=True,services_changed=False,credentials_transferred=False)),flush=True)
+          PY
