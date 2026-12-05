@@ -28,8 +28,8 @@ def probe(url):
         ok=isinstance(d,dict) and d.get("success") is True
         return ok,round((time.monotonic()-start)*1000,1)
     except Exception:return False,None
-def du(path):
-    rc,s=cmd(["du","-sm",str(path)],90)
+def du(path,timeout=45):
+    rc,s=cmd(["nice","-n","15","du","-smx",str(path)],timeout)
     if rc:return None
     return int(s.split()[0])
 before=cpu();time.sleep(10);after=cpu()
@@ -57,9 +57,10 @@ if result["collector_active"]:
     rc,v=cmd(["systemctl","show","btc-market-data.service","-p","MemoryCurrent","--value"])
     if rc==0 and v.isdigit():result["collector_memory_current_mib"]=round(int(v)/2**20,1)
 if role=="source":
-    result["trading_root_mib"]=du(root)
-    if result["trading_root_mib"] is None:raise SystemExit("source_size_unavailable")
-    result["shared_state_mib"]=du(root/"shared")
+    # Inventory and runtime health first. An overloaded source may take
+    # minutes to walk old releases; an incomplete size is explicit, not fatal.
+    result["trading_root_mib"]=None
+    result["shared_state_mib"]=None
     rc,s=userctl("list-units","--type=service","--state=running","--no-legend","--plain","delta-algo-demo*")
     names=[l.split()[0] for l in s.splitlines() if l.split()]
     result["running_trading_units"]=names
@@ -82,7 +83,34 @@ if role=="source":
         result["order_writers"]=[x["id"] for x in lanes if x.get("order_writes")]
     except Exception:result["strategy_count"]=None
     result["persistent_user_systemd"]=cmd(["loginctl","show-user",str(os.getuid()),"-p","Linger","--value"])[1]=="yes"
+    result["shared_state_mib"]=du(root/"shared",45)
+    result["trading_root_mib"]=du(root,75)
+    result["filesystem_used_mib"]=round(shutil.disk_usage(root).used/2**20,1)
+    result["size_verified"]=result["trading_root_mib"] is not None
 else:
+    # Check known system and user unit names and installation locations even
+    # when the canonical collector unit is inactive. Do not restart anything.
+    collector_units={}
+    for scope in ([],["--user"]):
+        rc,listing=cmd(["systemctl",*scope,"list-unit-files","--no-legend","--plain","*collector*","*market*data*","btc-market-*"])
+        for line in listing.splitlines():
+            parts=line.split()
+            if not parts or not parts[0].endswith((".service",".timer")):continue
+            name=parts[0]
+            rc,info=cmd(["systemctl",*scope,"show",name,"-p","LoadState","-p","ActiveState","-p","UnitFileState"])
+            if rc==0:collector_units[("user:" if scope else "system:")+name]=dict(x.split("=",1) for x in info.splitlines() if "=" in x)
+    result["collector_units"]=collector_units
+    result["collector_installation_exists"]=Path("/opt/btc-market-data-collector").is_dir()
+    result["collector_data_dir_exists"]=status.parent.is_dir()
+    result["collector_status_file_exists"]=status.is_file()
+    result["collector_status_file_age_s"]=round(time.time()-status.stat().st_mtime,2) if status.is_file() else None
+    result["collector_active"]=any(k.endswith(".service") and ("collector" in k or "market-data" in k) and v.get("ActiveState")=="active" for k,v in collector_units.items()) or result["collector_active"]
+    if result["collector_heartbeat_age_s"] is None and status.is_file():
+        rc,raw=cmd(["sudo","-n","cat",str(status)])
+        try:
+            stamp=json.loads(raw).get("timestamp_ns")
+            if isinstance(stamp,int):result["collector_heartbeat_age_s"]=round(time.time()-stamp/1e9,2)
+        except (ValueError,TypeError):pass
     result["target_user_systemd_access"]=userctl("show-environment")[0]==0
     result["target_venv_supported"]=cmd(["python3","-m","venv","--help"])[0]==0
     result["target_rsync_available"]=bool(shutil.which("rsync"))
