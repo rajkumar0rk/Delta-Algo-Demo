@@ -209,7 +209,7 @@ class FastLane:
         self.after=0.;self.checked=None;self.ready=False;self.size=0;self.pending=False
         self.last_eval=0.;self.last_submit_ms=None;self.last_signal_ms=None
         self.sync()
-        if self.size or self.pending or lane.blocked:self.budget.restore(self.asset)
+        if self.size or self.pending:self.budget.restore(self.asset)
     def sync(self):
         self.size=(self.lane.get("active") or {}).get("size",0)
         self.pending=bool(self.lane.pending())
@@ -220,7 +220,9 @@ class FastLane:
         l=self.lane;a=self.asset;now=time.time();self.last_eval=now
         h=self.signals.snapshot(a,now);live=h.get("latest_live")
         raw=raw_action(a,h,self.size)
-        if l.blocked:
+        if l.blocked and not (l.blocked=="flat_without_reconciled_exit" and self.size and not self.pending):
+            if not self.size and not self.pending and l.blocked in ("liquidation_verified","external_close_verified","exchange_forced_exit_verified","protective_stop_unverified"):
+                self.budget.release(a,now)
             self.status("halted",raw,live);return
         if self.stop.is_set():return
         r=self.account.get(now,self.after)
@@ -231,11 +233,14 @@ class FastLane:
             self.ready=False;self.checked=started
             # Reconcile actual order and stop ownership only once per fresh read.
             self.trace.state(a,"reconciling_account")
-            try:self.ready=l.reconcile(p,orders,time.time())
+            try:
+                if l.blocked=="flat_without_reconciled_exit" and p["size"]!=0:
+                    self.status("halted",raw,live);return
+                self.ready=l.reconcile(p,orders,time.time())
             finally:
                 self.sync()
                 if not self.ready:self.after=time.time()
-            if not self.pending and not self.size and not l.blocked and not p["size"] and not orders:
+            if not self.pending and not self.size and not p["size"] and not orders:
                 self.budget.release(a,time.time())
             if not self.ready:
                 self.status("halted" if l.blocked else "pending_reconciliation",raw,live);return
@@ -300,6 +305,7 @@ class FastLane:
             wallet_ready=self.budget.ready(now),last_evaluation_at=self.last_eval,
             last_signal_age_ms=self.last_signal_ms,last_submit_ms=self.last_submit_ms,
             account_read_error=getattr(self.account,"error",None),wallet_read_error=self.budget.cache.error,
+            risk_warning=getattr(self.lane,"risk_warning",None),
             **(self.signals.metrics(self.asset,now) if hasattr(self.signals,"metrics") else {}))
 
 def lane_worker(lane_factory,read_factory,asset,budget,signals,quotes,trace,stop,reports):

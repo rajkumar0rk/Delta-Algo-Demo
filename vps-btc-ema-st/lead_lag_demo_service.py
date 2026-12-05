@@ -11,6 +11,7 @@ from preliq import estimate_liquidation,pre_liq_stop,reported_liquidation,stop_c
 from public_market import _timestamp
 from lead_lag_demo_fast import ReadCache,WalletBudget,Trace,wallet_available,lane_worker,SIGNAL_INTERVAL,ConcurrentAccountReader,raw_action
 from lead_lag_shared_signal import SharedSignals
+from lead_lag_exit_recovery import actual_liquidation,flat_exit_evidence,save_exit
 
 WS="wss://socket-ind-pub.testnet.deltaex.org"
 
@@ -96,7 +97,7 @@ class Lane:
         self.j.db.execute("CREATE TABLE IF NOT EXISTS lane_state(k TEXT PRIMARY KEY,v TEXT)")
         self.j.db.commit()
         self.status="starting";self.error=None;self.last_check=0;self.next_check=0
-        self.blocked=self.get("halted")
+        self.blocked=self.get("halted");self.risk_warning=None;self.risk_checked=0.;self.risk_liq=None;self.risk_entry_cid=None;self.recovery_checked=0.
     def get(self,k):
         r=self.j.db.execute("SELECT v FROM lane_state WHERE k=?",(k,)).fetchone()
         return json.loads(r[0]) if r else None
@@ -124,6 +125,29 @@ class Lane:
         with self.j.db:
             self.put("active",active)
             self.j.db.execute("UPDATE intents SET status='reconciled' WHERE cid=?",(cid,))
+    def recover_flat(self,active,orders,now):
+        if orders:
+            if len(orders)==1 and active.get("stop_id") and owned_stop(orders[0],active,self.pid):
+                if position(self.api,self.pid)["size"]==0:self.api.cancel_order(self.pid,int(orders[0]["id"]))
+            else:self.halt("foreign_order_after_external_exit")
+            return False
+        if now-self.recovery_checked<5:return False
+        self.recovery_checked=now
+        try:
+            proof=flat_exit_evidence(self.api,self.pid,active,self.j.db)
+            if position(self.api,self.pid)["size"] or active_orders(self.api,self.pid):raise SafetyError("flat_exit_changed")
+        except Exception as exc:
+            self.risk_warning="exit_evidence_"+type(exc).__name__
+            return False
+        reason=proof["reason"]
+        blocked=None if reason=="native_stop_verified" else reason
+        with self.j.db:
+            save_exit(self.j.db,proof)
+            self.put("active",None);self.put("halted",blocked)
+            self.put("last_exit_reason",reason)
+        self.blocked=blocked;self.error=blocked;self.risk_warning=None
+        self.status="halted" if blocked else "reconciled"
+        return False
     def reconcile(self,p,orders,now):
         active=self.get("active");row=self.pending()
         size=p["size"]
@@ -170,11 +194,18 @@ class Lane:
                     self.halt("foreign_order_after_close");return False
                 self.api.cancel_order(self.pid,int(o["id"]))
                 return False
-            self.finish(cid,None);return False
+            halt_reason=self.get("halt_after_close")
+            if halt_reason:
+                with self.j.db:
+                    self.put("active",None)
+                    self.put("halt_after_close",None)
+                    self.put("halted",halt_reason)
+                    self.j.db.execute("UPDATE intents SET status='reconciled' WHERE cid=?",(cid,))
+                self.blocked=halt_reason;self.error=halt_reason;self.status="halted"
+            else:self.finish(cid,None)
+            return False
         if active:
-            if size==0:
-                # Native stop may have executed; don't infer fill from flat alone.
-                self.halt("flat_without_reconciled_exit");return False
+            if size==0:return self.recover_flat(active,orders,now)
             if size!=active["size"]:
                 self.halt("owned_position_size_changed");return False
             if active.get("emergency") and not orders:
@@ -186,11 +217,27 @@ class Lane:
                 else:self.halt("unowned_or_changed_stop")
                 return False
             side="buy" if size>0 else "sell"
-            liq=reported_liquidation(p,side,active["entry"])
-            desired=pre_liq_stop(side,liq,1 if self.asset=="BTC" else .2,self.tick)
-            old=float(orders[0]["stop_price"])
-            if (size>0 and old<desired) or (size<0 and old>desired):
-                # No ambiguous stop edit: keep verified original and reduce exposure.
+            if self.risk_entry_cid!=active["entry_cid"]:
+                self.risk_entry_cid=active["entry_cid"];self.risk_checked=0.;self.risk_liq=None
+            if now-self.risk_checked>=5:
+                self.risk_checked=now
+                try:
+                    self.risk_liq=actual_liquidation(self.api,p,self.pid,active["entry"],side)
+                    self.risk_warning=None
+                except Exception:
+                    self.risk_liq=None;self.risk_warning="liquidation_price_unverified"
+            try:
+                if self.risk_liq is None:raise ValueError("liquidation_price_unverified")
+                desired=pre_liq_stop(side,self.risk_liq,1 if self.asset=="BTC" else .2,self.tick)
+                old=float(orders[0]["stop_price"])
+                safe=math.isfinite(old) and old>0 and ((size>0 and old>=desired) or (size<0 and old<=desired))
+            except (ValueError,TypeError,KeyError,OverflowError):safe=False
+            if not safe:
+                # A supplemental position endpoint can lag. Only the live
+                # position confirms current size before reduce-only action.
+                fresh=position(self.api,self.pid)
+                if fresh["size"]!=size:return False
+                with self.j.db:self.put("halt_after_close","protective_stop_unverified")
                 self.submit("CLOSE_LONG" if size>0 else "CLOSE_SHORT",size)
                 return False
         elif size or orders:
@@ -301,7 +348,7 @@ def main():
         while not stop.is_set():
             report={"at":time.time(),"mode":"demo","order_writing_enabled":True,"account":"Subaccount 1",
                 "signal_source":"binance_delta_production_l1","demo_quote_role":"execution_safety_only",
-                "signal_revision":4,"streaming_execution":True,"shared_signal_stream":True,"signal_receiver_alive":signal_thread.is_alive(),"signal_interval_ms":50,
+                "signal_revision":5,"streaming_execution":True,"shared_signal_stream":True,"signal_receiver_alive":signal_thread.is_alive(),"signal_interval_ms":50,
                 "account_read_interval_ms":750,"decision_audit_dropped":trace.dropped,
                 "delta_signal_transport":signals.delta_endpoint,"lanes":{}}
             for a,t in workers.items():
