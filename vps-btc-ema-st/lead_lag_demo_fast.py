@@ -10,6 +10,7 @@ from paper_execution_ledger import Quote
 from public_market import _timestamp
 from lead_lag_demo_orders import SPECS,LOTS,LEVERAGE,CAPITAL_PER_LANE,decision,SafetyError
 from preliq import estimate_liquidation,pre_liq_stop,stop_crossed
+from lead_lag_demo_protection import demo_provisional_stop
 from lead_lag_failure_log import error_detail,scalar
 
 SIGNAL_INTERVAL=.05
@@ -282,10 +283,10 @@ class FastLane:
             price=q["ask"] if raw=="OPEN_LONG" else q["bid"]
             notional=price*SPECS[a][2]*LOTS
             side="buy" if raw=="OPEN_LONG" else "sell"
-            liq=estimate_liquidation(price,side,LEVERAGE,float(l.product["maintenance_margin"]))
-            stop_price=pre_liq_stop(side,liq,1 if a=="BTC" else .2,l.tick)
+            stop_price,protection=demo_provisional_stop(a,price,m[0],side,LEVERAGE,float(l.product["maintenance_margin"]),l.tick)
             if stop_crossed(side,m[0],stop_price):
-                self.status("preliq_stop_already_crossed",raw,live,mark_price=m[0],estimated_liquidation=liq,provisional_stop=stop_price);return
+                self.status("preliq_stop_already_crossed",raw,live,**protection);return
+            if hasattr(l,"event"):l.event("provisional_protection","conservative_estimate",critical=True,**protection)
             reason=self.budget.reserve(a,notional/LEVERAGE+notional*.002,now)
             if reason:self.status(reason,raw,live,required_margin=notional/LEVERAGE+notional*.002);return
             extra=dict(bracket_stop_loss_price=str(stop_price),bracket_stop_trigger_method="mark_price")

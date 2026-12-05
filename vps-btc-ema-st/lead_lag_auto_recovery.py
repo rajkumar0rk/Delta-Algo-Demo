@@ -34,6 +34,21 @@ def reviewed_legacy_exit(asset,db,halt,last_failure):
     row=db.execute("SELECT action,status,created FROM intents ORDER BY created DESC LIMIT 1").fetchone()
     return bool(row and row[0]=="CLOSE_LONG" and row[1]=="reconciled" and LEGACY_CLOSE_START<=row[2]<LEGACY_CLOSE_END)
 
+# Explicitly scoped migration of the two authenticated, already-flat emergency
+# exits caused by the old estimator. A new unsafe-stop event is NOT eligible.
+REVIEWED_STOP_DEFECTS={
+    "BTC":dict(at=1796467907.471376,close_from=1796467908.,close_to=1796467909.,action="CLOSE_SHORT",side="sell",entry_price=43968.,actual_liquidation_price=48254.88,exchange_stop=48378.1),
+    "ETH":dict(at=1796468306.7753446,close_from=1796468307.,close_to=1796468308.,action="CLOSE_LONG",side="buy",entry_price=1398.95,actual_liquidation_price=1266.04975,exchange_stop=1263.3),
+}
+
+def reviewed_stop_defect(asset,db,halt,last_failure):
+    expected=REVIEWED_STOP_DEFECTS.get(asset)
+    if not expected or halt!="protective_stop_unverified" or not isinstance(last_failure,dict) or last_failure.get("reason")!="native_stop_outside_required_buffer":return False
+    for key in ("at","side","entry_price","actual_liquidation_price","exchange_stop"):
+        if last_failure.get(key)!=expected[key]:return False
+    row=db.execute("SELECT action,status,created FROM intents ORDER BY created DESC LIMIT 1").fetchone()
+    return bool(row and row[0]==expected["action"] and row[1]=="reconciled" and expected["close_from"]<=row[2]<expected["close_to"])
+
 def closed_pair_evidence(api,pid,db,asset,cache_path):
     if api.conf.base_url!=DEMO:raise SafetyError("demo_only")
     rows=db.execute("SELECT cid,action,payload,status,created FROM intents ORDER BY created DESC LIMIT 2").fetchall()

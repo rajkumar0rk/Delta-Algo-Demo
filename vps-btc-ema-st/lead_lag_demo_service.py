@@ -8,12 +8,13 @@ from pathlib import Path
 import websocket
 from lead_lag_demo_orders import *
 from preliq import estimate_liquidation,pre_liq_stop,reported_liquidation,stop_crossed
+from lead_lag_demo_protection import demo_provisional_stop
 from public_market import _timestamp
 from lead_lag_demo_fast import ReadCache,WalletBudget,Trace,wallet_available,lane_worker,SIGNAL_INTERVAL,ConcurrentAccountReader,raw_action
 from lead_lag_shared_signal import SharedSignals
 from lead_lag_exit_recovery import actual_liquidation,flat_exit_evidence,save_exit
 from lead_lag_failure_log import FailureLog,LoggedDemoSession,error_detail,position_fields,order_fields,scalar
-from lead_lag_auto_recovery import (COOLDOWN_S,PROBE_INTERVAL_S,REQUIRED_PROBES,REPEAT_WINDOW_S,transient_lookup,transient_risk,reviewed_legacy_exit,closed_pair_evidence,save_recovery)
+from lead_lag_auto_recovery import (COOLDOWN_S,PROBE_INTERVAL_S,REQUIRED_PROBES,REPEAT_WINDOW_S,transient_lookup,transient_risk,reviewed_legacy_exit,reviewed_stop_defect,closed_pair_evidence,save_recovery)
 from delta import DeltaReadUnavailable,DeltaOrderNotFound
 
 WS="wss://socket-ind-pub.testnet.deltaex.org"
@@ -103,6 +104,9 @@ class Lane:
         self.failure_log=failure_log;self.last_failure=self.get("last_failure");self.risk_context={};self.blocked=self.get("halted");self.risk_warning=None;self.risk_checked=0.;self.risk_liq=None;self.risk_entry_cid=None;self.recovery_checked=0.;self.recovery_reason=None;self.auto_probe_at=0.;self.auto_probe_count=0;self.last_verified_risk_at=0.;self.error=self.blocked
         if reviewed_legacy_exit(self.asset,self.j.db,self.blocked,self.last_failure) and not self.get("auto_recovery"):
             with self.j.db:self.put("auto_recovery",dict(reason="reviewed_legacy_emergency_exit",eligible_at=time.time()+COOLDOWN_S))
+        if reviewed_stop_defect(self.asset,self.j.db,self.blocked,self.last_failure) and not self.get("auto_recovery"):
+            with self.j.db:self.put("auto_recovery",dict(reason="reviewed_stop_estimator_defect_v9",eligible_at=time.time()+COOLDOWN_S))
+            self.event("recovery_started","reviewed_stop_estimator_defect_v9",critical=True,cooldown_s=COOLDOWN_S)
     def get(self,k):
         r=self.j.db.execute("SELECT v FROM lane_state WHERE k=?",(k,)).fetchone()
         return json.loads(r[0]) if r else None
@@ -313,6 +317,8 @@ class Lane:
             except (ValueError,TypeError,KeyError,OverflowError) as exc:
                 safe=False;failure_reason="liquidation_evidence_unavailable" if self.risk_liq is None else "stop_calculation_failed"
                 self.risk_context["calculation_error"]=error_detail(exc)
+            if safe and now==self.risk_checked:
+                self.event("protection_verified","actual_liquidation_buffer",critical=True,entry_price=active["entry"],actual_liquidation_price=self.risk_liq,required_stop=desired,exchange_stop=scalar(old),side=side,contracts=size)
             if not safe:
                 recoverable=failure_reason=="liquidation_evidence_unavailable" and transient_risk(self.risk_context)
                 context=dict(at=time.time(),recoverable=recoverable,reason=failure_reason,side=side,contracts=size,entry_price=active["entry"],actual_liquidation_price=self.risk_liq,required_stop=desired,exchange_stop=scalar(old),provisional_stop=scalar(active.get("stop_price")),buffer=1 if self.asset=="BTC" else .2,tick=self.tick,leverage=LEVERAGE,maintenance_margin_pct=scalar(self.product.get("maintenance_margin")),native_order=order_fields(orders[0]),liquidation_evidence=self.risk_context)
@@ -355,8 +361,8 @@ class Lane:
         if not math.isfinite(avail) or avail<notional/LEVERAGE+notional*.002:
             self.status="insufficient_available_margin";return
         side="buy" if action=="OPEN_LONG" else "sell"
-        liq=estimate_liquidation(price,side,LEVERAGE,float(self.product["maintenance_margin"]))
-        stop=pre_liq_stop(side,liq,1 if self.asset=="BTC" else .2,self.tick)
+        stop,protection=demo_provisional_stop(self.asset,price,mark[0],side,LEVERAGE,float(self.product["maintenance_margin"]),self.tick)
+        self.event("provisional_protection","conservative_estimate",critical=True,**protection)
         q2,m2=quotes.snapshot(self.asset);now=time.time()
         if not q2 or not m2 or not 0<=now-m2[1]<=2 or decision(self.asset,health,q2,0,now)!=action:return
         if stop_crossed(side,m2[0],stop):return
@@ -418,7 +424,7 @@ def main():
     signal.signal(signal.SIGTERM,lambda *_:stop.set())
     signal.signal(signal.SIGINT,lambda *_:stop.set())
     failure_thread=threading.Thread(target=failure_log.run,args=(stop,),daemon=True);failure_thread.start()
-    failure_log.record("SHARED","startup","failure_logging_ready",critical=True,revision=8,rotation_bytes=524288,retained_files_per_lane=3)
+    failure_log.record("SHARED","startup","failure_logging_ready",critical=True,revision=9,rotation_bytes=524288,retained_files_per_lane=3)
     trace=Trace(state/"decision-audit.jsonl")
     trace_thread=threading.Thread(target=trace.run,args=(stop,),daemon=True);trace_thread.start()
     quotes=Quotes();threading.Thread(target=quotes.run,daemon=True).start()
@@ -441,7 +447,7 @@ def main():
         while not stop.is_set():
             report={"at":time.time(),"mode":"demo","order_writing_enabled":True,"account":"Subaccount 1",
                 "signal_source":"binance_delta_production_l1","demo_quote_role":"execution_safety_only",
-                "signal_revision":8,"streaming_execution":True,"shared_signal_stream":True,"signal_receiver_alive":signal_thread.is_alive(),"signal_interval_ms":50,
+                "signal_revision":9,"streaming_execution":True,"shared_signal_stream":True,"signal_receiver_alive":signal_thread.is_alive(),"signal_interval_ms":50,
                 "account_read_interval_ms":750,"decision_audit_dropped":trace.dropped,"failure_log_dropped":failure_log.dropped,"failure_log_suppressed":failure_log.suppressed,"failure_log_alive":failure_thread.is_alive(),
                 "delta_signal_transport":signals.delta_endpoint,"lanes":{}}
             for a,t in workers.items():
