@@ -62,28 +62,46 @@ jobs:
                       if r.get("at",0)>=time.time()-600:rows.append(r)
                   except ValueError:pass
           out("DECISION_AUDIT",dict(exists=p.exists(),recent_count=len(rows),reasons=[dict(asset=a,kind=k,action=c,reason=r,count=n) for (a,k,c,r),n in collections.Counter((x.get("asset"),x.get("kind"),x.get("action"),x.get("reason")) for x in rows).most_common(30)],recent=rows[-15:]))
-          # Direct authenticated GET samples; no order writes, no account IDs or response bodies.
+          # Inspect authenticated position and native-stop ownership evidence.
           import subprocess,math
           unit="delta-algo-demo-lead-lag-subaccount1.service"
-          work=subprocess.check_output(["systemctl","--user","show",unit,"-p","WorkingDirectory","--value"],text=True).strip()
-          sys.path.insert(0,work)
-          from lead_lag_demo_orders import private_credentials,verify_account,product_spec
-          from lead_lag_demo_fast import wallet_available
+          work=Path(subprocess.check_output(["systemctl","--user","show",unit,"-p","WorkingDirectory","--value"],text=True).strip())
+          sys.path[:0]=[str(work),str(work/".lead-lag-deps")]
+          from lead_lag_demo_orders import private_credentials,verify_account,product_spec,DemoSession
+          from preliq import reported_liquidation,pre_liq_stop
+          class ReadOnly(DemoSession):
+              def request(self,method,url,*args,**kwargs):
+                  if method!="GET":raise RuntimeError("read_only")
+                  return super().request(method,url,*args,**kwargs)
           c,uid=private_credentials(root/"shared/lane-env/multi_btc_a.env")
           d,uid2=private_credentials(root/"shared/lane-env/multi_btc_b.env")
+          for api in (c,d):api.session.close();api.session=ReadOnly()
           try:
               assert str(d.account_identity()["user_id"])==uid2
               verify_account(c,uid,json.loads((state/"ownership.json").read_text())["main_uid"],uid2)
-              out("READ_TEST_IDENTITY",True)
-              for name,fn in (("wallet",lambda:wallet_available(c)),("positions",c.account_positions),("orders",c.account_open_orders)):
-                  start=time.monotonic()
-                  try:
-                      v=fn()
-                      out("READ_TEST",dict(kind=name,elapsed_ms=round((time.monotonic()-start)*1000),ok=True,available_usd=v if name=="wallet" else None,count=len(v) if isinstance(v,list) else None))
-                  except Exception as exc:
-                      out("READ_TEST",dict(kind=name,elapsed_ms=round((time.monotonic()-start)*1000),ok=False,error=type(exc).__name__,reason=str(exc) if str(exc) in ("wallet_schema","wallet_balance_invalid","HTTP_429","HTTP_502","DEMO_READ_TIMEOUT_OR_NETWORK") else None))
-              w=c.wallet()
-              out("WALLET_SHAPE",dict(result_type=type(w.get("result")).__name__,usd_rows=sum(r.get("asset_symbol")=="USD" for r in w.get("result",[])),available_field_present=any("available_balance" in r for r in w.get("result",[]) if r.get("asset_symbol")=="USD")))
+              for asset in ("BTC","ETH"):
+                  p=product_spec(c,asset);pid=int(p["id"])
+                  with sqlite3.connect((state/(asset+".sqlite3")).as_uri()+"?mode=ro",uri=True,timeout=5) as db:
+                      local=dict((k,json.loads(v)) for k,v in db.execute("SELECT k,v FROM lane_state"))
+                  active=local.get("active") or {}
+                  pos=c.position(pid)
+                  if isinstance(pos,list):pos=pos[0] if pos else {"size":0}
+                  orders=c.open_orders(pid)
+                  out("POSITION_DIAG",dict(asset=asset,size=pos.get("size"),entry_price=pos.get("entry_price"),liquidation_price=pos.get("liquidation_price"),liquidation_field_present="liquidation_price" in pos,available_fields=sorted(pos.keys()),local_size=active.get("size"),local_entry=active.get("entry"),local_stop_price=active.get("stop_price"),halted=local.get("halted"),open_order_count=len(orders),owned_stop_visible=any(str(o.get("id"))==str(active.get("stop_id")) for o in orders)))
+                  if float(pos["size"]):
+                      try:
+                          side="buy" if float(pos["size"])>0 else "sell"
+                          liq=reported_liquidation(pos,side,active["entry"])
+                          out("LIQ_CHECK",dict(asset=asset,valid=True,stop=pre_liq_stop(side,liq,1 if asset=="BTC" else .2,float(p["tick_size"]))))
+                      except ValueError as e:out("LIQ_CHECK",dict(asset=asset,valid=False,reason=str(e)))
+                  stop=active.get("stop_id")
+                  if stop:
+                      try:
+                          o=c.request("GET","/v2/orders/"+str(stop),auth=True)
+                          out("NATIVE_STOP_DIAG",dict(asset=asset,identity_matches=str(o.get("id"))==str(stop),product_matches=int(o.get("product_id",0))==pid,side=o.get("side"),size=o.get("size"),unfilled_size=o.get("unfilled_size"),state=o.get("state"),reduce_only=o.get("reduce_only"),stop_order_type=o.get("stop_order_type"),stop_trigger_method=o.get("stop_trigger_method"),stop_price=o.get("stop_price")))
+                      except Exception as e:out("NATIVE_STOP_DIAG",dict(asset=asset,error=type(e).__name__))
+                  for f in a["lanes"][asset].get("fills",[]):
+                      out("FILL_DETAIL",dict(asset=asset,**{k:f.get(k) for k in ("created_at","size","price","side","commission","liquidation_charge","fill_type","attribution")}))
           finally:c.session.close();d.session.close()
           PY
           REMOTE
