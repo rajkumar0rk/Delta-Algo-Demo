@@ -12,6 +12,7 @@ from public_market import _timestamp
 from lead_lag_demo_fast import ReadCache,WalletBudget,Trace,wallet_available,lane_worker,SIGNAL_INTERVAL,ConcurrentAccountReader,raw_action
 from lead_lag_shared_signal import SharedSignals
 from lead_lag_exit_recovery import actual_liquidation,flat_exit_evidence,save_exit
+from lead_lag_failure_log import FailureLog,LoggedDemoSession,error_detail,position_fields,order_fields,scalar
 
 WS="wss://socket-ind-pub.testnet.deltaex.org"
 
@@ -91,27 +92,40 @@ def get_order(api,cid,pid,payload):
     return o,int(payload["size"])-unfilled
 
 class Lane:
-    def __init__(self,api,uid,asset,root,product):
+    def __init__(self,api,uid,asset,root,product,failure_log=None):
         self.api=api;self.asset=asset;self.root=root;self.product=product;self.pid=int(product["id"]);self.tick=float(product["tick_size"])
         self.j=IntentJournal(root/(asset+".sqlite3"),uid,self.pid)
         self.j.db.execute("CREATE TABLE IF NOT EXISTS lane_state(k TEXT PRIMARY KEY,v TEXT)")
         self.j.db.commit()
         self.status="starting";self.error=None;self.last_check=0;self.next_check=0
-        self.blocked=self.get("halted");self.risk_warning=None;self.risk_checked=0.;self.risk_liq=None;self.risk_entry_cid=None;self.recovery_checked=0.
+        self.failure_log=failure_log;self.last_failure=self.get("last_failure");self.risk_context={};self.blocked=self.get("halted");self.risk_warning=None;self.risk_checked=0.;self.risk_liq=None;self.risk_entry_cid=None;self.recovery_checked=0.
     def get(self,k):
         r=self.j.db.execute("SELECT v FROM lane_state WHERE k=?",(k,)).fetchone()
         return json.loads(r[0]) if r else None
     def put(self,k,v):
         self.j.db.execute("INSERT OR REPLACE INTO lane_state VALUES(?,?)",(k,json.dumps(v,allow_nan=False)))
-    def halt(self,reason):
+    def event(self,event,reason,critical=False,**fields):
+        if self.failure_log:self.failure_log.record(self.asset,event,reason,critical=critical,**fields)
+    def halt(self,reason,**fields):
+        self.last_failure=dict(at=time.time(),reason=reason,**fields)
+        self.event("safety_halt",reason,critical=True,**fields)
         self.blocked=reason
-        with self.j.db:self.put("halted",reason)
+        with self.j.db:self.put("halted",reason);self.put("last_failure",self.last_failure)
         self.status="halted";self.error=reason
     def pending(self):
         rows=self.j.db.execute("SELECT cid,action,payload,created FROM intents WHERE status!='reconciled'").fetchall()
         if len(rows)>1:raise SafetyError("multiple_unresolved_intents")
         return rows[0] if rows else None
     def submit(self,action,size,extra=None):
+        started=time.monotonic()
+        self.event("order_submit",action,critical=True,contracts=abs(size) if size else LOTS,reduce_only=action.startswith("CLOSE"),order_type="market_order",requested_stop=scalar((extra or {}).get("bracket_stop_loss_price")))
+        try:
+            cid,result=self._submit(action,size,extra)
+            self.event("order_response",action,critical=True,latency_ms=round((time.monotonic()-started)*1000,3),response=order_fields(result))
+            return cid,result
+        except Exception as exc:
+            self.event("order_failure",action,critical=True,latency_ms=round((time.monotonic()-started)*1000,3),**error_detail(exc));raise
+    def _submit(self,action,size,extra=None):
         if self.pending():raise SafetyError("unresolved_intent")
         if self.api.conf.base_url!=DEMO:raise SafetyError("demo_only")
         if action.startswith("OPEN"):
@@ -138,6 +152,7 @@ class Lane:
             if position(self.api,self.pid)["size"] or active_orders(self.api,self.pid):raise SafetyError("flat_exit_changed")
         except Exception as exc:
             self.risk_warning="exit_evidence_"+type(exc).__name__
+            self.event("reconciliation_failure","flat_exit_evidence",**error_detail(exc),local_contracts=active["size"],entry_price=active["entry"],exchange_contracts=0)
             return False
         reason=proof["reason"]
         blocked=None if reason=="native_stop_verified" else reason
@@ -145,6 +160,7 @@ class Lane:
             save_exit(self.j.db,proof)
             self.put("active",None);self.put("halted",blocked)
             self.put("last_exit_reason",reason)
+        self.event("exit_reconciled",reason,critical=True,contracts=proof["closed_size"],fill_count=len(proof["fills"]))
         self.blocked=blocked;self.error=blocked;self.risk_warning=None
         self.status="halted" if blocked else "reconciled"
         return False
@@ -154,8 +170,9 @@ class Lane:
         if row:
             cid,action,raw,created=row;payload=json.loads(raw)
             try:result=get_order(self.api,cid,self.pid,payload)
-            except Exception:
-                if now-created>30:self.halt("unresolved_exchange_order")
+            except Exception as exc:
+                self.event("reconciliation_failure","order_lookup_failed",action=action,intent_age_s=round(now-created,3),**error_detail(exc))
+                if now-created>30:self.halt("unresolved_exchange_order",action=action,**error_detail(exc))
                 return False
             if result is None:
                 if now-created>30:self.halt("unresolved_exchange_order")
@@ -164,7 +181,7 @@ class Lane:
             if action.startswith("OPEN"):
                 sign=1 if payload["side"]=="buy" else -1
                 if size!=sign*filled:
-                    if now-created>30:self.halt("entry_fill_position_mismatch")
+                    if now-created>30:self.halt("entry_fill_position_mismatch",exchange_contracts=size,expected_contracts=sign*filled,filled=filled)
                     return False
                 if not size:
                     if orders:self.halt("unexpected_order_after_unfilled_entry");return False
@@ -178,22 +195,23 @@ class Lane:
                 stop=orders[0]
                 candidate=dict(size=size,entry=float(p["entry_price"]),stop_id=int(stop["id"]),entry_cid=cid,stop_price=float(payload["bracket_stop_loss_price"]))
                 if not owned_stop(stop,candidate,self.pid) or abs(float(stop["stop_price"])-candidate["stop_price"])>self.tick/2:
-                    self.halt("unverified_native_bracket");return False
-                self.finish(cid,candidate);return False
+                    self.halt("unverified_native_bracket",exchange_stop=order_fields(stop),requested_stop=candidate["stop_price"],exchange_position=position_fields(p));return False
+                self.event("entry_reconciled",action,critical=True,filled=filled,entry_price=candidate["entry"],exchange_stop=order_fields(stop));self.finish(cid,candidate);return False
             if not active or payload["size"]!=abs(active["size"]):
                 self.halt("close_journal_mismatch");return False
             expected=active["size"]-((1 if active["size"]>0 else -1)*filled)
             if size!=expected:
-                if now-created>30:self.halt("exit_fill_position_mismatch")
+                if now-created>30:self.halt("exit_fill_position_mismatch",exchange_contracts=size,expected_contracts=expected,filled=filled)
                 return False
             if size:
-                self.halt("partial_or_unfilled_close");return False
+                self.halt("partial_or_unfilled_close",exchange_contracts=size,filled=filled,requested_contracts=payload["size"]);return False
             # Retain native stop until confirmed flat. Cancel only known owned stop.
             for o in orders:
                 if active.get("stop_id") is None or not owned_stop(o,active,self.pid):
                     self.halt("foreign_order_after_close");return False
                 self.api.cancel_order(self.pid,int(o["id"]))
                 return False
+            self.event("close_reconciled",action,critical=True,filled=filled,exchange_contracts=size,exchange_order=order_fields(o))
             halt_reason=self.get("halt_after_close")
             if halt_reason:
                 with self.j.db:
@@ -201,13 +219,14 @@ class Lane:
                     self.put("halt_after_close",None)
                     self.put("halted",halt_reason)
                     self.j.db.execute("UPDATE intents SET status='reconciled' WHERE cid=?",(cid,))
+                self.event("safety_halt",halt_reason,critical=True,context=self.last_failure)
                 self.blocked=halt_reason;self.error=halt_reason;self.status="halted"
             else:self.finish(cid,None)
             return False
         if active:
             if size==0:return self.recover_flat(active,orders,now)
             if size!=active["size"]:
-                self.halt("owned_position_size_changed");return False
+                self.halt("owned_position_size_changed",expected_contracts=active["size"],exchange_contracts=size);return False
             if active.get("emergency") and not orders:
                 self.submit("CLOSE_LONG" if size>0 else "CLOSE_SHORT",size)
                 return False
@@ -218,30 +237,42 @@ class Lane:
                 return False
             side="buy" if size>0 else "sell"
             if self.risk_entry_cid!=active["entry_cid"]:
-                self.risk_entry_cid=active["entry_cid"];self.risk_checked=0.;self.risk_liq=None
+                self.risk_entry_cid=active["entry_cid"];self.risk_checked=0.;self.risk_liq=None;self.risk_context={}
             if now-self.risk_checked>=5:
                 self.risk_checked=now
+                self.risk_context={}
+                began=time.monotonic()
                 try:
-                    self.risk_liq=actual_liquidation(self.api,p,self.pid,active["entry"],side)
+                    self.risk_liq=actual_liquidation(self.api,p,self.pid,active["entry"],side,self.risk_context)
                     self.risk_warning=None
-                except Exception:
+                except Exception as exc:
                     self.risk_liq=None;self.risk_warning="liquidation_price_unverified"
+                    self.risk_context.update(error_detail(exc))
+                self.risk_context["latency_ms"]=round((time.monotonic()-began)*1000,3)
+            desired=None;old=scalar(orders[0].get("stop_price"));failure_reason=None
             try:
                 if self.risk_liq is None:raise ValueError("liquidation_price_unverified")
                 desired=pre_liq_stop(side,self.risk_liq,1 if self.asset=="BTC" else .2,self.tick)
                 old=float(orders[0]["stop_price"])
                 safe=math.isfinite(old) and old>0 and ((size>0 and old>=desired) or (size<0 and old<=desired))
-            except (ValueError,TypeError,KeyError,OverflowError):safe=False
+                if not safe:failure_reason="native_stop_outside_required_buffer" if math.isfinite(old) and old>0 else "native_stop_invalid"
+            except (ValueError,TypeError,KeyError,OverflowError) as exc:
+                safe=False;failure_reason="liquidation_evidence_unavailable" if self.risk_liq is None else "stop_calculation_failed"
+                self.risk_context["calculation_error"]=error_detail(exc)
             if not safe:
+                context=dict(at=time.time(),reason=failure_reason,side=side,contracts=size,entry_price=active["entry"],actual_liquidation_price=self.risk_liq,required_stop=desired,exchange_stop=scalar(old),provisional_stop=scalar(active.get("stop_price")),buffer=1 if self.asset=="BTC" else .2,tick=self.tick,leverage=LEVERAGE,maintenance_margin_pct=scalar(self.product.get("maintenance_margin")),native_order=order_fields(orders[0]),liquidation_evidence=self.risk_context)
+                self.last_failure=context
+                self.event("risk_failure",failure_reason,critical=True,context=context)
                 # A supplemental position endpoint can lag. Only the live
                 # position confirms current size before reduce-only action.
                 fresh=position(self.api,self.pid)
                 if fresh["size"]!=size:return False
-                with self.j.db:self.put("halt_after_close","protective_stop_unverified")
+                with self.j.db:
+                    self.put("last_failure",context);self.put("halt_after_close","protective_stop_unverified")
                 self.submit("CLOSE_LONG" if size>0 else "CLOSE_SHORT",size)
                 return False
         elif size or orders:
-            self.halt("foreign_position_or_orders");return False
+            self.halt("foreign_position_or_orders",exchange_position=position_fields(p),open_order_count=len(orders));return False
         return True
     def step(self,quotes,health,now):
         if self.blocked:return
@@ -287,7 +318,9 @@ def main():
     os.umask(0o077)
     lock=open(state/"runner.lock","a");fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     creds=root/"shared/lane-env"
+    failure_log=FailureLog(state)
     api,uid=private_credentials(creds/"multi_btc_a.env")
+    api.session.close();api.session=LoggedDemoSession(failure_log,"SHARED")
     other,uid2=private_credentials(creds/"multi_btc_b.env")
     if str(other.account_identity()["user_id"])!=uid2:raise SafetyError("other_account_mismatch")
     other.session.close()
@@ -307,8 +340,9 @@ def main():
             if float(api.get_leverage(lane.pid)["leverage"])!=LEVERAGE:raise SafetyError("leverage_not_verified")
         lane.j.db.close()
     api.session.close()
-    def client():
+    def client(asset="SHARED"):
         c,identity=private_credentials(creds/"multi_btc_a.env")
+        c.session.close();c.session=LoggedDemoSession(failure_log,asset)
         try:
             if identity!=uid:raise SafetyError("credential_identity_changed")
             verify_account(c,uid,str(manifest["main_uid"]),uid2)
@@ -316,16 +350,18 @@ def main():
         except Exception:
             c.session.close();raise
     def lane_factory(asset):
-        return Lane(client(),uid,asset,state,products[asset])
+        return Lane(client(asset),uid,asset,state,products[asset],failure_log)
     def read_factory(asset,pid):
-        c=client()
-        try:d=client()
+        c=client(asset)
+        try:d=client(asset)
         except Exception:c.session.close();raise
         reader=ConcurrentAccountReader(c,d,position,active_orders,pid)
         return reader.read,reader
     stop=threading.Event()
     signal.signal(signal.SIGTERM,lambda *_:stop.set())
     signal.signal(signal.SIGINT,lambda *_:stop.set())
+    failure_thread=threading.Thread(target=failure_log.run,args=(stop,),daemon=True);failure_thread.start()
+    failure_log.record("SHARED","startup","failure_logging_ready",critical=True,revision=7,rotation_bytes=524288,retained_files_per_lane=3)
     trace=Trace(state/"decision-audit.jsonl")
     trace_thread=threading.Thread(target=trace.run,args=(stop,),daemon=True);trace_thread.start()
     quotes=Quotes();threading.Thread(target=quotes.run,daemon=True).start()
@@ -348,8 +384,8 @@ def main():
         while not stop.is_set():
             report={"at":time.time(),"mode":"demo","order_writing_enabled":True,"account":"Subaccount 1",
                 "signal_source":"binance_delta_production_l1","demo_quote_role":"execution_safety_only",
-                "signal_revision":6,"streaming_execution":True,"shared_signal_stream":True,"signal_receiver_alive":signal_thread.is_alive(),"signal_interval_ms":50,
-                "account_read_interval_ms":750,"decision_audit_dropped":trace.dropped,
+                "signal_revision":7,"streaming_execution":True,"shared_signal_stream":True,"signal_receiver_alive":signal_thread.is_alive(),"signal_interval_ms":50,
+                "account_read_interval_ms":750,"decision_audit_dropped":trace.dropped,"failure_log_dropped":failure_log.dropped,"failure_log_suppressed":failure_log.suppressed,"failure_log_alive":failure_thread.is_alive(),
                 "delta_signal_transport":signals.delta_endpoint,"lanes":{}}
             for a,t in workers.items():
                 r=dict(reports.get(a,dict(status="starting",error=None,owned_size=None,pending=True,demo_quote_age=None,actual_fills_verified=False)))
@@ -361,6 +397,7 @@ def main():
         for t in workers.values():t.join()
         signal_thread.join(timeout=2)
         trace_thread.join(timeout=2)
+        failure_thread.join(timeout=2)
 
 if __name__=="__main__":
     try:main()

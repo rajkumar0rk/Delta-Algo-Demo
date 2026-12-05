@@ -56,7 +56,7 @@ if installed.is_file():
     h=read_health()
     if (was_active and not 0<=time.time()-h["at"]<10) or h.get("mode")!="demo" or h.get("order_writing_enabled") is not True:
         raise SystemExit("existing_writer_health_unverified")
-    if was_active and h.get("signal_revision")==6 and h.get("streaming_execution") is True and h.get("shared_signal_stream") is True and h.get("signal_receiver_alive") is True:
+    if was_active and h.get("signal_revision")==7 and h.get("streaming_execution") is True and h.get("shared_signal_stream") is True and h.get("signal_receiver_alive") is True and h.get("failure_log_alive") is True:
         print("LIVE_SIGNAL_ALREADY_ACTIVE",flush=True);sys.exit(0)
     if set(h["lanes"])!={"BTC","ETH"} or not local_flat(allow_stale=True):
         raise SystemExit("upgrade_deferred_active_position_or_intent")
@@ -119,7 +119,7 @@ if installed.is_file():
         while time.monotonic()<deadline:
             try:
                 h=read_health()
-                ready=(started<=h["at"]<=time.time()+1 and time.time()-h["at"]<10 and h.get("signal_revision")==6 and h.get("streaming_execution") is True and h.get("shared_signal_stream") is True and h.get("signal_receiver_alive") is True and h.get("mode")=="demo" and h.get("signal_source")=="binance_delta_production_l1" and h.get("demo_quote_role")=="execution_safety_only" and h.get("order_writing_enabled") is True and set(h["lanes"])=={"BTC","ETH"})
+                ready=(started<=h["at"]<=time.time()+1 and time.time()-h["at"]<10 and h.get("signal_revision")==7 and h.get("streaming_execution") is True and h.get("shared_signal_stream") is True and h.get("signal_receiver_alive") is True and h.get("mode")=="demo" and h.get("signal_source")=="binance_delta_production_l1" and h.get("demo_quote_role")=="execution_safety_only" and h.get("order_writing_enabled") is True and h.get("failure_log_alive") is True and set(h["lanes"])=={"BTC","ETH"})
                 if ready and all(l.get("worker_alive") and l.get("owned_size")==0 and not l.get("pending") and l.get("shared_packets",0)>0 and (l.get("status")=="halted" or (l.get("account_snapshot_age_s") is not None and l.get("wallet_ready") and l.get("live_signal_ready"))) for l in h["lanes"].values()) and local_flat() and exchange_flat():
                     print("EXIT_RECOVERY_DEPLOYED",json.dumps(h),flush=True);break
             except (OSError,KeyError,ValueError):pass

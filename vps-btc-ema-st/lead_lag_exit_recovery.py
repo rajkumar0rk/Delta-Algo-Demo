@@ -5,11 +5,18 @@ from lead_lag_fill_audit import fetch_fills
 from preliq import reported_liquidation
 from delta import DeltaOrderNotFound
 from pathlib import Path
+from lead_lag_failure_log import position_fields
 
-def actual_liquidation(api,p,pid,entry,side):
+def actual_liquidation(api,p,pid,entry,side,diagnostic=None):
+    diagnostic=diagnostic if diagnostic is not None else {}
+    diagnostic.update(source="realtime_position",realtime_position=position_fields(p))
     if p.get("liquidation_price") not in (None,""):
         return reported_liquidation(p,side,entry)
-    rows=[r for r in api.account_positions() if int(r.get("product_id",-1))==pid]
+    diagnostic["source"]="margined_positions"
+    all_rows=api.account_positions()
+    rows=[r for r in all_rows if int(r.get("product_id",-1))==pid]
+    diagnostic["margined_match_count"]=len(rows)
+    diagnostic["margined_position"]=position_fields(rows[0]) if len(rows)==1 else None
     if len(rows)!=1:raise SafetyError("liquidation_position_not_available")
     r=rows[0]
     if float(r.get("size",0))!=p["size"] or not math.isclose(float(r["entry_price"]),entry,rel_tol=0,abs_tol=1e-6):

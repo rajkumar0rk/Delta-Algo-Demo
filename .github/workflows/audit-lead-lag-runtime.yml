@@ -62,6 +62,16 @@ jobs:
                       if r.get("at",0)>=time.time()-600:rows.append(r)
                   except ValueError:pass
           out("DECISION_AUDIT",dict(exists=p.exists(),recent_count=len(rows),reasons=[dict(asset=a,kind=k,action=c,reason=r,count=n) for (a,k,c,r),n in collections.Counter((x.get("asset"),x.get("kind"),x.get("action"),x.get("reason")) for x in rows).most_common(30)],recent=rows[-15:]))
+          # Dedicated failure logs retain critical events independently of the noisy decision trace.
+          for asset in ("btc","eth","shared"):
+              records=[]
+              for suffix in (".jsonl.2",".jsonl.1",".jsonl"):
+                  path=state/(asset+"-failure"+suffix)
+                  if path.exists():
+                      for line in path.read_text().splitlines():
+                          try:records.append(json.loads(line))
+                          except ValueError:pass
+              out("FAILURE_LOG",dict(asset=asset.upper(),count=len(records),latest=records[-12:]))
           # Inspect authenticated position and native-stop ownership evidence.
           import subprocess,math
           unit="delta-algo-demo-lead-lag-subaccount1.service"

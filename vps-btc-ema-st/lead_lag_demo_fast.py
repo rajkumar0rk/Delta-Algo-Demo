@@ -10,6 +10,7 @@ from paper_execution_ledger import Quote
 from public_market import _timestamp
 from lead_lag_demo_orders import SPECS,LOTS,LEVERAGE,CAPITAL_PER_LANE,decision,SafetyError
 from preliq import estimate_liquidation,pre_liq_stop,stop_crossed
+from lead_lag_failure_log import error_detail,scalar
 
 SIGNAL_INTERVAL=.05
 READ_INTERVAL=.75
@@ -31,7 +32,7 @@ class Trace:
             if prev==value:return
             item=dict(at=time.time(),asset=asset,kind=kind,action=action,reason=reason,worker_status=self.status.get(asset),**data)
             if live:
-                item.update({k:live[k] for k in ("signal_observed_at","long_spread","short_spread","skew_s") if k in live})
+                item.update({k:live[k] for k in ("signal_observed_at","long_spread","short_spread","skew_s","binance_bid","binance_ask","delta_bid","delta_ask") if k in live})
             try:self.q.put_nowait(item)
             except queue.Full:self.dropped+=1
     def run(self,stop):
@@ -255,7 +256,7 @@ class FastLane:
         if not q or not 0<=now-q["timestamp"]<=2:self.status("waiting_demo_quote",raw,live);return
         if not m or not 0<=now-m[1]<=2:self.status("waiting_demo_mark",raw,live);return
         depth=q["ask_size"] if raw in ("OPEN_LONG","CLOSE_SHORT") else q["bid_size"]
-        if depth<(abs(self.size) if self.size else LOTS):self.status("insufficient_demo_depth",raw,live);return
+        if depth<(abs(self.size) if self.size else LOTS):self.status("insufficient_demo_depth",raw,live,required_contracts=abs(self.size) if self.size else LOTS,available_depth=depth);return
         if decision(a,h,q,self.size,now)!=raw:
             self.status("execution_safety_rejected",raw,live);return
         # Re-read CURRENT data. Never consume a cached historical paper entry.
@@ -274,15 +275,15 @@ class FastLane:
             liq=estimate_liquidation(price,side,LEVERAGE,float(l.product["maintenance_margin"]))
             stop_price=pre_liq_stop(side,liq,1 if a=="BTC" else .2,l.tick)
             if stop_crossed(side,m[0],stop_price):
-                self.status("preliq_stop_already_crossed",raw,live);return
+                self.status("preliq_stop_already_crossed",raw,live,mark_price=m[0],estimated_liquidation=liq,provisional_stop=stop_price);return
             reason=self.budget.reserve(a,notional/LEVERAGE+notional*.002,now)
-            if reason:self.status(reason,raw,live);return
+            if reason:self.status(reason,raw,live,required_margin=notional/LEVERAGE+notional*.002);return
             extra=dict(bracket_stop_loss_price=str(stop_price),bracket_stop_trigger_method="mark_price")
         # No blocking REST reads in the entry/exit path. Persist the original
         # intent before the single POST, and reconcile before any new order.
         self.ready=False
         self.last_signal_ms=round((time.time()-live["signal_observed_at"])*1000,3)
-        self.status("submitting",raw,live,signal_age_ms=self.last_signal_ms)
+        self.status("submitting",raw,live,signal_age_ms=self.last_signal_ms,demo_bid=q["bid"],demo_ask=q["ask"],demo_mark=m[0],contracts=abs(self.size) if self.size else LOTS,provisional_stop=scalar((extra or {}).get("bracket_stop_loss_price")))
         start=time.monotonic()
         try:
             l.submit(raw,self.size,extra)
@@ -305,7 +306,7 @@ class FastLane:
             wallet_ready=self.budget.ready(now),last_evaluation_at=self.last_eval,
             last_signal_age_ms=self.last_signal_ms,last_submit_ms=self.last_submit_ms,
             account_read_error=getattr(self.account,"error",None),wallet_read_error=self.budget.cache.error,
-            risk_warning=getattr(self.lane,"risk_warning",None),
+            risk_warning=getattr(self.lane,"risk_warning",None),last_failure=getattr(self.lane,"last_failure",None),
             **(self.signals.metrics(self.asset,now) if hasattr(self.signals,"metrics") else {}))
 
 def lane_worker(lane_factory,read_factory,asset,budget,signals,quotes,trace,stop,reports):
@@ -321,6 +322,7 @@ def lane_worker(lane_factory,read_factory,asset,budget,signals,quotes,trace,stop
                 worker.tick()
                 if not l.blocked:l.error=None
             except Exception as exc:
+                if hasattr(l,"event"):l.event("worker_failure","tick_exception",**error_detail(exc))
                 l.error=type(exc).__name__;worker.ready=False;worker.after=time.time();worker.sync()
                 h=signals.snapshot(asset,time.time())
                 worker.status("pending_reconciliation" if worker.pending else "degraded",raw_action(asset,h,worker.size),h.get("latest_live"),error=l.error)
