@@ -83,10 +83,13 @@ if role=="source":
         result["order_writers"]=[x["id"] for x in lanes if x.get("order_writes")]
     except Exception:result["strategy_count"]=None
     result["persistent_user_systemd"]=cmd(["loginctl","show-user",str(os.getuid()),"-p","Linger","--value"])[1]=="yes"
-    result["shared_state_mib"]=du(root/"shared",45)
-    result["trading_root_mib"]=du(root,75)
+    result["shared_state_mib"]=du(root/"shared",30)
     result["filesystem_used_mib"]=round(shutil.disk_usage(root).used/2**20,1)
-    result["size_verified"]=result["trading_root_mib"] is not None
+    # Conservative bound on allocated bytes on this filesystem. Actual transfer
+    # must preserve sparse files and exclude old release caches; verify staged size.
+    result["migration_disk_bound_mib"]=result["filesystem_used_mib"]
+    result["size_verified"]=False
+    result["size_basis"]="source_filesystem_allocated_upper_bound"
 else:
     # Check known system and user unit names and installation locations even
     # when the canonical collector unit is inactive. Do not restart anything.
@@ -100,12 +103,16 @@ else:
             rc,info=cmd(["systemctl",*scope,"show",name,"-p","LoadState","-p","ActiveState","-p","UnitFileState"])
             if rc==0:collector_units[("user:" if scope else "system:")+name]=dict(x.split("=",1) for x in info.splitlines() if "=" in x)
     result["collector_units"]=collector_units
-    result["collector_installation_exists"]=Path("/opt/btc-market-data-collector").is_dir()
-    result["collector_data_dir_exists"]=status.parent.is_dir()
-    result["collector_status_file_exists"]=status.is_file()
-    result["collector_status_file_age_s"]=round(time.time()-status.stat().st_mtime,2) if status.is_file() else None
+    # These paths can be root-owned with inaccessible parent directories.
+    def privileged_test(flag,path):
+        return cmd(["sudo","-n","test",flag,str(path)])[0]==0
+    result["collector_installation_exists"]=privileged_test("-d","/opt/btc-market-data-collector")
+    result["collector_data_dir_exists"]=privileged_test("-d",status.parent)
+    result["collector_status_file_exists"]=privileged_test("-f",status)
+    rc,mtime=cmd(["sudo","-n","stat","-c","%Y",str(status)])
+    result["collector_status_file_age_s"]=round(time.time()-int(mtime),2) if rc==0 and mtime.isdigit() else None
     result["collector_active"]=any(k.endswith(".service") and ("collector" in k or "market-data" in k) and v.get("ActiveState")=="active" for k,v in collector_units.items()) or result["collector_active"]
-    if result["collector_heartbeat_age_s"] is None and status.is_file():
+    if result["collector_heartbeat_age_s"] is None and result["collector_status_file_exists"]:
         rc,raw=cmd(["sudo","-n","cat",str(status)])
         try:
             stamp=json.loads(raw).get("timestamp_ns")
