@@ -1,0 +1,84 @@
+name: Stage verified non-sensitive ETH paper lane settings
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/stage-paper-lane-settings.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  stage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+      TARGET_VPS_HOST: ${{ secrets.TARGET_VPS_HOST }}
+      TARGET_VPS_USER: ${{ secrets.TARGET_VPS_USER }}
+      TARGET_VPS_SSH_KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      TARGET_VPS_KNOWN_HOSTS: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - name: Compare source against repository-defined paper settings and stage only those constants
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" > "$d/sk"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$d/sh"
+          printf '%s\n' "$TARGET_VPS_SSH_KEY" > "$d/tk"
+          printf '%s\n' "$TARGET_VPS_KNOWN_HOSTS" > "$d/th"
+          opts=(-o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15)
+          src=("${opts[@]}" -i "$d/sk" -o "UserKnownHostsFile=$d/sh" -p "${VPS_PORT:-22}" "$VPS_USER@$VPS_HOST")
+          dst=("${opts[@]}" -i "$d/tk" -o "UserKnownHostsFile=$d/th" "$TARGET_VPS_USER@$TARGET_VPS_HOST")
+          ssh "${src[@]}" 'sha256sum /etc/machine-id' > "$d/source-id"
+          ssh "${dst[@]}" 'sha256sum /etc/machine-id' > "$d/target-id"
+          ! cmp -s "$d/source-id" "$d/target-id"
+          cat > "$d/paper.py" <<'PY'
+          import os,sys,json,stat
+          from pathlib import Path
+          home=Path.home()
+          root=home/"delta-algo-demo"
+          common=dict(MODE="demo",ASSET="ETH",TRADING_ENABLED="false",FUTURES_PAPER_ENABLED="true")
+          configs={
+              "ETH_futures_paper15m.env":dict(common,MARKET="futures",FUTURES_STRATEGY_PROFILE="legacy_15m",STRATEGY_INSTANCE_ID="eth_paper15m",MARGIN_MODE="portfolio",STATE_DIR=str(root/"shared/state/demo/ETH_futures_paper15m")),
+              "ETH_options_1h.env":dict(common,MARKET="options",OPTIONS_TIMEFRAME="1h",STRATEGY_INSTANCE_ID="eth_options_1h",STATE_DIR=str(root/"shared/state/demo/ETH_options_1h"))
+          }
+          def read(p):
+              assert p.is_file() and not p.is_symlink()
+              out={}
+              for line in p.read_text().splitlines():
+                  if not line.strip() or line.lstrip().startswith("#"):continue
+                  k,sep,v=line.partition("=")
+                  assert sep and k.strip() not in out
+                  out[k.strip()]=v.strip().strip("'\"")
+              return out
+          if sys.argv[1]=="source":
+              for name,expected in configs.items():
+                  actual=read(root/"shared/lane-env"/name)
+                  matched=actual==expected
+                  print("PAPER_CONFIG_COMPARE",json.dumps(dict(file=name,exact_match=matched,unexpected_fields=len(set(actual)-set(expected)),missing_fields=len(set(expected)-set(actual)),different_known_fields=sorted(k for k in expected if k in actual and actual[k]!=expected[k]))),flush=True)
+                  if not matched:raise SystemExit("source_settings_differ_from_repository_defaults")
+          elif sys.argv[1]=="target":
+              assert not root.exists()
+              folder=home/"delta-migration-config"
+              assert folder.is_dir() and not folder.is_symlink() and folder.stat().st_uid==os.getuid() and stat.S_IMODE(folder.stat().st_mode)==0o700
+              os.umask(0o077)
+              for name,expected in configs.items():
+                  p=folder/name
+                  if p.exists():
+                      assert read(p)==expected and stat.S_IMODE(p.stat().st_mode)==0o600
+                  else:
+                      with p.open("x") as f:
+                          f.write("".join(k+"="+v+"\n" for k,v in expected.items()))
+                  assert read(p)==expected and stat.S_IMODE(p.stat().st_mode)==0o600
+                  print("PAPER_CONFIG_STAGED",json.dumps(dict(file=name,paper_only=True,permissions_ok=True)),flush=True)
+              print("PAPER_SETTINGS_COMPLETE",json.dumps(dict(files=2,source_values_transferred=False,services_changed=False)),flush=True)
+          else:raise SystemExit("invalid_phase")
+          PY
+          ssh "${src[@]}" 'python3 - source' < "$d/paper.py"
+          ssh "${dst[@]}" 'python3 - target' < "$d/paper.py"
