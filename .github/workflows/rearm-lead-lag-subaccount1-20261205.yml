@@ -1,0 +1,38 @@
+name: Rearm reconciled BTC ETH Demo Subaccount 1 once
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/rearm-lead-lag-subaccount1-20261205.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps
+  cancel-in-progress: false
+jobs:
+  rearm-reviewed-exits:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile guarded one-shot rearm script
+        run: python3 -m py_compile deploy/rearm_lead_lag_subaccount1_20261205.py
+      - name: Verify exchange flat, preserve exit history, rearm only dedicated Demo writer
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          for v in "$VPS_HOST" "$VPS_USER" "$VPS_SSH_KEY" "$VPS_KNOWN_HOSTS"; do [[ -n "$v" ]]; done
+          key="$RUNNER_TEMP/rearm_key"; known="$RUNNER_TEMP/rearm_hosts"
+          printf '%s\n' "$VPS_SSH_KEY" > "$key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$known"
+          chmod 600 "$key" "$known"
+          trap 'rm -f "$key" "$known"' EXIT
+          ssh -i "$key" -p "${VPS_PORT:-22}" -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$known" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 "$VPS_USER@$VPS_HOST" '$HOME/delta-algo-demo/current/vps-btc-ema-st/.venv/bin/python -' < deploy/rearm_lead_lag_subaccount1_20261205.py
