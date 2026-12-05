@@ -14,13 +14,33 @@ os.umask(0o077)
 os.environ.setdefault("XDG_RUNTIME_DIR",f"/run/user/{os.getuid()}")
 os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS","unix:path="+os.environ["XDG_RUNTIME_DIR"]+"/bus")
 def ctl(*a,check=True):
-    p=subprocess.run(["systemctl","--user",*a],capture_output=True,text=True,timeout=35)
+    p=subprocess.run(["systemctl","--user",*a],capture_output=True,text=True,timeout=45)
     if p.returncode and check:raise RuntimeError("systemd_"+a[0])
     return p.stdout.strip()
 state=root/"shared/lead-lag-subaccount1";state.mkdir(parents=True,exist_ok=True,mode=0o700)
 lock=open(state/"deploy.lock","a");fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
 unit="delta-algo-demo-lead-lag-subaccount1.service"
-if ctl("is-active",unit,check=False)=="active":
+def unit_state():
+    return ctl("show",unit,"-p","ActiveState","--value")
+def stop_writer():
+    # Do not let a short client timeout interrupt a systemd stop job.
+    ctl("--no-block","stop",unit)
+    until=time.monotonic()+150
+    while time.monotonic()<until:
+        status=unit_state();pid=ctl("show",unit,"-p","MainPID","--value")
+        if status in ("inactive","failed") and pid=="0":return
+        time.sleep(2)
+    raise RuntimeError("writer_shutdown_not_confirmed")
+
+installed=Path.home()/".config/systemd/user"/unit
+if installed.is_file():
+    # A failed rollout may have left the existing service inactive. Recover
+    # that exact service, not the initial account-provisioning path.
+    status=unit_state()
+    if status=="deactivating":
+        stop_writer();status=unit_state()
+    if status not in ("active","inactive","failed"):raise SystemExit("writer_transition_in_progress")
+    was_active=status=="active"
     # Upgrade only this dedicated Demo service. No new account, no changed
     # credential or leverage configuration; never stop a known open position.
     def read_health():
@@ -34,11 +54,11 @@ if ctl("is-active",unit,check=False)=="active":
                     if json.loads(v) and not allow_stale:return False
         return True
     h=read_health()
-    if not 0<=time.time()-h["at"]<10 or h.get("mode")!="demo" or h.get("order_writing_enabled") is not True:
+    if (was_active and not 0<=time.time()-h["at"]<10) or h.get("mode")!="demo" or h.get("order_writing_enabled") is not True:
         raise SystemExit("existing_writer_health_unverified")
-    if h.get("signal_revision")==5 and h.get("streaming_execution") is True and h.get("shared_signal_stream") is True and h.get("signal_receiver_alive") is True:
+    if was_active and h.get("signal_revision")==5 and h.get("streaming_execution") is True and h.get("shared_signal_stream") is True and h.get("signal_receiver_alive") is True:
         print("LIVE_SIGNAL_ALREADY_ACTIVE",flush=True);sys.exit(0)
-    if set(h["lanes"])!={"BTC","ETH"} or any(l.get("pending") for l in h["lanes"].values()) or not local_flat(allow_stale=True):
+    if set(h["lanes"])!={"BTC","ETH"} or not local_flat(allow_stale=True):
         raise SystemExit("upgrade_deferred_active_position_or_intent")
     a,uid=private_credentials(root/"shared/lane-env/multi_btc_a.env")
     b,uid2=private_credentials(root/"shared/lane-env/multi_btc_b.env")
@@ -58,8 +78,21 @@ if ctl("is-active",unit,check=False)=="active":
     if not exchange_flat():raise SystemExit("upgrade_deferred_exchange_exposure")
     pid=ctl("show",unit,"-p","MainPID","--value")
     old=Path(ctl("show",unit,"-p","WorkingDirectory","--value"))
-    if not old.is_relative_to(root/"releases") or not pid.isdigit() or int(pid)<=0:raise RuntimeError("unexpected_running_writer")
-    args=Path("/proc/"+pid+"/cmdline").read_bytes().decode().rstrip(chr(0)).split(chr(0))
+    if not old.is_relative_to(root/"releases") or not pid.isdigit() or not (old/"lead_lag_demo_service.py").is_file():raise RuntimeError("unexpected_existing_writer")
+    if was_active:
+        if int(pid)<=0:raise RuntimeError("missing_writer_pid")
+        args=Path("/proc/"+pid+"/cmdline").read_bytes().decode().rstrip(chr(0)).split(chr(0))
+    else:
+        if pid!="0":raise RuntimeError("writer_process_not_stopped")
+        # Validate the installed command from systemd, not a stale /proc path.
+        # Existing service and drop-in contain exactly this dedicated command.
+        executable=root/"current/vps-btc-ema-st/.venv/bin/python"
+        dropfile=installed.parent/(unit+".d")/"zzzz-live-production-signal.conf"
+        source=(dropfile if dropfile.exists() else installed).read_text()
+        commands=[line.removeprefix("ExecStart=") for line in source.splitlines() if line.startswith("ExecStart=") and line!="ExecStart="]
+        if len(commands)!=1:raise RuntimeError("unexpected_installed_writer_command")
+        args=commands[0].split()
+        if Path(args[0])!=executable:raise RuntimeError("unexpected_writer_interpreter")
     if len(args)!=5 or Path(args[1]).resolve()!=old/"lead_lag_demo_service.py" or args[2:]!=["--root",str(root),"--enable-demo-orders"]:
         raise RuntimeError("unexpected_running_writer_command")
     before={line.split()[0]:ctl("show",line.split()[0],"-p","MainPID","--value") for line in ctl("list-units","--type=service","--state=running","--no-legend","--plain","delta-algo-demo*").splitlines()}
@@ -77,7 +110,7 @@ if ctl("is-active",unit,check=False)=="active":
     changed=False;stopped=False
     try:
         if not local_flat(allow_stale=True) or not exchange_flat():raise SystemExit("upgrade_deferred_exposure_changed")
-        ctl("stop",unit);stopped=True
+        stop_writer();stopped=True
         # Detect a signal/order arriving between the guard and process stop.
         if not local_flat(allow_stale=True) or not exchange_flat():raise SystemExit("upgrade_deferred_exposure_changed_during_stop")
         drop.write_text("[Service]\nWorkingDirectory="+str(app)+"\nExecStart=\nExecStart="+str(venv)+" "+str(app/"lead_lag_demo_service.py")+" --root "+str(root)+" --enable-demo-orders\nEnvironment=PYTHONPATH="+str(newdeps)+"\n")
@@ -99,13 +132,15 @@ if ctl("is-active",unit,check=False)=="active":
             if ctl("is-active",unit,check=False)=="active":
                 if not local_flat() or not exchange_flat():
                     print("LIVE_SIGNAL_UPGRADE_RETAINED_EXPOSURE_REVIEW",flush=True);raise
-                ctl("stop",unit);stopped=True
+                stop_writer();stopped=True
                 if not local_flat() or not exchange_flat():
                     ctl("start",unit);stopped=False;raise
             if prior is None:drop.unlink(missing_ok=True)
             else:drop.write_text(prior)
             ctl("daemon-reload")
-        if stopped or ctl("is-active",unit,check=False)!="active":ctl("start",unit)
+        # Never restart known-defective old code after a shutdown failure.
+        # Keep the account flat and the service stopped for a guarded retry.
+        print("WRITER_RECOVERY_REQUIRED",unit_state(),flush=True)
         raise
     finally:a.session.close()
     sys.exit(0)
