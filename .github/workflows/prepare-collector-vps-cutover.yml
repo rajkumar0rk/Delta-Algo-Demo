@@ -59,7 +59,6 @@ jobs:
           assert b["writers"]==["delta-algo-demo-lead-lag-subaccount1.service"],"unexpected_active_writer"
           print("CUTOVER_PREP_SOURCE",json.dumps(dict(releases=len(b["releases"]),venv_count=len(b["venvs"]),active_units=len(b["running_units"]),writers=b["writers"])))
           PY
-          ssh "${opts[@]}" "${source[@]}" "$src" "python3 - dependencies '$STAGE_SHA'" < deploy/prepare_collector_vps_cutover.py | ssh "${opts[@]}" "${target[@]}" "$dst" "umask 077; tar --no-same-owner -xf - -C \$HOME/delta-migration-stage/$STAGE_SHA"
           ssh "${opts[@]}" "${target[@]}" "$dst" "python3 - verify '$STAGE_SHA'" < deploy/prepare_collector_vps_cutover.py
           # Send only the dedicated Subaccount 1 credential and identity proof
           # over two authenticated SSH connections. No secret enters logs or

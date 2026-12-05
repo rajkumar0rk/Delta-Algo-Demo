@@ -103,31 +103,51 @@ with tempfile.TemporaryDirectory(prefix="auth-check-",dir=stage) as temp:
         for m in t.getmembers():
             assert m.isfile() and 0<m.size<=32768
             p=d/m.name;p.write_bytes(t.extractfile(m).read());p.chmod(0o600)
-    code="""import sys,json
+    code="""import sys,json,time,hmac,hashlib
 from pathlib import Path
-from lead_lag_demo_orders import private_credentials,verify_account,product_spec
+from dotenv import dotenv_values
+import requests
 d=Path(sys.argv[1]);i=json.loads((d/"identity.json").read_text())
-a,uid=private_credentials(d/"account.env")
+e=dotenv_values(d/"account.env",interpolate=False)
+uid=e["EXPECTED_DELTA_ACCOUNT_ID"];key=e["DELTA_DEMO_API_KEY"];secret=e["DELTA_DEMO_API_SECRET"]
+assert len({str(uid),str(i["main_uid"]),str(i["other_uid"])})==3
+session=requests.Session()
+session.headers.update({"Accept":"application/json","User-Agent":"ema-st-btc-eth-vps/2.0"})
+def get(path,auth=True):
+    stamp=str(int(time.time()));headers={}
+    if auth:headers={"api-key":key,"timestamp":stamp,"signature":hmac.new(secret.encode(),("GET"+stamp+path).encode(),hashlib.sha256).hexdigest()}
+    try:r=session.get("https://cdn-ind.testnet.deltaex.org"+path,headers=headers,timeout=(3,12),allow_redirects=False)
+    except requests.RequestException as ex:
+        print("PROBE_TRANSPORT_FAILURE",type(ex).__name__);raise SystemExit(3)
+    try:data=r.json()
+    except ValueError:data={}
+    if r.status_code!=200 or data.get("success") is not True:
+        err=data.get("error",{});c=err.get("code","unknown") if isinstance(err,dict) else "unknown"
+        allowed={"ip_not_whitelisted","ip_address_not_whitelisted","invalid_api_key","invalid_signature","signature_expired","unauthorized","forbidden","permission_denied","invalid_timestamp","api_key_not_found","api_key_expired","ip_restricted","rate_limit_exceeded","ip_address_mismatch","ip_not_allowed","invalid_ip_address"}
+        print("PROBE_API_REJECTED",json.dumps(dict(http_status=r.status_code,code=c if isinstance(c,str) and c in allowed else "unclassified",endpoint=path.split("?")[0])))
+        raise SystemExit(4)
+    return data.get("result")
 try:
-    verify_account(a,uid,i["main_uid"],i["other_uid"])
-    for asset in ("BTC","ETH"):product_spec(a,asset)
-    flat=not any(float(p["size"])!=0 for p in a.account_positions()) and not a.account_open_orders()
+    pref=get("/v2/users/trading_preferences")
+    identity=get("/v2/profile")
+    if str(identity.get("id"))!=str(uid) or str(pref.get("user_id"))!=str(uid) or identity.get("margin_mode")!="isolated":
+        print("PROBE_IDENTITY_OR_MARGIN_MISMATCH");raise SystemExit(5)
+    for asset,contract in (("BTC",.001),("ETH",.01)):
+        product=get("/v2/products/"+asset+"USD",False)
+        assert product["symbol"]==asset+"USD" and float(product["contract_value"])==contract and product["trading_status"]=="operational"
+    positions=get("/v2/positions/margined")
+    orders=get("/v2/orders?states=open%2Cpending")
+    assert isinstance(positions,list) and isinstance(orders,list)
+    flat=not any(float(p["size"])!=0 for p in positions) and not orders
     print(json.dumps(dict(authenticated=True,isolated_margin=True,account_match=True,flat_at_probe=flat,orders_submitted=0)))
-finally:a.session.close()
+finally:session.close()
 """
-    # Find the actual writer release, not necessarily the dashboard release.
-    writer=[]
-    for f in (stage/".config/systemd/user/delta-algo-demo-lead-lag-subaccount1.service.d").glob("*.conf"):
-        for line in f.read_text().splitlines():
-            if line.startswith("WorkingDirectory="):
-                original=Path(line.split("=",1)[1])
-                relative=original.relative_to(Path(inv["source_home"]))
-                writer.append(stage/relative)
-    assert writer
-    app=writer[-1]
-    assert (app/"lead_lag_demo_orders.py").is_file()
-    p=subprocess.run([str(venv),"-c",code,str(d)],cwd=app,env=dict(os.environ,PYTHONPATH=str(app)),capture_output=True,text=True,timeout=50)
-    if p.returncode:raise SystemExit("DESTINATION_DEMO_AUTH_FAILED_OR_IMPORT_FAILED")
+    p=subprocess.run([str(venv),"-I","-c",code,str(d)],capture_output=True,text=True,timeout=100)
+    if p.returncode:
+        for line in p.stdout.splitlines():
+            if line.startswith(("PROBE_API_REJECTED ","PROBE_TRANSPORT_FAILURE ","PROBE_IDENTITY_OR_MARGIN_MISMATCH")):print(line,flush=True)
+        print("DESTINATION_AUTH_PROBE_EXIT",p.returncode,flush=True)
+        raise SystemExit("DESTINATION_DEMO_AUTH_UNVERIFIED")
     result=json.loads(p.stdout.strip().splitlines()[-1])
     assert result["authenticated"] and result["orders_submitted"]==0
     (stage/"auth-verified.json").write_text(json.dumps(result))
