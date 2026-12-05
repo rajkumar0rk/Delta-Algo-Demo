@@ -1,0 +1,59 @@
+name: Collector runtime diagnostics before trading migration
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/audit-collector-runtime-for-migration.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps-migration
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      HOST: ${{ secrets.TARGET_VPS_HOST }}
+      USERNAME: ${{ secrets.TARGET_VPS_USER }}
+      KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      KNOWN: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - name: Inspect collector stop reason, current installation and available resources
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$KEY" > "$d/key"
+          printf '%s\n' "$KNOWN" > "$d/known"
+          ssh -i "$d/key" -o "UserKnownHostsFile=$d/known" -o StrictHostKeyChecking=yes -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=15 "$USERNAME@$HOST" 'python3 -' <<'PY'
+          import subprocess,json,time,collections,re
+          def run(args):
+              r=subprocess.run(args,capture_output=True,text=True,timeout=20)
+              return r.returncode,r.stdout.strip()
+          names=("btc-market-data.service","btc-market-health.service")
+          for n in names:
+              rc,out=run(["sudo","-n","systemctl","show",n,"-p","ActiveState","-p","SubState","-p","Result","-p","ExecMainCode","-p","ExecMainStatus","-p","ExecMainExitTimestamp","-p","ActiveExitTimestamp","-p","NRestarts","-p","UnitFileState"])
+              print("COLLECTOR_UNIT",n,out.replace("\n",";"),flush=True)
+          rc,out=run(["sudo","-n","journalctl","-u",names[0],"-n","100","--no-pager","-o","json"])
+          events=[]
+          for line in out.splitlines():
+              try:
+                  r=json.loads(line);m=r.get("MESSAGE","")
+                  if not isinstance(m,str):continue
+                  low=m.lower()
+                  categories=[k for k,pattern in {"normal_stop":r"stopping|stopped|deactivated successfully","start":r"starting|started","oom":r"oom|out of memory|memory cgroup","signal":r"signal|sigterm|sigkill","timeout":r"timeout|timed out","exception":r"traceback|exception|error|failed","disk":r"no space|disk full","rate_limit":r"429|rate.limit","connection":r"disconnect|reconnect|websocket|connection"}.items() if re.search(pattern,low)]
+                  if categories:events.append(dict(at=int(r.get("__REALTIME_TIMESTAMP",0))/1e6,categories=categories))
+              except (ValueError,TypeError):pass
+          print("COLLECTOR_EVENT_CATEGORIES",json.dumps(events[-35:]),flush=True)
+          rc,out=run(["sudo","-n","cat","/var/lib/btc-market-data/collector_status.json"])
+          if rc==0:
+              s=json.loads(out)
+              print("COLLECTOR_LAST_STATUS",json.dumps(dict(heartbeat_age_s=round(time.time()-s["timestamp_ns"]/1e9,2),dual_delta=s.get("dual_delta"),eth_enabled=s.get("eth_enabled"),live_only=s.get("live_only"),resources=s.get("resources"))),flush=True)
+          rc,out=run(["sudo","-n","readlink","-f","/opt/btc-market-data-collector/current"])
+          print("COLLECTOR_RELEASE_PRESENT",rc==0 and bool(out),flush=True)
+          print("COLLECTOR_DIAG_READ_ONLY_COMPLETE",flush=True)
+          PY
