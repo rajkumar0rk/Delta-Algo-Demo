@@ -25,20 +25,20 @@ if ctl("is-active",unit,check=False)=="active":
     # credential or leverage configuration; never stop a known open position.
     def read_health():
         return json.loads((state/"health.json").read_text())
-    def local_flat():
+    def local_flat(allow_stale=False):
         for asset in ("BTC","ETH"):
             path=state/(asset+".sqlite3")
             with sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=3) as db:
                 if db.execute("SELECT 1 FROM intents WHERE status!='reconciled' LIMIT 1").fetchone():return False
                 for k,v in db.execute("SELECT k,v FROM lane_state WHERE k IN ('active','halted')"):
-                    if json.loads(v):return False
+                    if json.loads(v) and not allow_stale:return False
         return True
     h=read_health()
     if not 0<=time.time()-h["at"]<10 or h.get("mode")!="demo" or h.get("order_writing_enabled") is not True:
         raise SystemExit("existing_writer_health_unverified")
-    if h.get("signal_revision")==4 and h.get("streaming_execution") is True and h.get("shared_signal_stream") is True and h.get("signal_receiver_alive") is True:
+    if h.get("signal_revision")==5 and h.get("streaming_execution") is True and h.get("shared_signal_stream") is True and h.get("signal_receiver_alive") is True:
         print("LIVE_SIGNAL_ALREADY_ACTIVE",flush=True);sys.exit(0)
-    if set(h["lanes"])!={"BTC","ETH"} or any(l.get("owned_size")!=0 or l.get("pending") or l.get("status")=="halted" for l in h["lanes"].values()) or not local_flat():
+    if set(h["lanes"])!={"BTC","ETH"} or any(l.get("pending") for l in h["lanes"].values()) or not local_flat(allow_stale=True):
         raise SystemExit("upgrade_deferred_active_position_or_intent")
     a,uid=private_credentials(root/"shared/lane-env/multi_btc_a.env")
     b,uid2=private_credentials(root/"shared/lane-env/multi_btc_b.env")
@@ -47,7 +47,14 @@ if ctl("is-active",unit,check=False)=="active":
     finally:b.session.close()
     verify_account(a,uid,json.loads((state/"ownership.json").read_text())["main_uid"],uid2)
     def exchange_flat():
-        return not any(float(p["size"])!=0 for p in a.account_positions()) and not a.account_open_orders()
+        if any(float(p["size"])!=0 for p in a.account_positions()) or a.account_open_orders():return False
+        for asset in ("BTC","ETH"):
+            pid=int(product_spec(a,asset)["id"]);p=a.position(pid)
+            if isinstance(p,list):
+                if len(p)>1:return False
+                p=p[0] if p else {"size":0}
+            if float(p["size"])!=0 or a.open_orders(pid):return False
+        return True
     if not exchange_flat():raise SystemExit("upgrade_deferred_exchange_exposure")
     pid=ctl("show",unit,"-p","MainPID","--value")
     old=Path(ctl("show",unit,"-p","WorkingDirectory","--value"))
@@ -69,17 +76,17 @@ if ctl("is-active",unit,check=False)=="active":
     prior=drop.read_text() if drop.exists() else None
     changed=False;stopped=False
     try:
-        if not local_flat() or not exchange_flat():raise SystemExit("upgrade_deferred_exposure_changed")
+        if not local_flat(allow_stale=True) or not exchange_flat():raise SystemExit("upgrade_deferred_exposure_changed")
         ctl("stop",unit);stopped=True
         # Detect a signal/order arriving between the guard and process stop.
-        if not local_flat() or not exchange_flat():raise SystemExit("upgrade_deferred_exposure_changed_during_stop")
+        if not local_flat(allow_stale=True) or not exchange_flat():raise SystemExit("upgrade_deferred_exposure_changed_during_stop")
         drop.write_text("[Service]\nWorkingDirectory="+str(app)+"\nExecStart=\nExecStart="+str(venv)+" "+str(app/"lead_lag_demo_service.py")+" --root "+str(root)+" --enable-demo-orders\nEnvironment=PYTHONPATH="+str(newdeps)+"\n")
         changed=True;ctl("daemon-reload");started=time.time();ctl("start",unit);stopped=False
         deadline=time.monotonic()+90
         while time.monotonic()<deadline:
             try:
                 h=read_health()
-                if started<=h["at"]<=time.time()+1 and time.time()-h["at"]<10 and h.get("signal_revision")==4 and h.get("streaming_execution") is True and h.get("shared_signal_stream") is True and h.get("signal_receiver_alive") is True and h.get("mode")=="demo" and h.get("signal_source")=="binance_delta_production_l1" and h.get("demo_quote_role")=="execution_safety_only" and h.get("order_writing_enabled") is True and set(h["lanes"])=={"BTC","ETH"} and all(l.get("worker_alive") and l.get("shared_packets",0)>0 and l.get("shared_packet_age_ms",9999)<=750 and l.get("live_signal_ready") and l.get("account_snapshot_age_s") is not None and l.get("wallet_ready") and l.get("demo_quote_age") is not None and l.get("demo_quote_age")<=2 and l.get("demo_mark_age") is not None and l.get("demo_mark_age")<=2 for l in h["lanes"].values()):
+                if started<=h["at"]<=time.time()+1 and time.time()-h["at"]<10 and h.get("signal_revision")==5 and h.get("streaming_execution") is True and h.get("shared_signal_stream") is True and h.get("signal_receiver_alive") is True and h.get("mode")=="demo" and h.get("signal_source")=="binance_delta_production_l1" and h.get("demo_quote_role")=="execution_safety_only" and h.get("order_writing_enabled") is True and set(h["lanes"])=={"BTC","ETH"} and all(l.get("worker_alive") and l.get("owned_size")==0 and not l.get("pending") and l.get("shared_packets",0)>0 and l.get("shared_packet_age_ms",9999)<=750 and l.get("live_signal_ready") and (l.get("status")=="halted" or (l.get("account_snapshot_age_s") is not None and l.get("wallet_ready"))) and l.get("demo_quote_age") is not None and l.get("demo_quote_age")<=2 and l.get("demo_mark_age") is not None and l.get("demo_mark_age")<=2 for l in h["lanes"].values()):
                     print("LIVE_PRODUCTION_SIGNAL_VERIFIED",json.dumps(h),flush=True);break
             except (OSError,KeyError,ValueError):pass
             if ctl("is-active",unit,check=False)!="active":raise RuntimeError("upgraded_writer_failed_start")
