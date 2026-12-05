@@ -1,0 +1,67 @@
+name: Prepare staged trading runtime and authenticate Demo account read-only
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/prepare-collector-vps-cutover.yml
+      - deploy/prepare_collector_vps_cutover.py
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps-migration
+  cancel-in-progress: false
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      STAGE_SHA: '149b55fde1ff1ddba8e8abfa2d41793e8c1e6aec'
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+      TARGET_VPS_HOST: ${{ secrets.TARGET_VPS_HOST }}
+      TARGET_VPS_USER: ${{ secrets.TARGET_VPS_USER }}
+      TARGET_VPS_SSH_KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      TARGET_VPS_KNOWN_HOSTS: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Copy pinned interpreters and test destination Demo read access without installing units
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d "$RUNNER_TEMP/cutover.XXXXXX")"
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" > "$d/source-key"
+          printf '%s\n' "$TARGET_VPS_SSH_KEY" > "$d/target-key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$d/source-known"
+          printf '%s\n' "$TARGET_VPS_KNOWN_HOSTS" > "$d/target-known"
+          chmod 600 "$d/"*
+          opts=(-o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
+          source=(-i "$d/source-key" -o "UserKnownHostsFile=$d/source-known" -p "${VPS_PORT:-22}")
+          target=(-i "$d/target-key" -o "UserKnownHostsFile=$d/target-known" -p 22)
+          src="$VPS_USER@$VPS_HOST"; dst="$TARGET_VPS_USER@$TARGET_VPS_HOST"
+          ssh "${opts[@]}" "${source[@]}" "$src" 'sha256sum /etc/machine-id | cut -d" " -f1' > "$d/source-id"
+          ssh "${opts[@]}" "${target[@]}" "$dst" 'sha256sum /etc/machine-id | cut -d" " -f1' > "$d/target-id"
+          ! cmp -s "$d/source-id" "$d/target-id"
+          ssh "${opts[@]}" "${target[@]}" "$dst" "python3 - prepare '$STAGE_SHA'" < deploy/prepare_collector_vps_cutover.py > "$d/plan.json"
+          ssh "${opts[@]}" "${source[@]}" "$src" "python3 - inventory '$STAGE_SHA'" < deploy/prepare_collector_vps_cutover.py > "$d/source.json"
+          python3 - "$d/plan.json" "$d/source.json" <<'PY'
+          import json,sys
+          a,b=[json.load(open(p)) for p in sys.argv[1:]]
+          assert a["home"]==b["home"] and a["abi"]==b["abi"],"host_compatibility_mismatch"
+          assert set(a["releases"])==set(b["releases"]) and set(a["running_units"])==set(b["running_units"]),"source_changed_since_stage"
+          assert b["writers"]==["delta-algo-demo-lead-lag-subaccount1.service"],"unexpected_active_writer"
+          print("CUTOVER_PREP_SOURCE",json.dumps(dict(releases=len(b["releases"]),venv_count=len(b["venvs"]),active_units=len(b["running_units"]),writers=b["writers"])))
+          PY
+          ssh "${opts[@]}" "${source[@]}" "$src" "python3 - dependencies '$STAGE_SHA'" < deploy/prepare_collector_vps_cutover.py | ssh "${opts[@]}" "${target[@]}" "$dst" "umask 077; tar --no-same-owner -xf - -C \$HOME/delta-migration-stage/$STAGE_SHA"
+          ssh "${opts[@]}" "${target[@]}" "$dst" "python3 - verify '$STAGE_SHA'" < deploy/prepare_collector_vps_cutover.py
+          # Send only the dedicated Subaccount 1 credential and identity proof
+          # over two authenticated SSH connections. No secret enters logs or
+          # artifacts; the destination removes temporary data in a finally block.
+          ssh "${opts[@]}" "${source[@]}" "$src" "python3 - auth_payload '$STAGE_SHA'" < deploy/prepare_collector_vps_cutover.py | ssh "${opts[@]}" "${target[@]}" "$dst" "python3 \$HOME/delta-migration-stage/$STAGE_SHA/read_only_auth.py '$STAGE_SHA'"
