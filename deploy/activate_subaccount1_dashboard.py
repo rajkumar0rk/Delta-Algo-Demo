@@ -36,18 +36,35 @@ if new_ids <= {l["id"] for l in base["lanes"]} and all((old/name).is_file() and 
     service="delta-lead-lag-subaccount1-fill-audit.service";timer=service.replace(".service",".timer")
     for p in (src,py,root):assert not any(c.isspace() or c in '"%$;' for c in str(p))
     subprocess.run([str(py),"-c","import lead_lag_fill_audit"],cwd=src,check=True,timeout=30)
-    # Wait for the old oneshot to complete before changing its definition.
+    # Repair invalid prior definitions as well as normal installations.
+    # Write actual newline-delimited unit files, not escaped newline literals.
     ctl("stop",timer)
-    try:
-        end=time.monotonic()+180
-        while ctl("show",service,"-p","ActiveState","--value") in ("active","activating","deactivating"):
-            if time.monotonic()>=end:raise RuntimeError("audit_shutdown_not_confirmed")
-            time.sleep(2)
-        (units/service).write_text("[Unit]\\nDescription=Read-only Delta Demo Lead-Lag fill audit\\n[Service]\\nType=oneshot\\nWorkingDirectory="+str(src)+"\\nExecStart="+str(py)+" "+str(src/"lead_lag_fill_audit.py")+" --root "+str(root)+"\\nUMask=0077\\nTimeoutStartSec=180\\nNoNewPrivileges=true\\nNice=10\\n")
-        ctl("daemon-reload")
-    finally:ctl("start",timer)
+    end=time.monotonic()+180
+    while ctl("show",service,"-p","ActiveState","--value") in ("active","activating","deactivating"):
+        if time.monotonic()>=end:raise RuntimeError("audit_shutdown_not_confirmed")
+        time.sleep(2)
+    service_lines=["[Unit]","Description=Read-only Delta Demo Lead-Lag fill audit","[Service]",
+        "Type=oneshot","WorkingDirectory="+str(src),
+        "ExecStart="+str(py)+" "+str(src/"lead_lag_fill_audit.py")+" --root "+str(root),
+        "UMask=0077","TimeoutStartSec=180","NoNewPrivileges=true","Nice=10"]
+    timer_lines=["[Unit]","Description=Refresh independent Demo fill evidence","[Timer]",
+        "OnBootSec=1min","OnUnitInactiveSec=60s","AccuracySec=5s","Unit="+service,
+        "[Install]","WantedBy=timers.target"]
+    for name,lines in ((service,service_lines),(timer,timer_lines)):
+        target=units/name;tmp=target.with_suffix(".tmp")
+        tmp.write_text(chr(10).join(lines)+chr(10));tmp.replace(target)
+    ctl("daemon-reload")
+    for name in (service,timer):
+        if ctl("show",name,"-p","LoadState","--value")!="loaded":raise RuntimeError("audit_unit_not_loaded")
+    ctl("reset-failed",service,timer,check=False)
+    ctl("enable","--now",timer)
     r=subprocess.run(["systemctl","--user","start",service],capture_output=True,text=True,timeout=200)
+    audit_path=root/"shared/lead-lag-subaccount1/fill-audit.json"
+    if audit_path.exists():
+        a=json.loads(audit_path.read_text())
+        print("UPDATED_AUDIT_DIAG",json.dumps(dict(age_s=round(time.time()-a["checked_at"],2),lanes={k:{x:y for x,y in v.items() if x not in ("orders","fills","round_trips")} for k,v in a["lanes"].items()})),flush=True)
     assert r.returncode==0,"updated_fill_audit_failed"
+    assert ctl("is-active",timer)=="active","audit_timer_not_active"
     report=http("/api/dashboard/subaccount1")
     assert report["audit_fresh"],"updated_audit_stale"
     for lid in sorted(new_ids):
