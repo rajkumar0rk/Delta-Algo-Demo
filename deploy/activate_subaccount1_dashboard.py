@@ -30,6 +30,35 @@ assert old.is_dir() and old.is_relative_to(root)
 base=http("/api/dashboard");new_ids={"BTC-LEAD-LAG-L1-SUB1","ETH-LEAD-LAG-L1-SUB1"}
 original_ids={l["id"] for l in base["lanes"]}-new_ids
 assert len(original_ids) in (29,31)
+# Already installed integrated dashboard: update only the independent reader
+# when UI modules are byte-identical. No dashboard or trading worker restart.
+if new_ids <= {l["id"] for l in base["lanes"]} and all((old/name).is_file() and (old/name).read_bytes()==(src/name).read_bytes() for name in ("dashboard_subaccount1.py","dashboard_subaccount1_integrated.py")):
+    service="delta-lead-lag-subaccount1-fill-audit.service";timer=service.replace(".service",".timer")
+    for p in (src,py,root):assert not any(c.isspace() or c in '"%$;' for c in str(p))
+    subprocess.run([str(py),"-c","import lead_lag_fill_audit"],cwd=src,check=True,timeout=30)
+    # Wait for the old oneshot to complete before changing its definition.
+    ctl("stop",timer)
+    try:
+        end=time.monotonic()+180
+        while ctl("show",service,"-p","ActiveState","--value") in ("active","activating","deactivating"):
+            if time.monotonic()>=end:raise RuntimeError("audit_shutdown_not_confirmed")
+            time.sleep(2)
+        (units/service).write_text("[Unit]\\nDescription=Read-only Delta Demo Lead-Lag fill audit\\n[Service]\\nType=oneshot\\nWorkingDirectory="+str(src)+"\\nExecStart="+str(py)+" "+str(src/"lead_lag_fill_audit.py")+" --root "+str(root)+"\\nUMask=0077\\nTimeoutStartSec=180\\nNoNewPrivileges=true\\nNice=10\\n")
+        ctl("daemon-reload")
+    finally:ctl("start",timer)
+    r=subprocess.run(["systemctl","--user","start",service],capture_output=True,text=True,timeout=200)
+    assert r.returncode==0,"updated_fill_audit_failed"
+    report=http("/api/dashboard/subaccount1")
+    assert report["audit_fresh"],"updated_audit_stale"
+    for lid in sorted(new_ids):
+        result=http("/api/dashboard/v3/trades?lane="+lid+"&kind=round_trips")
+        perf=http("/api/dashboard/v3/performance?lane="+lid)
+        assert result["lane"]==lid and perf["attribution"]=="verified_strategy_order_ids"
+        print("HISTORY_RESTORED",json.dumps(dict(lane=lid,completed_trades=result["total"])),flush=True)
+    after=running()
+    assert all(after.get(n)==p for n,p in before.items()),"existing_service_pid_changed"
+    print("AUDIT_ONLY_UPGRADE_VERIFIED",json.dumps(dict(lanes=[dict(asset=l["asset"],status=l["status"],audit={k:v for k,v in l["audit"].items() if k not in ("fills","orders","round_trips")}) for l in report["lanes"]],unchanged_service_pids=True)),flush=True)
+    sys.exit(0)
 stage=root/"shared/dashboard-subaccount1"/sha;stage.mkdir(parents=True,exist_ok=True,mode=0o700)
 for p in old.iterdir():
     if p.is_file() and p.suffix in (".py",".js",".html",".css"):shutil.copy2(p,stage/p.name)

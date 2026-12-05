@@ -77,6 +77,68 @@ def order_evidence(api,db,cache,asset,pid):
         if k.startswith(asset+":stop:"):owned[v["order_id"]]="NATIVE_STOP"
     return owned,expected,timeline,unknown
 
+def read_exit_proofs(db):
+    """Read only the durable, previously reconciled exit evidence."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='exit_evidence'").fetchone():return []
+    proofs=[]
+    for cid,raw in db.execute("SELECT entry_cid,payload FROM exit_evidence"):
+        proof=json.loads(raw)
+        require(proof.get("entry_cid")==cid,"exit_proof_entry_key_mismatch")
+        r=db.execute("SELECT action,payload,status,created FROM intents WHERE cid=?",(cid,)).fetchone()
+        require(r is not None and r[2]=="reconciled" and r[0] in ("OPEN_LONG","OPEN_SHORT"),"exit_proof_entry_not_reconciled")
+        proofs.append((proof,r[0],json.loads(r[1]),float(r[3])))
+    return proofs
+
+def apply_exit_proofs(fills,owned,expected,proofs,cache,asset,pid):
+    """Attribute a recovered exit only when exact fresh exchange fills match.
+    Do not infer ownership from direction, size, P&L or a flat position alone.
+    Keep manual/forced/native attribution distinct from ordinary bot exits."""
+    by_id={r["fill_id"]:r for r in fills}
+    require(len(by_id)==len(fills),"duplicate_exchange_fill")
+    by_order={}
+    for r in fills:by_order.setdefault(r["order_id"],[]).append(r)
+    seen=set();attributed=0
+    for proof,action,payload,created in proofs:
+        cid=proof["entry_cid"];oid=str(proof["entry_order_id"])
+        side="buy" if action=="OPEN_LONG" else "sell";exit_side="sell" if side=="buy" else "buy"
+        entry=cache.get(asset+":"+cid,{})
+        qty=float(proof["closed_size"])
+        require(math.isfinite(qty) and 0<qty<=int(payload["size"]) and int(payload["product_id"])==pid and payload["client_order_id"]==cid and payload["side"]==side,"exit_proof_entry_identity_mismatch")
+        require(entry.get("order_id")==oid and entry.get("state") in ("closed","cancelled") and entry.get("action")==action and entry.get("side")==side and entry.get("filled")==qty and owned.get(oid)==action and expected.get(oid)==qty,"exit_proof_opening_order_unverified")
+        entry_ids=proof["entry_fill_ids"];exits=proof["fills"];exit_ids=[r["fill_id"] for r in exits]
+        ids=entry_ids+exit_ids
+        require(entry_ids and exits and len(set(ids))==len(ids) and not seen.intersection(ids),"exit_proof_duplicate_or_empty")
+        require(all(fid in by_id for fid in ids),"exit_proof_missing_exchange_fill")
+        opens=[by_id[fid] for fid in entry_ids]
+        require(set(entry_ids)=={r["fill_id"] for r in by_order.get(oid,[])} and all(r["order_id"]==oid and r["side"]==side and r["fill_type"]=="normal" for r in opens),"exit_proof_opening_fill_mismatch")
+        require(all(by_id[r["fill_id"]]==r and r["side"]==exit_side and r["order_id"]!=oid and r["order_id"] for r in exits),"exit_proof_exit_fill_mismatch")
+        require(abs(sum(r["size"] for r in opens)-qty)<1e-8 and abs(sum(r["size"] for r in exits)-qty)<1e-8,"exit_proof_quantity_mismatch")
+        require(all(datetime.fromisoformat(r["created_at"]).timestamp()>=created for r in opens+exits),"exit_proof_time_mismatch")
+        # No unrelated fills in the completed position cycle.
+        indexes=[i for i,r in enumerate(fills) if r["fill_id"] in set(ids)]
+        cycle=fills[min(indexes):max(indexes)+1]
+        require([r["fill_id"] for r in cycle]==entry_ids+exit_ids,"exit_proof_ambiguous_inventory")
+        kinds={r["fill_type"] for r in exits}
+        reason=proof["reason"]
+        if reason=="liquidation_verified":
+            require("liquidation" in kinds and kinds<= {"normal","liquidation","adl","settlement"},"exit_proof_liquidation_mismatch")
+            label="LIQUIDATION"
+        elif reason=="exchange_forced_exit_verified":
+            require(bool(kinds & {"adl","settlement"}) and kinds<= {"normal","adl","settlement"},"exit_proof_forced_mismatch")
+            label="EXCHANGE_FORCED_EXIT"
+        elif reason in ("external_close_verified","native_stop_verified"):
+            require(kinds=={"normal"},"exit_proof_normal_exit_mismatch")
+            label="EXTERNAL_CLOSE" if reason=="external_close_verified" else "NATIVE_STOP"
+        else:raise ValueError("exit_proof_reason_unknown")
+        for exit_oid in {r["order_id"] for r in exits}:
+            matching=[r for r in exits if r["order_id"]==exit_oid]
+            require({r["fill_id"] for r in matching}=={r["fill_id"] for r in by_order[exit_oid]},"exit_proof_partial_order")
+            require(exit_oid not in owned or (owned[exit_oid]=="NATIVE_STOP" and label=="NATIVE_STOP"),"exit_proof_order_overlap")
+            owned[exit_oid]=label
+            expected[exit_oid]=sum(r["size"] for r in matching)
+        seen.update(ids);attributed+=len(exits)
+    return attributed
+
 def analyze_fills(rows,owned,expected,unknown,position_size,value):
     known=[r for r in rows if r["order_id"] in owned]
     unowned=len(rows)-len(known)
@@ -125,6 +187,7 @@ def audit(root):
                 require([tuple(r) for r in db.execute("SELECT uid,pid FROM identity")]==[(str(uid),pid)],"wrong_journal_identity")
                 first=db.execute("SELECT min(created) FROM intents").fetchone()[0]
                 owned,expected,timeline,unknown=order_evidence(api,db,cache,asset,pid)
+                proofs=read_exit_proofs(db)
             db.close()
             fills=fetch_fills(api,pid,min(start,float(first)) if first is not None else start)
             pos=api.position(pid)
@@ -133,9 +196,13 @@ def audit(root):
             orders=api.open_orders(pid)
             require(isinstance(orders,list) and all(int(o["product_id"])==pid for o in orders),"order_schema")
             # No raw account/order IDs in dashboard snapshot.
+            recovered=apply_exit_proofs(fills,owned,expected,proofs,cache,asset,pid)
             item=analyze_fills(fills,owned,expected,unknown,size,value)
+            item["recovered_exit_fills"]=recovered
             item.update(status="checked",position_contracts=size,position_entry_price=float(pos["entry_price"]) if size else None,open_orders=len(orders),order_intents=len(timeline),orders=timeline[::-1])
-        except Exception as exc:item=dict(status="unavailable",error_type=type(exc).__name__)
+        except Exception as exc:
+            item=dict(status="unavailable",error_type=type(exc).__name__)
+            if isinstance(exc,ValueError) and str(exc).startswith("exit_proof_") and str(exc).replace("_","").isalnum():item["error_code"]=str(exc)
         report["lanes"][asset]=item
     api.session.close()
     for path,data in ((cache_path,{"uid":str(uid),"orders":cache}),(state/"fill-audit.json",report)):
