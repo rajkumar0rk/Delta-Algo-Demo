@@ -130,24 +130,43 @@ def raw_action(asset,health,size):
     return SPECS[asset][0].action((size>0)-(size<0),s["long_spread"],s["short_spread"])
 
 class ReadCache:
-    """A read is fresh from its request START, not from response completion."""
+    """Fresh from request start, never completion. Wake after mutations without
+    queueing polls or relaxing the two-second ownership gate."""
     def __init__(self):
-        self.lock=threading.Lock();self.value=None;self.error=None
+        self.lock=threading.Lock();self.value=None;self.error=None;self.wake=threading.Event()
+        self.successes=0;self.failures=0;self.last_latency_ms=None;self.max_latency_ms=0.;self.last_error=None
     def publish(self,started,finished,value):
-        with self.lock:self.value=(started,finished,value);self.error=None
+        with self.lock:
+            self.value=(started,finished,value);self.error=None
+            self.successes+=1;self.last_latency_ms=round(max(0,finished-started)*1000,3)
+            self.max_latency_ms=max(self.max_latency_ms,self.last_latency_ms)
     def invalidate(self,error):
-        with self.lock:self.value=None;self.error=error
+        with self.lock:self.value=None;self.error=error;self.last_error=error;self.failures+=1
+    def refresh(self):
+        self.wake.set()
     def get(self,now,after=0.):
         with self.lock:r=self.value
         return r if r and r[0]>after and 0<=now-r[0]<=MAX_READ_AGE and r[0]<=r[1]<=now else None
+    def metrics(self):
+        with self.lock:return dict(successful_reads=self.successes,failed_reads=self.failures,last_read_ms=self.last_latency_ms,max_read_ms=self.max_latency_ms,last_read_error=self.last_error)
     def run(self,stop,read):
         delay=READ_INTERVAL
         while not stop.is_set():
+            self.wake.clear()
             try:
-                started=time.time();began=time.monotonic();value=read();self.publish(started,time.time(),value);delay=max(.25,READ_INTERVAL-(time.monotonic()-began))
+                started=time.time();began=time.monotonic();value=read();self.publish(started,time.time(),value)
+                delay=max(.05,READ_INTERVAL-(time.monotonic()-began))
+                # A new order or reconciliation invalidates the prior read.
+                # Keep a short floor even if multiple wakes coalesce.
+                if self.wake.wait(delay):stop.wait(.05)
             except Exception as exc:
-                self.invalidate(type(exc).__name__);delay=min(8.,max(1.5,delay*2))
-            stop.wait(delay)
+                reason=getattr(exc,"reason",type(exc).__name__)
+                if reason not in ("HTTP_429","HTTP_500","HTTP_502","HTTP_503","HTTP_504","DEMO_READ_TIMEOUT_OR_NETWORK"):reason=type(exc).__name__
+                self.invalidate(reason)
+                delay=min(8.,max(1.5,delay*2))
+                if reason=="HTTP_429":delay=max(8.,delay)
+                # Wakeups must not bypass failure/rate-limit backoff.
+                stop.wait(delay)
 
 class ConcurrentAccountReader:
     """Position and open-order GETs use separate sessions in parallel.
@@ -196,7 +215,7 @@ class WalletBudget:
     def release(self,asset,now):
         with self.lock:
             if asset in self.reserved:
-                self.reserved.pop(asset);self.after=max(self.after,now)
+                self.reserved.pop(asset);self.after=max(self.after,now);self.cache.refresh()
     def ready(self,now):
         with self.lock:return self.cache.get(now,self.after) is not None
 
@@ -251,7 +270,11 @@ class FastLane:
                 else:self.ready=l.reconcile(p,orders,time.time())
             finally:
                 self.sync()
-                if not self.ready:self.after=time.time()
+                if not self.ready:
+                    self.after=time.time()
+                    # After a terminal transition, refresh immediately; avoid
+                    # waking continuously while a slow reconciliation is pending.
+                    if not self.pending:self.account.refresh()
             if not self.pending and not self.size and not p["size"] and not orders:
                 self.budget.release(a,time.time())
             if not self.ready:
@@ -304,7 +327,7 @@ class FastLane:
             raise
         finally:
             self.last_submit_ms=round((time.monotonic()-start)*1000,3)
-            self.after=time.time();self.sync()
+            self.after=time.time();self.sync();self.account.refresh();self.budget.cache.refresh()
             if not self.size and not self.pending and not l.blocked:self.budget.release(a,self.after)
     def report(self):
         now=time.time();q,m=self.quotes.snapshot(self.asset)
@@ -317,7 +340,7 @@ class FastLane:
             wallet_ready=self.budget.ready(now),last_evaluation_at=self.last_eval,
             last_signal_age_ms=self.last_signal_ms,last_submit_ms=self.last_submit_ms,
             account_read_error=getattr(self.account,"error",None),wallet_read_error=self.budget.cache.error,
-            risk_warning=getattr(self.lane,"risk_warning",None),last_failure=getattr(self.lane,"last_failure",None),recovery_reason=getattr(self.lane,"recovery_reason",None),
+            account_read_metrics=self.account.metrics(),wallet_read_metrics=self.budget.cache.metrics(),risk_warning=getattr(self.lane,"risk_warning",None),last_failure=getattr(self.lane,"last_failure",None),recovery_reason=getattr(self.lane,"recovery_reason",None),
             **(self.signals.metrics(self.asset,now) if hasattr(self.signals,"metrics") else {}))
 
 def lane_worker(lane_factory,read_factory,asset,budget,signals,quotes,trace,stop,reports):

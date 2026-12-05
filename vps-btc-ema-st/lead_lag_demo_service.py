@@ -16,6 +16,7 @@ from lead_lag_exit_recovery import actual_liquidation,flat_exit_evidence,save_ex
 from lead_lag_failure_log import FailureLog,LoggedDemoSession,error_detail,position_fields,order_fields,scalar
 from lead_lag_auto_recovery import (COOLDOWN_S,PROBE_INTERVAL_S,REQUIRED_PROBES,REPEAT_WINDOW_S,transient_lookup,transient_risk,reviewed_legacy_exit,reviewed_stop_defect,closed_pair_evidence,save_recovery)
 from delta import DeltaReadUnavailable,DeltaOrderNotFound
+from lead_lag_poll import PollDelta
 
 WS="wss://socket-ind-pub.testnet.deltaex.org"
 
@@ -418,13 +419,13 @@ def main():
         c=client(asset)
         try:d=client(asset)
         except Exception:c.session.close();raise
-        reader=ConcurrentAccountReader(c,d,position,active_orders,pid)
+        reader=ConcurrentAccountReader(PollDelta(c),PollDelta(d),position,active_orders,pid)
         return reader.read,reader
     stop=threading.Event()
     signal.signal(signal.SIGTERM,lambda *_:stop.set())
     signal.signal(signal.SIGINT,lambda *_:stop.set())
     failure_thread=threading.Thread(target=failure_log.run,args=(stop,),daemon=True);failure_thread.start()
-    failure_log.record("SHARED","startup","failure_logging_ready",critical=True,revision=9,rotation_bytes=524288,retained_files_per_lane=3)
+    failure_log.record("SHARED","startup","failure_logging_ready",critical=True,revision=10,rotation_bytes=524288,retained_files_per_lane=3)
     trace=Trace(state/"decision-audit.jsonl")
     trace_thread=threading.Thread(target=trace.run,args=(stop,),daemon=True);trace_thread.start()
     quotes=Quotes();threading.Thread(target=quotes.run,daemon=True).start()
@@ -432,7 +433,7 @@ def main():
     def audit_packet(asset,live):
         trace.record(asset,"production_signal",raw_action(asset,{"latest_live":live},0),"shared_paper_bbo" if live else "unsynchronized",live)
     signal_thread=threading.Thread(target=signals.run,args=(audit_packet,),name="shared-production-signals",daemon=True);signal_thread.start()
-    wallet_client=client();wallet_cache=ReadCache();budget=WalletBudget(wallet_cache)
+    wallet_client=PollDelta(client());wallet_cache=ReadCache();budget=WalletBudget(wallet_cache)
     # Reserve all unknown startup exposure before either worker can enter.
     for a in SPECS:budget.restore(a)
     def wallet_reader():
@@ -447,7 +448,7 @@ def main():
         while not stop.is_set():
             report={"at":time.time(),"mode":"demo","order_writing_enabled":True,"account":"Subaccount 1",
                 "signal_source":"binance_delta_production_l1","demo_quote_role":"execution_safety_only",
-                "signal_revision":9,"streaming_execution":True,"shared_signal_stream":True,"signal_receiver_alive":signal_thread.is_alive(),"signal_interval_ms":50,
+                "signal_revision":10,"streaming_execution":True,"shared_signal_stream":True,"signal_receiver_alive":signal_thread.is_alive(),"signal_interval_ms":50,
                 "account_read_interval_ms":750,"decision_audit_dropped":trace.dropped,"failure_log_dropped":failure_log.dropped,"failure_log_suppressed":failure_log.suppressed,"failure_log_alive":failure_thread.is_alive(),
                 "delta_signal_transport":signals.delta_endpoint,"lanes":{}}
             for a,t in workers.items():

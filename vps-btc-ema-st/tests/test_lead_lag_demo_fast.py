@@ -105,3 +105,11 @@ def test_partial_position_exit_preserves_reduce_only_size():
     feed(s,100.,delta=51551.5,b=51531.6)
     q=dict(bid=51500.,ask=51501.,bid_size=3,ask_size=3,timestamp=99.99)
     assert decision("BTC",s.snapshot("BTC",100.),q,3,100.)=="CLOSE_LONG"
+
+def test_mutation_requests_immediate_refresh(monkeypatch):
+    clock,s,q,account,wallet,budget,l,w,demo=env(monkeypatch)
+    feed(s,clock[0]);demo(clock[0]);w.tick()
+    assert l.calls and account.wake.is_set() and wallet.wake.is_set()
+    # A wake is not itself a fresh read.
+    assert account.get(clock[0],after=w.after) is None
+    assert w.pending and len(l.calls)==1
