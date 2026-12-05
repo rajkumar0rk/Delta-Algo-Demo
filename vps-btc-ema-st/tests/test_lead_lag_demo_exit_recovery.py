@@ -17,9 +17,9 @@ def make_lane(tmp_path,monkeypatch,kind="liquidation",extra=False):
         position=lambda _:dict(size=0),open_orders=lambda _:[])
     lane=Lane(api,"11","ETH",tmp_path,dict(id=2,tick_size=.05,maintenance_margin=".5"))
     with lane.j.db:
-        lane.j.db.execute("INSERT INTO intents VALUES(?,?,?,?,?)",("llb-entry","OPEN_LONG",json.dumps(dict(product_id=2,side="buy",size=5)),"reconciled",90.))
+        lane.j.db.execute("INSERT INTO intents VALUES(?,?,?,?,?)",("llb-entry","OPEN_LONG",json.dumps(dict(product_id=2,side="buy",size=5,client_order_id="llb-entry")),"reconciled",90.))
         lane.put("active",dict(size=5,entry=1561.05,entry_cid="llb-entry",stop_id=30,stop_price=1409.6))
-    fills=[dict(order_id="20",fill_id="a",side="buy",size=5.,fill_type="normal"),dict(order_id="40",fill_id="b",side="sell",size=5.,fill_type=kind)]
+    fills=[dict(order_id="20",fill_id="a",side="buy",size=5.,price=1561.05,fill_type="normal"),dict(order_id="40",fill_id="b",side="sell",size=5.,fill_type=kind)]
     if extra:fills.append(dict(order_id="41",fill_id="c",side="buy",size=5.,fill_type="normal"))
     monkeypatch.setattr(recovery,"fetch_fills",lambda *args:fills)
     return lane
@@ -50,3 +50,23 @@ def test_missing_risk_evidence_requests_owned_reduce_only_exit(tmp_path):
     assert not l.reconcile(dict(size=-5),orders,100.)
     assert len(writes)==1 and writes[0]["reduce_only"] is True and writes[0]["side"]=="buy" and writes[0]["size"]==5
     assert l.get("halt_after_close")=="protective_stop_unverified"
+
+def test_historical_terminal_order_fallback(tmp_path,monkeypatch):
+    from delta import DeltaOrderNotFound
+    lane=make_lane(tmp_path,monkeypatch)
+    cache=tmp_path/"audit-order-cache.json"
+    cache.write_text(json.dumps(dict(uid="11",orders={"ETH:llb-entry":dict(order_id="20",state="closed",filled=5,size=5,side="buy",action="OPEN_LONG")})))
+    def missing(*args,**kwargs):raise DeltaOrderNotFound("order_not_found")
+    lane.api.order_by_client_id=missing
+    lane.api.request=missing
+    assert not lane.reconcile(dict(size=0),[],100.)
+    assert lane.blocked=="liquidation_verified" and lane.get("active") is None
+
+def test_historical_cache_wrong_account_fails_closed(tmp_path,monkeypatch):
+    from delta import DeltaOrderNotFound
+    lane=make_lane(tmp_path,monkeypatch)
+    (tmp_path/"audit-order-cache.json").write_text(json.dumps(dict(uid="99",orders={})))
+    def missing(*args,**kwargs):raise DeltaOrderNotFound("order_not_found")
+    lane.api.order_by_client_id=missing
+    assert not lane.reconcile(dict(size=0),[],100.)
+    assert lane.get("active")["size"]==5

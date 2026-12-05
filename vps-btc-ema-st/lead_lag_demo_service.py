@@ -92,7 +92,7 @@ def get_order(api,cid,pid,payload):
 
 class Lane:
     def __init__(self,api,uid,asset,root,product):
-        self.api=api;self.asset=asset;self.product=product;self.pid=int(product["id"]);self.tick=float(product["tick_size"])
+        self.api=api;self.asset=asset;self.root=root;self.product=product;self.pid=int(product["id"]);self.tick=float(product["tick_size"])
         self.j=IntentJournal(root/(asset+".sqlite3"),uid,self.pid)
         self.j.db.execute("CREATE TABLE IF NOT EXISTS lane_state(k TEXT PRIMARY KEY,v TEXT)")
         self.j.db.commit()
@@ -134,7 +134,7 @@ class Lane:
         if now-self.recovery_checked<5:return False
         self.recovery_checked=now
         try:
-            proof=flat_exit_evidence(self.api,self.pid,active,self.j.db)
+            proof=flat_exit_evidence(self.api,self.pid,active,self.j.db,self.asset,self.root/"audit-order-cache.json")
             if position(self.api,self.pid)["size"] or active_orders(self.api,self.pid):raise SafetyError("flat_exit_changed")
         except Exception as exc:
             self.risk_warning="exit_evidence_"+type(exc).__name__
@@ -348,7 +348,7 @@ def main():
         while not stop.is_set():
             report={"at":time.time(),"mode":"demo","order_writing_enabled":True,"account":"Subaccount 1",
                 "signal_source":"binance_delta_production_l1","demo_quote_role":"execution_safety_only",
-                "signal_revision":5,"streaming_execution":True,"shared_signal_stream":True,"signal_receiver_alive":signal_thread.is_alive(),"signal_interval_ms":50,
+                "signal_revision":6,"streaming_execution":True,"shared_signal_stream":True,"signal_receiver_alive":signal_thread.is_alive(),"signal_interval_ms":50,
                 "account_read_interval_ms":750,"decision_audit_dropped":trace.dropped,
                 "delta_signal_transport":signals.delta_endpoint,"lanes":{}}
             for a,t in workers.items():
