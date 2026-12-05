@@ -1,0 +1,84 @@
+name: Trading VPS migration - read-only source and collector preflight
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/audit-collector-vps-migration.yml
+      - deploy/audit_collector_vps_migration.py
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps-migration
+  cancel-in-progress: false
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+      TARGET_VPS_HOST: ${{ secrets.TARGET_VPS_HOST }}
+      TARGET_VPS_USER: ${{ secrets.TARGET_VPS_USER }}
+      TARGET_VPS_SSH_KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      TARGET_VPS_KNOWN_HOSTS: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify distinct host identities and compare resources without changing either VPS
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          for name in VPS_HOST VPS_USER VPS_SSH_KEY VPS_KNOWN_HOSTS TARGET_VPS_HOST TARGET_VPS_USER TARGET_VPS_SSH_KEY TARGET_VPS_KNOWN_HOSTS; do
+            [[ -n "${!name}" ]] || { echo "PREFLIGHT_MISSING_SECRET=$name"; exit 2; }
+          done
+          [[ "$VPS_HOST" != "$TARGET_VPS_HOST" ]] || { echo 'PREFLIGHT_SAME_HOST'; exit 3; }
+          for host in "$VPS_HOST" "$TARGET_VPS_HOST";do [[ "$host" =~ ^[A-Za-z0-9._-]+$ ]];done
+          for user in "$VPS_USER" "$TARGET_VPS_USER";do [[ "$user" =~ ^[a-z_][a-z0-9_-]*$ ]];done
+          dir="$(mktemp -d "$RUNNER_TEMP/migration.XXXXXX")"
+          trap 'rm -rf "$dir"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" > "$dir/source-key"
+          printf '%s\n' "$TARGET_VPS_SSH_KEY" > "$dir/target-key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$dir/source-known"
+          printf '%s\n' "$TARGET_VPS_KNOWN_HOSTS" > "$dir/target-known"
+          chmod 600 "$dir/"*
+          ssh-keygen -y -P '' -f "$dir/source-key" >/dev/null
+          ssh-keygen -y -P '' -f "$dir/target-key" >/dev/null
+          opts=(-o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15)
+          source=(-i "$dir/source-key" -o "UserKnownHostsFile=$dir/source-known" -p "${VPS_PORT:-22}")
+          target=(-i "$dir/target-key" -o "UserKnownHostsFile=$dir/target-known" -p 22)
+          ssh "${opts[@]}" "${source[@]}" "$VPS_USER@$VPS_HOST" 'sha256sum /etc/machine-id | cut -d" " -f1' > "$dir/source-id"
+          echo 'SOURCE_SSH_VERIFIED'
+          ssh "${opts[@]}" "${target[@]}" "$TARGET_VPS_USER@$TARGET_VPS_HOST" 'sha256sum /etc/machine-id | cut -d" " -f1' > "$dir/target-id"
+          echo 'TARGET_SSH_VERIFIED'
+          if cmp -s "$dir/source-id" "$dir/target-id";then echo 'PREFLIGHT_SAME_MACHINE';exit 4;fi
+          echo 'DISTINCT_MACHINE_IDS_VERIFIED'
+          ssh "${opts[@]}" "${source[@]}" "$VPS_USER@$VPS_HOST" 'python3 - source' < deploy/audit_collector_vps_migration.py > "$dir/source.json" &
+          sp=$!
+          ssh "${opts[@]}" "${target[@]}" "$TARGET_VPS_USER@$TARGET_VPS_HOST" 'python3 - target' < deploy/audit_collector_vps_migration.py > "$dir/target.json" &
+          tp=$!
+          s=0;t=0;wait "$sp" || s=$?;wait "$tp" || t=$?
+          cat "$dir/source.json" "$dir/target.json"
+          [[ "$s" == 0 && "$t" == 0 ]]
+          python3 - "$dir/source.json" "$dir/target.json" <<'PY'
+          import json,sys
+          a,b=[json.load(open(x)) for x in sys.argv[1:]]
+          blockers=[]
+          if not a["trading_root_exists"] or a.get("strategy_count")!=16:blockers.append("source_inventory_not_verified")
+          if b["trading_root_exists"]:blockers.append("destination_trading_root_already_exists")
+          if not b["collector_active"]:blockers.append("collector_service_not_verified")
+          if not b["sudo_noninteractive"]:blockers.append("target_sudo_unavailable")
+          if b["free_disk_mib"]<max(2048,2*a.get("trading_root_mib",0)+1024):blockers.append("destination_disk_headroom")
+          if b["memory_available_mib"]<max(256,a.get("trading_process_rss_mib",0)+128):blockers.append("destination_ram_headroom")
+          if b["cpu_steal_pct"]>10 or b["cpu_nonidle_pct"]>65:blockers.append("destination_cpu_headroom")
+          if b["cpu_pressure_avg10"]>20:blockers.append("destination_cpu_pressure")
+          if b["collector_heartbeat_age_s"] is None or not 0<=b["collector_heartbeat_age_s"]<=120:blockers.append("collector_heartbeat_unverified")
+          if not b["production_public_api_ok"] or not b["demo_public_api_ok"]:blockers.append("destination_exchange_connectivity")
+          if a.get("python_major_minor")!=b.get("python_major_minor"):blockers.append("rebuild_virtualenv_required")
+          print("MIGRATION_PREFLIGHT_RESULT",json.dumps(dict(source_verified=True,target_verified=True,cutover_ready=False,capacity_preflight_pass=not blockers,blockers=blockers,no_services_modified=True)))
+          PY
