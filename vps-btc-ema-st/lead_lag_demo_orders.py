@@ -116,8 +116,14 @@ class IntentJournal:
         cid="llb-"+uuid.uuid4().hex[:24]
         payload=order_payload(pid,action,owned_size,cid)
         if extra:
-            if action not in ("OPEN_LONG","OPEN_SHORT") or set(extra)!={"bracket_stop_loss_price","bracket_stop_trigger_method"}:
+            legacy={"bracket_stop_loss_price","bracket_stop_trigger_method"}
+            bounded=legacy|{"order_type","time_in_force","limit_price"}
+            if action not in ("OPEN_LONG","OPEN_SHORT") or set(extra) not in (legacy,bounded):
                 raise SafetyError("invalid_bracket_fields")
+            if extra.get("bracket_stop_trigger_method")!="mark_price":raise SafetyError("invalid_bracket_trigger")
+            if set(extra)==bounded:
+                if extra["order_type"]!="limit_order" or extra["time_in_force"]!="ioc" or not math.isfinite(float(extra["limit_price"])) or float(extra["limit_price"])<=0:
+                    raise SafetyError("invalid_bounded_entry")
             payload.update(extra)
         with self.db:self.db.execute("INSERT INTO intents VALUES(?,?,?,?,?)",(cid,action,json.dumps(payload),"submitted_or_unknown",time.time()))
         order=api.place_order(payload)

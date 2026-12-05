@@ -38,7 +38,7 @@ def reviewed_legacy_exit(asset,db,halt,last_failure):
 # exits caused by the old estimator. A new unsafe-stop event is NOT eligible.
 REVIEWED_STOP_DEFECTS={
     "BTC":dict(at=1796467907.471376,close_from=1796467908.,close_to=1796467909.,action="CLOSE_SHORT",side="sell",entry_price=43968.,actual_liquidation_price=48254.88,exchange_stop=48378.1),
-    "ETH":dict(at=1796468306.7753446,close_from=1796468307.,close_to=1796468308.,action="CLOSE_LONG",side="buy",entry_price=1398.95,actual_liquidation_price=1266.04975,exchange_stop=1263.3),
+    "ETH":dict(at=1796474956.7844946,close_from=1796474957.,close_to=1796474958.,action="CLOSE_SHORT",side="sell",entry_price=1308.4,actual_liquidation_price=1432.698,exchange_stop=1435.65),
 }
 
 def reviewed_stop_defect(asset,db,halt,last_failure):

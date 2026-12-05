@@ -10,7 +10,7 @@ from paper_execution_ledger import Quote
 from public_market import _timestamp
 from lead_lag_demo_orders import SPECS,LOTS,LEVERAGE,CAPITAL_PER_LANE,decision,SafetyError
 from preliq import estimate_liquidation,pre_liq_stop,stop_crossed
-from lead_lag_demo_protection import demo_provisional_stop
+from lead_lag_demo_protection import demo_provisional_stop,bounded_entry
 from lead_lag_failure_log import error_detail,scalar
 
 SIGNAL_INTERVAL=.05
@@ -306,18 +306,20 @@ class FastLane:
             price=q["ask"] if raw=="OPEN_LONG" else q["bid"]
             notional=price*SPECS[a][2]*LOTS
             side="buy" if raw=="OPEN_LONG" else "sell"
-            stop_price,protection=demo_provisional_stop(a,price,m[0],side,LEVERAGE,float(l.product["maintenance_margin"]),l.tick)
-            if stop_crossed(side,m[0],stop_price):
-                self.status("preliq_stop_already_crossed",raw,live,**protection);return
-            if hasattr(l,"event"):l.event("provisional_protection","conservative_estimate",critical=True,**protection)
+            try:extra,protection=bounded_entry(a,q,m[0],side,LEVERAGE,float(l.product["maintenance_margin"]),l.tick)
+            except ValueError:
+                self.status("bounded_entry_unavailable",raw,live);return
+            # Reserve using the adverse limit for buy orders, and never less
+            # than observed ask for sells (margin can increase on better fills).
+            notional=max(q["ask"],float(extra["limit_price"]))*SPECS[a][2]*LOTS
+            if hasattr(l,"event"):l.event("provisional_protection","bounded_ioc_entry",critical=True,**protection)
             reason=self.budget.reserve(a,notional/LEVERAGE+notional*.002,now)
             if reason:self.status(reason,raw,live,required_margin=notional/LEVERAGE+notional*.002);return
-            extra=dict(bracket_stop_loss_price=str(stop_price),bracket_stop_trigger_method="mark_price")
         # No blocking REST reads in the entry/exit path. Persist the original
         # intent before the single POST, and reconcile before any new order.
         self.ready=False
         self.last_signal_ms=round((time.time()-live["signal_observed_at"])*1000,3)
-        self.status("submitting",raw,live,signal_age_ms=self.last_signal_ms,demo_bid=q["bid"],demo_ask=q["ask"],demo_mark=m[0],contracts=abs(self.size) if self.size else LOTS,provisional_stop=scalar((extra or {}).get("bracket_stop_loss_price")))
+        self.status("submitting",raw,live,signal_age_ms=self.last_signal_ms,demo_bid=q["bid"],demo_ask=q["ask"],demo_mark=m[0],contracts=abs(self.size) if self.size else LOTS,provisional_stop=scalar((extra or {}).get("bracket_stop_loss_price")),entry_limit=scalar((extra or {}).get("limit_price")))
         start=time.monotonic()
         try:
             l.submit(raw,self.size,extra)

@@ -28,3 +28,22 @@ def demo_provisional_stop(asset,price,mark,side,leverage,maintenance_pct,tick):
         old_liquidation_estimate=old,entry_relative_estimate=entry_relative,
         conservative_estimate=conservative,additional_cushion=cushion,
         configured_minimum_buffer=minimum,provisional_stop=stop)
+
+
+# Demo-only execution constraint: at most five basis points adverse to the
+# executable quote at decision time. Round INWARD to the instrument tick.
+MAX_ENTRY_SLIPPAGE_FRACTION=.0005
+
+def bounded_entry(asset,quote,mark,side,leverage,maintenance_pct,tick):
+    from preliq import aligned_stop,stop_crossed
+    bid=numeric(quote["bid"],"bid");ask=numeric(quote["ask"],"ask")
+    if bid>ask:raise ValueError("crossed quote")
+    if side=="buy":limit=aligned_stop(ask*(1+MAX_ENTRY_SLIPPAGE_FRACTION),tick,"sell")
+    elif side=="sell":limit=aligned_stop(bid*(1-MAX_ENTRY_SLIPPAGE_FRACTION),tick,"buy")
+    else:raise ValueError("invalid entry side")
+    if (side=="buy" and limit<ask) or (side=="sell" and limit>bid):
+        raise ValueError("no marketable price within slippage bound")
+    stop,diagnostic=demo_provisional_stop(asset,limit,mark,side,leverage,maintenance_pct,tick)
+    if stop_crossed(side,mark,stop):raise ValueError("provisional stop crossed")
+    return dict(order_type="limit_order",time_in_force="ioc",limit_price=str(limit),
+        bracket_stop_loss_price=str(stop),bracket_stop_trigger_method="mark_price"),dict(diagnostic,entry_limit=limit,observed_bid=bid,observed_ask=ask,max_adverse_fraction=MAX_ENTRY_SLIPPAGE_FRACTION)
