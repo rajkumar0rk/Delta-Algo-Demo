@@ -1,0 +1,56 @@
+name: Verify manually configured migration files (read-only)
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/verify-manual-migration-config.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      HOST: ${{ secrets.TARGET_VPS_HOST }}
+      USERNAME: ${{ secrets.TARGET_VPS_USER }}
+      KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      KNOWN: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - name: Check destination file ownership, permissions and configuration schema
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$KEY" > "$d/key"
+          printf '%s\n' "$KNOWN" > "$d/known"
+          ssh -i "$d/key" -o "UserKnownHostsFile=$d/known" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 "$USERNAME@$HOST" 'python3 -' <<'PY'
+          import json,os,stat,subprocess
+          from pathlib import Path
+          home=Path.home()
+          p=home/"delta-migration-config"
+          assert p.is_dir() and not p.is_symlink()
+          assert p.stat().st_uid==os.getuid() and stat.S_IMODE(p.stat().st_mode)==0o700
+          all_ok=True
+          for name in (".env","multi_btc_a.env","multi_btc_b.env"):
+              f=p/name
+              secure=f.is_file() and not f.is_symlink() and f.stat().st_uid==os.getuid() and stat.S_IMODE(f.stat().st_mode)==0o600
+              ok=False
+              if secure:
+                  fields={}
+                  for line in f.read_text().splitlines():
+                      if "=" not in line or line.lstrip().startswith("#"):continue
+                      k,v=line.split("=",1);fields[k.strip()]=v.strip().strip("'\"")
+                  required=["DELTA_DEMO_API_KEY","DELTA_DEMO_API_SECRET"]
+                  if name!=".env":required.append("EXPECTED_DELTA_ACCOUNT_ID")
+                  ok=all(fields.get(k) and not fields[k].startswith("YOUR_") for k in required) and fields.get("MODE","demo").lower()=="demo"
+                  if name!=".env":ok=ok and fields.get("EXPECTED_DELTA_ACCOUNT_ID","").isdigit()
+              all_ok=all_ok and secure and ok
+              print("CONFIG_CHECK",json.dumps(dict(file=name,permissions_ok=secure,required_demo_fields_ok=bool(ok))),flush=True)
+          collector=subprocess.run(["systemctl","is-active","--quiet","btc-market-data.service"]).returncode==0
+          staged=(home/"delta-migration-stage/149b55fde1ff1ddba8e8abfa2d41793e8c1e6aec/stage-ready.json").is_file()
+          live=(home/"delta-algo-demo").exists()
+          print("MANUAL_CONFIG_CHECK",json.dumps(dict(config_ok=all_ok,collector_active=collector,staged_runtime_present=staged,live_trading_root_present=live,no_files_modified=True)),flush=True)
+          assert all_ok and collector and staged and not live
+          PY
