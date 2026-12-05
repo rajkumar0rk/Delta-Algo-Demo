@@ -1,0 +1,89 @@
+name: Compare source and destination Demo API authentication
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/diagnose-migration-demo-auth.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+      TARGET_VPS_HOST: ${{ secrets.TARGET_VPS_HOST }}
+      TARGET_VPS_USER: ${{ secrets.TARGET_VPS_USER }}
+      TARGET_VPS_SSH_KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      TARGET_VPS_KNOWN_HOSTS: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" > "$d/skey"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$d/sknown"
+          printf '%s\n' "$TARGET_VPS_SSH_KEY" > "$d/tkey"
+          printf '%s\n' "$TARGET_VPS_KNOWN_HOSTS" > "$d/tknown"
+          o=(-o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=10)
+          s=("${o[@]}" -i "$d/skey" -o "UserKnownHostsFile=$d/sknown" -p "${VPS_PORT:-22}" "$VPS_USER@$VPS_HOST")
+          t=("${o[@]}" -i "$d/tkey" -o "UserKnownHostsFile=$d/tknown" "$TARGET_VPS_USER@$TARGET_VPS_HOST")
+          # Same signed GET on each host. Credentials stay out of logs and
+          # runner disk; a private pipe carries the credential to target.
+          cat > "$d/probe.py" <<'PY'
+          import sys,time,hmac,hashlib,json,urllib.request,urllib.error,re
+          from pathlib import Path
+          from dotenv import dotenv_values
+          import io
+          role=sys.argv[1]
+          if role=="source":
+              p=Path.home()/"delta-algo-demo/shared/lane-env/multi_btc_a.env"
+              assert p.is_file() and not p.is_symlink() and not p.stat().st_mode&0o077
+              e=dotenv_values(p,interpolate=False)
+          else:
+              e=dotenv_values(stream=io.StringIO(sys.stdin.read()),interpolate=False)
+          key=e["DELTA_DEMO_API_KEY"];secret=e["DELTA_DEMO_API_SECRET"]
+          path="/v2/users/trading_preferences"
+          stamp=str(int(time.time()))
+          sig=hmac.new(secret.encode(),("GET"+stamp+path).encode(),hashlib.sha256).hexdigest()
+          req=urllib.request.Request("https://cdn-ind.testnet.deltaex.org"+path,headers={"api-key":key,"timestamp":stamp,"signature":sig,"Accept":"application/json","User-Agent":"ema-st-btc-eth-vps/2.0"})
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k):return None
+          try:
+              with urllib.request.build_opener(NoRedirect).open(req,timeout=12) as r:
+                  status=r.status;data=json.load(r)
+          except urllib.error.HTTPError as r:
+              status=r.code
+              try:data=json.loads(r.read(65536))
+              except Exception:data={}
+          except Exception as e:
+              print("DEMO_AUTH_COMPARE",json.dumps(dict(role=role,transport_error=type(e).__name__)));sys.exit(0)
+          err=data.get("error",{})
+          code=str(err.get("code","")) if isinstance(err,dict) else ""
+          # Classify message locally, never print API bodies, IDs or keys.
+          message=(code+" "+str(err)).lower()
+          if ("ip" in message and any(x in message for x in ("white","allow","restrict","mismatch","invalid","unauthor","not permitted","not permitted","not authorized"))):reason="ip_restriction"
+          elif "signature" in message:reason="signature_rejected"
+          elif "timestamp" in message:reason="timestamp_rejected"
+          elif "api_key" in message or "api key" in message:reason="api_key_rejected"
+          elif "permission" in message:reason="permission_denied"
+          elif status==200 and data.get("success") is True:reason="authenticated"
+          else:reason="unclassified"
+          # Error codes are logged only when they are known error vocabulary;
+          # arbitrary API text or identifiers are never emitted.
+          safe_code=code if re.fullmatch(r"(?:ip|invalid_ip|api_key|invalid_api_key|signature|invalid_signature|unauthorized|forbidden|permission|authentication|auth|invalid_timestamp)[a-z_]{0,70}",code) else "other"
+          print("DEMO_AUTH_COMPARE",json.dumps(dict(role=role,http_status=status,reason=reason,error_code=safe_code,identity_match=(str(data.get("result",{}).get("user_id"))==str(e.get("EXPECTED_DELTA_ACCOUNT_ID")) if status==200 and isinstance(data.get("result"),dict) else False))))
+          PY
+          # Base64 contains code only; not credentials.
+          payload="$(base64 -w0 "$d/probe.py")"
+          srcpy='\$HOME/delta-algo-demo/current/vps-btc-ema-st/.venv/bin/python'
+          tgtpy='\$HOME/delta-migration-stage/149b55fde1ff1ddba8e8abfa2d41793e8c1e6aec/delta-algo-demo/current/vps-btc-ema-st/.venv/bin/python'
+          # Stage current symlink points outside staging; resolve using staged inventory.
+          ssh "${s[@]}" " \$HOME/delta-algo-demo/current/vps-btc-ema-st/.venv/bin/python -c 'import base64;exec(base64.b64decode(\"$payload\"))' source"
+          ssh "${s[@]}" 'cat "$HOME/delta-algo-demo/shared/lane-env/multi_btc_a.env"' | ssh "${t[@]}" "stage=\$HOME/delta-migration-stage/149b55fde1ff1ddba8e8abfa2d41793e8c1e6aec; rel=\$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))[\"current_release\"])' \"\$stage/source-inventory.json\"); \"\$stage/delta-algo-demo/releases/\$rel/vps-btc-ema-st/.venv/bin/python\" -c 'import base64;exec(base64.b64decode(\"$payload\"))' target"
