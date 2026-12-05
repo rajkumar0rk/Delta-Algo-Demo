@@ -128,7 +128,7 @@ class Lane:
     def recover_flat(self,active,orders,now):
         if orders:
             if len(orders)==1 and active.get("stop_id") and owned_stop(orders[0],active,self.pid):
-                self.api.cancel_order(self.pid,int(orders[0]["id"]))
+                if position(self.api,self.pid)["size"]==0:self.api.cancel_order(self.pid,int(orders[0]["id"]))
             else:self.halt("foreign_order_after_external_exit")
             return False
         if now-self.recovery_checked<5:return False
@@ -194,11 +194,15 @@ class Lane:
                     self.halt("foreign_order_after_close");return False
                 self.api.cancel_order(self.pid,int(o["id"]))
                 return False
-            self.finish(cid,None)
             halt_reason=self.get("halt_after_close")
             if halt_reason:
-                with self.j.db:self.put("halt_after_close",None)
-                self.halt(halt_reason)
+                with self.j.db:
+                    self.put("active",None)
+                    self.put("halt_after_close",None)
+                    self.put("halted",halt_reason)
+                    self.j.db.execute("UPDATE intents SET status='reconciled' WHERE cid=?",(cid,))
+                self.blocked=halt_reason;self.error=halt_reason;self.status="halted"
+            else:self.finish(cid,None)
             return False
         if active:
             if size==0:return self.recover_flat(active,orders,now)
