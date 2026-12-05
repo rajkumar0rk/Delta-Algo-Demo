@@ -221,14 +221,15 @@ class FastLane:
         l=self.lane;a=self.asset;now=time.time();self.last_eval=now
         h=self.signals.snapshot(a,now);live=h.get("latest_live")
         raw=raw_action(a,h,self.size)
-        if l.blocked and not (l.blocked=="flat_without_reconciled_exit" and self.size and not self.pending):
+        auto=bool(getattr(l,"can_recover",lambda:False)())
+        if l.blocked and not auto and not (l.blocked=="flat_without_reconciled_exit" and self.size and not self.pending):
             if not self.size and not self.pending and l.blocked in ("liquidation_verified","external_close_verified","exchange_forced_exit_verified","protective_stop_unverified"):
                 self.budget.release(a,now)
             self.status("halted",raw,live);return
         if self.stop.is_set():return
         r=self.account.get(now,self.after)
         if r is None:
-            self.ready=False;self.status("account_snapshot_stale",raw,live);return
+            self.ready=False;self.status("recovering" if auto or getattr(self.account,"error",None) else "account_snapshot_stale",raw,live,read_error=getattr(self.account,"error",None));return
         started,_,(p,orders)=r
         if self.checked!=started:
             self.ready=False;self.checked=started
@@ -237,14 +238,23 @@ class FastLane:
             try:
                 if l.blocked=="flat_without_reconciled_exit" and p["size"]!=0:
                     self.status("halted",raw,live);return
-                self.ready=l.reconcile(p,orders,time.time())
+                if auto:
+                    # Only attempt flat recovery with current public and wallet
+                    # data; no entry decision is allowed on the recovery tick.
+                    q,m=self.quotes.snapshot(a);current=time.time()
+                    self.budget.release(a,current)
+                    if live and q and m and 0<=current-q["timestamp"]<=2 and 0<=current-m[1]<=2 and self.budget.ready(current):
+                        l.recover_emergency(p,orders,current)
+                    else:l.recovery_reason="waiting_fresh_recovery_inputs"
+                    self.ready=False
+                else:self.ready=l.reconcile(p,orders,time.time())
             finally:
                 self.sync()
                 if not self.ready:self.after=time.time()
             if not self.pending and not self.size and not p["size"] and not orders:
                 self.budget.release(a,time.time())
             if not self.ready:
-                self.status("halted" if l.blocked else "pending_reconciliation",raw,live);return
+                self.status("recovering" if getattr(l,"can_recover",lambda:False)() or (not l.blocked and getattr(l,"recovery_reason",None)) else "halted" if l.blocked else "pending_reconciliation",raw,live);return
         if not self.ready or self.pending or l.blocked or p["size"]!=self.size:
             self.status("ownership_unverified",raw,live);return
         # A reconciliation GET or native stop action may have taken time.
@@ -306,7 +316,7 @@ class FastLane:
             wallet_ready=self.budget.ready(now),last_evaluation_at=self.last_eval,
             last_signal_age_ms=self.last_signal_ms,last_submit_ms=self.last_submit_ms,
             account_read_error=getattr(self.account,"error",None),wallet_read_error=self.budget.cache.error,
-            risk_warning=getattr(self.lane,"risk_warning",None),last_failure=getattr(self.lane,"last_failure",None),
+            risk_warning=getattr(self.lane,"risk_warning",None),last_failure=getattr(self.lane,"last_failure",None),recovery_reason=getattr(self.lane,"recovery_reason",None),
             **(self.signals.metrics(self.asset,now) if hasattr(self.signals,"metrics") else {}))
 
 def lane_worker(lane_factory,read_factory,asset,budget,signals,quotes,trace,stop,reports):

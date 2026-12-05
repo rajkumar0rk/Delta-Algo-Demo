@@ -50,6 +50,7 @@ def test_missing_risk_evidence_requests_owned_reduce_only_exit(tmp_path):
     assert not l.reconcile(dict(size=-5),orders,100.)
     assert len(writes)==1 and writes[0]["reduce_only"] is True and writes[0]["side"]=="buy" and writes[0]["size"]==5
     assert l.get("halt_after_close")=="protective_stop_unverified"
+    assert l.get("auto_recovery")["reason"]=="temporary_liquidation_evidence_unavailable"
     failure=l.get("last_failure")
     assert failure["reason"]=="liquidation_evidence_unavailable"
     assert failure["liquidation_evidence"]["source"]=="margined_positions"

@@ -13,6 +13,8 @@ from lead_lag_demo_fast import ReadCache,WalletBudget,Trace,wallet_available,lan
 from lead_lag_shared_signal import SharedSignals
 from lead_lag_exit_recovery import actual_liquidation,flat_exit_evidence,save_exit
 from lead_lag_failure_log import FailureLog,LoggedDemoSession,error_detail,position_fields,order_fields,scalar
+from lead_lag_auto_recovery import (COOLDOWN_S,PROBE_INTERVAL_S,REQUIRED_PROBES,REPEAT_WINDOW_S,transient_lookup,transient_risk,reviewed_legacy_exit,closed_pair_evidence,save_recovery)
+from delta import DeltaReadUnavailable,DeltaOrderNotFound
 
 WS="wss://socket-ind-pub.testnet.deltaex.org"
 
@@ -98,7 +100,9 @@ class Lane:
         self.j.db.execute("CREATE TABLE IF NOT EXISTS lane_state(k TEXT PRIMARY KEY,v TEXT)")
         self.j.db.commit()
         self.status="starting";self.error=None;self.last_check=0;self.next_check=0
-        self.failure_log=failure_log;self.last_failure=self.get("last_failure");self.risk_context={};self.blocked=self.get("halted");self.risk_warning=None;self.risk_checked=0.;self.risk_liq=None;self.risk_entry_cid=None;self.recovery_checked=0.
+        self.failure_log=failure_log;self.last_failure=self.get("last_failure");self.risk_context={};self.blocked=self.get("halted");self.risk_warning=None;self.risk_checked=0.;self.risk_liq=None;self.risk_entry_cid=None;self.recovery_checked=0.;self.recovery_reason=None;self.auto_probe_at=0.;self.auto_probe_count=0;self.last_verified_risk_at=0.;self.error=self.blocked
+        if reviewed_legacy_exit(self.asset,self.j.db,self.blocked,self.last_failure) and not self.get("auto_recovery"):
+            with self.j.db:self.put("auto_recovery",dict(reason="reviewed_legacy_emergency_exit",eligible_at=time.time()+COOLDOWN_S))
     def get(self,k):
         r=self.j.db.execute("SELECT v FROM lane_state WHERE k=?",(k,)).fetchone()
         return json.loads(r[0]) if r else None
@@ -112,6 +116,47 @@ class Lane:
         self.blocked=reason
         with self.j.db:self.put("halted",reason);self.put("last_failure",self.last_failure)
         self.status="halted";self.error=reason
+    def can_recover(self):
+        return bool(self.blocked=="protective_stop_unverified" and self.get("auto_recovery") and not self.get("active") and not self.pending())
+    def recover_emergency(self,p,orders,now):
+        if not self.can_recover():return False
+        plan=self.get("auto_recovery");self.recovery_reason=plan["reason"]
+        self.status="recovering"
+        if p["size"] or orders:
+            self.halt("foreign_position_or_orders_during_recovery",exchange_position=position_fields(p),open_order_count=len(orders));return False
+        if now<plan["eligible_at"] or now-self.auto_probe_at<PROBE_INTERVAL_S:return False
+        self.auto_probe_at=now
+        try:
+            # Fresh margined endpoint and per-product reads must agree on flat.
+            rows=self.api.account_positions()
+            if any(int(r.get("product_id",-1))==self.pid and float(r["size"])!=0 for r in rows):
+                self.auto_probe_count=0;return False
+            if position(self.api,self.pid)["size"] or active_orders(self.api,self.pid):
+                self.auto_probe_count=0;return False
+            if float(self.api.get_leverage(self.pid)["leverage"])!=LEVERAGE:raise SafetyError("recovery_leverage_mismatch")
+            proof=closed_pair_evidence(self.api,self.pid,self.j.db,self.asset,self.root/"audit-order-cache.json")
+            if self.j.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='auto_recovery_events'").fetchone():
+                if self.j.db.execute("SELECT 1 FROM auto_recovery_events WHERE close_cid=?",(proof["close_cid"],)).fetchone():raise SafetyError("recovery_already_consumed")
+                if self.j.db.execute("SELECT 1 FROM auto_recovery_events WHERE at>? LIMIT 1",(now-REPEAT_WINDOW_S,)).fetchone():raise SafetyError("recovery_repeat_circuit_breaker")
+            self.auto_probe_count+=1
+            if self.auto_probe_count<REQUIRED_PROBES:
+                self.event("recovery_probe","verified_flat",consecutive=self.auto_probe_count);return False
+            if position(self.api,self.pid)["size"] or active_orders(self.api,self.pid):raise SafetyError("recovery_exposure_changed")
+        except (DeltaReadUnavailable,DeltaOrderNotFound) as exc:
+            self.auto_probe_count=0;self.event("recovery_probe","read_retry",**error_detail(exc));return False
+        except SafetyError as exc:
+            self.auto_probe_count=0
+            self.halt("auto_recovery_integrity_failure",**error_detail(exc));return False
+        except Exception as exc:
+            self.auto_probe_count=0;self.event("recovery_probe","verification_failed",**error_detail(exc));return False
+        with self.j.db:
+            save_recovery(self.j.db,proof,plan["reason"],now)
+            self.put("auto_recovery",None);self.put("halted",None)
+        self.blocked=None;self.error=None;self.risk_warning=None;self.recovery_reason=None
+        self.status="reconciled";self.auto_probe_count=0
+        self.event("auto_recovery","resumed_after_verified_exit",critical=True,reason_detail=plan["reason"],contracts=proof["contracts"])
+        # Always wait for a new account snapshot before the next entry.
+        return False
     def pending(self):
         rows=self.j.db.execute("SELECT cid,action,payload,created FROM intents WHERE status!='reconciled'").fetchall()
         if len(rows)>1:raise SafetyError("multiple_unresolved_intents")
@@ -172,11 +217,14 @@ class Lane:
             try:result=get_order(self.api,cid,self.pid,payload)
             except Exception as exc:
                 self.event("reconciliation_failure","order_lookup_failed",action=action,intent_age_s=round(now-created,3),**error_detail(exc))
-                if now-created>30:self.halt("unresolved_exchange_order",action=action,**error_detail(exc))
+                if transient_lookup(exc):
+                    self.recovery_reason="awaiting_original_order_evidence";self.status="recovering"
+                elif isinstance(exc,SafetyError) or now-created>30:self.halt("unresolved_exchange_order",action=action,**error_detail(exc))
                 return False
             if result is None:
-                if now-created>30:self.halt("unresolved_exchange_order")
+                self.recovery_reason="awaiting_terminal_order_state";self.status="recovering"
                 return False
+            self.recovery_reason=None
             o,filled=result
             if action.startswith("OPEN"):
                 sign=1 if payload["side"]=="buy" else -1
@@ -219,8 +267,14 @@ class Lane:
                     self.put("halt_after_close",None)
                     self.put("halted",halt_reason)
                     self.j.db.execute("UPDATE intents SET status='reconciled' WHERE cid=?",(cid,))
-                self.event("safety_halt",halt_reason,critical=True,context=self.last_failure)
-                self.blocked=halt_reason;self.error=halt_reason;self.status="halted"
+                if self.get("auto_recovery"):
+                    with self.j.db:
+                        plan=self.get("auto_recovery");plan["eligible_at"]=now+COOLDOWN_S;self.put("auto_recovery",plan)
+                    self.recovery_reason=plan["reason"];self.status="recovering"
+                    self.event("recovery_started",plan["reason"],critical=True,cooldown_s=COOLDOWN_S)
+                else:
+                    self.event("safety_halt",halt_reason,critical=True,context=self.last_failure);self.status="halted"
+                self.blocked=halt_reason;self.error=halt_reason
             else:self.finish(cid,None)
             return False
         if active:
@@ -237,14 +291,14 @@ class Lane:
                 return False
             side="buy" if size>0 else "sell"
             if self.risk_entry_cid!=active["entry_cid"]:
-                self.risk_entry_cid=active["entry_cid"];self.risk_checked=0.;self.risk_liq=None;self.risk_context={}
+                self.risk_entry_cid=active["entry_cid"];self.risk_checked=0.;self.risk_liq=None;self.risk_context={};self.last_verified_risk_at=0.
             if now-self.risk_checked>=5:
                 self.risk_checked=now
                 self.risk_context={}
                 began=time.monotonic()
                 try:
                     self.risk_liq=actual_liquidation(self.api,p,self.pid,active["entry"],side,self.risk_context)
-                    self.risk_warning=None
+                    self.risk_warning=None;self.last_verified_risk_at=now
                 except Exception as exc:
                     self.risk_liq=None;self.risk_warning="liquidation_price_unverified"
                     self.risk_context.update(error_detail(exc))
@@ -260,7 +314,8 @@ class Lane:
                 safe=False;failure_reason="liquidation_evidence_unavailable" if self.risk_liq is None else "stop_calculation_failed"
                 self.risk_context["calculation_error"]=error_detail(exc)
             if not safe:
-                context=dict(at=time.time(),reason=failure_reason,side=side,contracts=size,entry_price=active["entry"],actual_liquidation_price=self.risk_liq,required_stop=desired,exchange_stop=scalar(old),provisional_stop=scalar(active.get("stop_price")),buffer=1 if self.asset=="BTC" else .2,tick=self.tick,leverage=LEVERAGE,maintenance_margin_pct=scalar(self.product.get("maintenance_margin")),native_order=order_fields(orders[0]),liquidation_evidence=self.risk_context)
+                recoverable=failure_reason=="liquidation_evidence_unavailable" and transient_risk(self.risk_context)
+                context=dict(at=time.time(),recoverable=recoverable,reason=failure_reason,side=side,contracts=size,entry_price=active["entry"],actual_liquidation_price=self.risk_liq,required_stop=desired,exchange_stop=scalar(old),provisional_stop=scalar(active.get("stop_price")),buffer=1 if self.asset=="BTC" else .2,tick=self.tick,leverage=LEVERAGE,maintenance_margin_pct=scalar(self.product.get("maintenance_margin")),native_order=order_fields(orders[0]),liquidation_evidence=self.risk_context)
                 self.last_failure=context
                 self.event("risk_failure",failure_reason,critical=True,context=context)
                 # A supplemental position endpoint can lag. Only the live
@@ -269,10 +324,12 @@ class Lane:
                 if fresh["size"]!=size:return False
                 with self.j.db:
                     self.put("last_failure",context);self.put("halt_after_close","protective_stop_unverified")
+                    self.put("auto_recovery",dict(reason="temporary_liquidation_evidence_unavailable",eligible_at=now+COOLDOWN_S) if recoverable else None)
                 self.submit("CLOSE_LONG" if size>0 else "CLOSE_SHORT",size)
                 return False
         elif size or orders:
             self.halt("foreign_position_or_orders",exchange_position=position_fields(p),open_order_count=len(orders));return False
+        self.recovery_reason=None
         return True
     def step(self,quotes,health,now):
         if self.blocked:return
@@ -361,7 +418,7 @@ def main():
     signal.signal(signal.SIGTERM,lambda *_:stop.set())
     signal.signal(signal.SIGINT,lambda *_:stop.set())
     failure_thread=threading.Thread(target=failure_log.run,args=(stop,),daemon=True);failure_thread.start()
-    failure_log.record("SHARED","startup","failure_logging_ready",critical=True,revision=7,rotation_bytes=524288,retained_files_per_lane=3)
+    failure_log.record("SHARED","startup","failure_logging_ready",critical=True,revision=8,rotation_bytes=524288,retained_files_per_lane=3)
     trace=Trace(state/"decision-audit.jsonl")
     trace_thread=threading.Thread(target=trace.run,args=(stop,),daemon=True);trace_thread.start()
     quotes=Quotes();threading.Thread(target=quotes.run,daemon=True).start()
@@ -384,7 +441,7 @@ def main():
         while not stop.is_set():
             report={"at":time.time(),"mode":"demo","order_writing_enabled":True,"account":"Subaccount 1",
                 "signal_source":"binance_delta_production_l1","demo_quote_role":"execution_safety_only",
-                "signal_revision":7,"streaming_execution":True,"shared_signal_stream":True,"signal_receiver_alive":signal_thread.is_alive(),"signal_interval_ms":50,
+                "signal_revision":8,"streaming_execution":True,"shared_signal_stream":True,"signal_receiver_alive":signal_thread.is_alive(),"signal_interval_ms":50,
                 "account_read_interval_ms":750,"decision_audit_dropped":trace.dropped,"failure_log_dropped":failure_log.dropped,"failure_log_suppressed":failure_log.suppressed,"failure_log_alive":failure_thread.is_alive(),
                 "delta_signal_transport":signals.delta_endpoint,"lanes":{}}
             for a,t in workers.items():
