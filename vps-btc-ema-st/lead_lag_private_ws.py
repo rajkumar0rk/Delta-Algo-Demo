@@ -35,7 +35,7 @@ class AccountShadow:
     def reset(self):
         with self.lock:
             self.generation+=1;self.authenticated=False;self.connected=False
-            self.positions={};self.position_snapshot=False;self.orders={s:{} for s in SYMBOLS};self.order_seq={}
+            self.positions={};self.position_snapshot=False;self.orders={s:{} for s in SYMBOLS};self.order_seq={};self.legacy_candidate=None
             self.fill_seq={};self.fill_position={};self.usd=None;self.last_heartbeat=0.;self.version=0
     def validate(self,row,s=None):
         if "user_id" in row and str(row["user_id"])!=self.uid:raise StreamFault("wrong_account")
@@ -60,9 +60,28 @@ class AccountShadow:
             if m.get("action")=="snapshot":
                 self.schemas["unscoped_orders_snapshot"]=self.schema(m)
                 self.counts["unscoped_orders_snapshot"]+=1
+                # Actual Demo returns {"type":"orders","action":"snapshot","result":[]}.
+                # Treat this as an observation, not a complete/sequence-verified
+                # account snapshot. Compare against REST, including empty states.
+                rows=m.get("result");candidate={s:{} for s in SYMBOLS}
+                if not isinstance(rows,list):raise StreamFault("legacy_snapshot_schema")
+                for row in rows:
+                    if not isinstance(row,dict):raise StreamFault("legacy_snapshot_schema")
+                    self.validate(row)
+                    rs=symbol(row)
+                    if rs is None:
+                        rs=next((sym for sym,pid in self.products.items() if str(pid)==str(row.get("product_id"))),None)
+                    if rs not in SYMBOLS:raise StreamFault("legacy_order_scope_unknown")
+                    self.validate(row,rs);k=order_key(row)
+                    if row.get("state") not in ("open","pending") or k in candidate[rs]:raise StreamFault("legacy_order_invalid")
+                    candidate[rs][k]=row
+                self.legacy_candidate=candidate
                 return
             raise StreamFault("unknown_order_symbol")
         action=m.get("action")
+        if action!="snapshot" and self.legacy_candidate is not None:
+            self.legacy_candidate=None
+            raise StreamFault("legacy_update_continuity_unverified")
         if action=="snapshot":
             if m.get("success") is not True or not isinstance(m.get("result"),list):raise StreamFault("invalid_order_snapshot")
             seq=integer(m["meta"]["seq_no"]);rows={}
@@ -110,6 +129,8 @@ class AccountShadow:
                 if m.get("success") is not True:raise StreamFault("authentication_failed")
                 self.authenticated=True
             elif t=="heartbeat":self.last_heartbeat=now
+            elif t=="subscriptions":
+                self.schemas["subscriptions"]=self.schema(m)
             elif t in ("positions","orders","margins","v2/user_trades"):
                 if not self.authenticated:raise StreamFault("private_before_auth")
                 self.counts[t]+=1;self.version+=1
@@ -131,17 +152,18 @@ class AccountShadow:
             elif t=="error" or m.get("success") is False:raise StreamFault("subscription_error")
     def view(self):
         with self.lock:
-            return dict(generation=self.generation,version=self.version,authenticated=self.authenticated,connected=self.connected,position_snapshot=self.position_snapshot,order_snapshots=sorted(self.order_seq),wallet_received=self.usd is not None,heartbeat_received=self.last_heartbeat>0,position_sizes={s:integer(self.positions.get(s,{}).get("size",0)) for s in SYMBOLS},order_counts={s:len(self.orders[s]) for s in SYMBOLS},fill_channels=sorted(self.fill_seq),messages=dict(self.counts),schemas=dict(self.schemas),execution_authority=False)
+            return dict(generation=self.generation,version=self.version,authenticated=self.authenticated,connected=self.connected,position_snapshot=self.position_snapshot,order_snapshots=sorted(self.order_seq),legacy_candidate_received=self.legacy_candidate is not None,sequence_verified=set(self.order_seq)==set(SYMBOLS),wallet_received=self.usd is not None,heartbeat_received=self.last_heartbeat>0,position_sizes={s:integer(self.positions.get(s,{}).get("size",0)) for s in SYMBOLS},order_counts={s:len(self.orders[s]) for s in SYMBOLS},fill_channels=sorted(self.fill_seq),messages=dict(self.counts),schemas=dict(self.schemas),execution_authority=False)
     def compare(self,positions,orders,wallet,token):
         """Only compare stable generations/versions across REST request. A
         matching sample is evidence, never a license to trade from the cache."""
         with self.lock:
             if token!=(self.generation,self.version) or not self.connected or not self.authenticated:return dict(comparable=False,reason="state_changed_during_read")
-            if not self.position_snapshot or set(self.order_seq)!=set(SYMBOLS):return dict(comparable=False,reason="snapshots_missing")
+            if not self.position_snapshot or (set(self.order_seq)!=set(SYMBOLS) and self.legacy_candidate is None):return dict(comparable=False,reason="snapshots_missing")
+            source=self.orders if set(self.order_seq)==set(SYMBOLS) else self.legacy_candidate
             p=all(integer(self.positions.get(s,{}).get("size",0))==integer(positions[s]["size"]) for s in SYMBOLS)
-            o=all(set(self.orders[s])=={order_key(r) for r in orders[s]} for s in SYMBOLS)
+            o=all(set(source[s])=={order_key(r) for r in orders[s]} for s in SYMBOLS)
             w=self.usd is not None and abs(self.usd-number(wallet))<=Decimal("0.000001")
-            return dict(comparable=True,positions_match=p,orders_match=o,wallet_match=w,wallet_observed=self.usd is not None)
+            return dict(comparable=True,positions_match=p,orders_match=o,wallet_match=w,wallet_observed=self.usd is not None,order_continuity_verified=set(self.order_seq)==set(SYMBOLS))
 def run_stream(cache,key,secret,stop,connect=None):
     connect=connect or websocket.create_connection
     delay=5
