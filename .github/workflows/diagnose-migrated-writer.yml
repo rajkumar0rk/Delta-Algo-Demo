@@ -48,6 +48,8 @@ jobs:
           lines=r.stdout.splitlines()
           patterns={"oom":r"oom|out of memory|memory pressure","killed":r"killed|status=9/KILL","import_error":r"ModuleNotFoundError|ImportError","permission":r"PermissionError|permission denied","missing_file":r"FileNotFoundError|No such file","sqlite":r"sqlite3\.|database is locked|database disk image","assertion":r"AssertionError","config":r"ValueError|configuration|invalid config","network":r"TimeoutError|ConnectionError|connection refused|timeout","authentication":r"authentication|401|403|invalid signature","identity":r"account.*mismatch|identity.*mismatch","ownership":r"ownership|unreconciled|unattributed","restart":r"scheduled restart|start request repeated","systemd_exit":r"main process exited|failed with result","traceback":r"Traceback"}
           counts={k:sum(bool(re.search(p,l,re.I)) for l in lines) for k,p in patterns.items()}
+          missing=sorted(set(m.group(1) for l in lines for m in re.finditer(r"ModuleNotFoundError: No module named [\x27\x22]([A-Za-z_][A-Za-z0-9_.]{0,80})[\x27\x22]",l)))
+          report("MISSING_MODULES",missing)
           types=sorted(set(m.group(1) for l in lines for m in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*(?:Error|Exception))\s*:",l)))
           statuses=sorted(set(m.group(1) for l in lines for m in re.finditer(r"status=([0-9]+(?:/[A-Z]+)?)",l)))
           report("WRITER_JOURNAL_CLASSIFICATION",dict(lines=len(lines),counts=counts,exception_types=types,exit_statuses=statuses))
