@@ -1,0 +1,40 @@
+name: Activate hybrid Demo private-account reader with guarded cutover
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/activate-subaccount1-hybrid.yml, deploy/activate_subaccount1_hybrid.py, vps-btc-ema-st/lead_lag_hybrid.py, vps-btc-ema-st/tests/test_lead_lag_hybrid.py]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps-migration
+  cancel-in-progress: false
+jobs:
+  repair:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      HOST: ${{ secrets.TARGET_VPS_HOST }}
+      USERNAME: ${{ secrets.TARGET_VPS_USER }}
+      KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      KNOWN: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify account stream cache safety and existing writer rules
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python -m pip install -r vps-btc-ema-st/requirements.txt pytest
+          (cd vps-btc-ema-st && python -m pytest -q tests/test_lead_lag_hybrid.py tests/test_lead_lag_private_ws.py tests/test_lead_lag_demo_fast.py tests/test_lead_lag_demo_poll_and_production.py tests/test_lead_lag_demo_bounded_entry.py tests/test_lead_lag_demo_orders.py)
+          python -m py_compile deploy/activate_subaccount1_hybrid.py
+      - name: Validate grouped API and guarded Demo writer cutover on migrated VPS
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)";trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$KEY" > "$d/key"
+          printf '%s\n' "$KNOWN" > "$d/known"
+          cp deploy/activate_subaccount1_hybrid.py vps-btc-ema-st/lead_lag_private_ws.py vps-btc-ema-st/lead_lag_hybrid.py "$d/"
+          opts=(-i "$d/key" -o "UserKnownHostsFile=$d/known" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15)
+          tar -cf - -C "$d" activate_subaccount1_hybrid.py lead_lag_private_ws.py lead_lag_hybrid.py | ssh "${opts[@]}" "$USERNAME@$HOST" 'set -eu; umask 077; tmp="$(mktemp -d)"; trap "rm -rf \"$tmp\"" EXIT; tar -xf - -C "$tmp"; export XDG_RUNTIME_DIR="/run/user/$(id -u)"; export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"; unit=delta-algo-demo-lead-lag-subaccount1.service; pid="$(systemctl --user show "$unit" -p MainPID --value)"; test "$pid" -gt 0; wd="$(systemctl --user show "$unit" -p WorkingDirectory --value)"; exe="$(tr "\000" "\n" < "/proc/$pid/cmdline" | head -n1)"; cd "$wd"; pp="$(tr "\000" "\n" < "/proc/$pid/environ" | sed -n "s/^PYTHONPATH=//p")"; export PYTHONPATH="$tmp:$wd:$wd/.lead-lag-deps:$pp"; "$exe" -c "import websocket; import lead_lag_demo_service; print(\"PILOT_DEPENDENCIES_VERIFIED\")"; "$exe" "$tmp/activate_subaccount1_hybrid.py" ' "$GITHUB_SHA"
