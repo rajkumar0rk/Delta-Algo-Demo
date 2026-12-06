@@ -1,0 +1,204 @@
+name: Restore checked non-secret cold runtime state to inactive stage
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/restore-final-cold-runtime-state.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps-migration
+  cancel-in-progress: false
+jobs:
+  restore:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+      TARGET_VPS_HOST: ${{ secrets.TARGET_VPS_HOST }}
+      TARGET_VPS_USER: ${{ secrets.TARGET_VPS_USER }}
+      TARGET_VPS_SSH_KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      TARGET_VPS_KNOWN_HOSTS: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - name: Copy validated structured state only; retain SQLite snapshots and credentials
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" > "$d/sk"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$d/sh"
+          printf '%s\n' "$TARGET_VPS_SSH_KEY" > "$d/tk"
+          printf '%s\n' "$TARGET_VPS_KNOWN_HOSTS" > "$d/th"
+          opts=(-o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15)
+          src=("${opts[@]}" -i "$d/sk" -o "UserKnownHostsFile=$d/sh" -p "${VPS_PORT:-22}" "$VPS_USER@$VPS_HOST")
+          dst=("${opts[@]}" -i "$d/tk" -o "UserKnownHostsFile=$d/th" "$TARGET_VPS_USER@$TARGET_VPS_HOST")
+          ssh "${src[@]}" 'sha256sum /etc/machine-id' > "$d/source-id"
+          ssh "${dst[@]}" 'sha256sum /etc/machine-id' > "$d/target-id"
+          ! cmp -s "$d/source-id" "$d/target-id"
+          cat > "$d/receive.py" <<'PY'
+          import os,sys,subprocess,tarfile,json,hashlib,stat,tempfile,shutil
+          from pathlib import Path,PurePosixPath
+          os.umask(0o077)
+          h=Path.home()
+          stage=h/"delta-migration-stage/149b55fde1ff1ddba8e8abfa2d41793e8c1e6aec"
+          base=stage/"delta-algo-demo/shared"
+          assert not (h/"delta-algo-demo").exists() and not (h/"delta-algo-demo").is_symlink()
+          os.environ.setdefault("XDG_RUNTIME_DIR",f"/run/user/{os.getuid()}")
+          os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS","unix:path="+os.environ["XDG_RUNTIME_DIR"]+"/bus")
+          def idle():
+              r=subprocess.check_output(["systemctl","--user","list-units","--type=service","--state=running","--no-legend","delta-algo-demo*","delta-lead-lag-subaccount1-fill-audit*"],text=True)
+              assert not r.strip(),"destination_services_running"
+              assert subprocess.run(["systemctl","is-active","--quiet","btc-market-data.service"]).returncode==0
+          def path(rel):
+              p=PurePosixPath(rel)
+              assert not p.is_absolute() and ".." not in p.parts and p.suffix in (".json",".jsonl",".csv")
+              assert not any(x.startswith(".") or x.endswith(".env") or x=="lane-env" for x in p.parts)
+              dest=base.joinpath(*p.parts)
+              assert dest.resolve().is_relative_to(base.resolve())
+              for q in (dest,*dest.parents):
+                  if q==base.parent:break
+                  assert not q.is_symlink()
+              return dest
+          def sha(p):
+              with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          idle()
+          assert json.loads((stage/"inactive-assembly.json").read_text())["latest_database_snapshot_restored"]
+          ledger=json.loads((h/"delta-migration-ledgers/c191c0be80af51578886c63b7493c22aede28c64/backup-manifest.json").read_text())
+          assert len(ledger["ledgers"])==76
+          def verify_db():
+              for e in ledger["ledgers"]:
+                  p=base/e["path"]
+                  assert p.is_file() and not p.is_symlink() and sha(p)==e["sha256"],"database_changed"
+          verify_db()
+          with tempfile.TemporaryDirectory(prefix="cold-state-",dir=stage) as tmp:
+              tmp=Path(tmp); files={}; total=0; manifest=None
+              with tarfile.open(fileobj=sys.stdin.buffer,mode="r|") as t:
+                  for m in t:
+                      assert m.isfile() and 0<=m.size<=32*2**20
+                      if m.name=="manifest.json":
+                          assert manifest is None
+                          manifest=json.load(t.extractfile(m));continue
+                      assert m.name.startswith("files/")
+                      rel=m.name[6:];dest=path(rel)
+                      assert rel not in files
+                      total+=m.size
+                      assert total<=128*2**20 and len(files)<4000
+                      p=tmp/str(len(files));data=t.extractfile(m).read()
+                      assert len(data)==m.size
+                      p.write_bytes(data); files[rel]=p
+              assert manifest and manifest["source_stopped"] and manifest["archive_sha256"]=="8fdc6542defc98fefdebf0d2887e6f541f7e135c4012e9f7dd3875439ba0247e"
+              assert set(files)==set(manifest["files"]) and files
+              for rel,p in files.items():
+                  assert sha(p)==manifest["files"][rel]
+                  dest=path(rel)
+                  assert not dest.exists() or dest.is_file()
+              idle()
+              saved=stage/"pre-cold-state-restore"
+              saved.mkdir(mode=0o700,exist_ok=True)
+              assert not saved.is_symlink()
+              restored=0; unchanged=0; preserved=0
+              for rel,p in files.items():
+                  dest=path(rel);dest.parent.mkdir(parents=True,exist_ok=True)
+                  if dest.exists():
+                      if sha(dest)==sha(p):unchanged+=1;continue
+                      prior=saved/rel
+                      assert prior.resolve().is_relative_to(saved.resolve()) and not prior.is_symlink()
+                      prior.parent.mkdir(parents=True,exist_ok=True)
+                      if not prior.exists():shutil.copyfile(dest,prior);prior.chmod(0o600)
+                      preserved+=1
+                  fd,name=tempfile.mkstemp(prefix=".cold-",dir=dest.parent)
+                  try:
+                      with os.fdopen(fd,"wb") as f:f.write(p.read_bytes());f.flush();os.fsync(f.fileno())
+                      os.replace(name,dest)
+                  finally:
+                      if os.path.exists(name):os.unlink(name)
+                  assert sha(dest)==manifest["files"][rel]
+                  restored+=1
+              verify_db();idle()
+              result=dict(restored=restored,unchanged=unchanged,prior_versions_preserved=preserved,bytes=total,databases_unchanged=76,screening_skips=manifest["skips"],source_stopped=True,target_services_started=False,collector_active=True,private_config_unchanged=True,requires_reconciliation_and_startup_checks=True)
+              (stage/"cold-state-restored.json").write_text(json.dumps(result))
+              print("COLD_STATE_RESTORE",json.dumps(result),flush=True)
+          PY
+          # Only the receiver program is passed in the command argument; no data or credentials in arguments.
+          receiver="$(base64 -w0 "$d/receive.py")"
+          ssh "${src[@]}" 'python3 -' <<'PY' | ssh "${dst[@]}" "python3 -c 'import base64;exec(base64.b64decode(\"$receiver\"))'"
+          import os,sys,subprocess,tarfile,json,hashlib,re,io,csv,collections
+          from pathlib import Path,PurePosixPath
+          os.umask(0o077)
+          h=Path.home();root=h/"delta-algo-demo/shared"
+          os.environ.setdefault("XDG_RUNTIME_DIR",f"/run/user/{os.getuid()}")
+          os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS","unix:path="+os.environ["XDG_RUNTIME_DIR"]+"/bus")
+          def idle():
+              r=subprocess.check_output(["systemctl","--user","list-units","--type=service","--state=running","--no-legend","delta-algo-demo*","delta-lead-lag-subaccount1-fill-audit*"],text=True)
+              assert not r.strip(),"source_services_running"
+          idle()
+          a=h/"delta-backup/shared-final.tar.gz"
+          assert a.is_file() and not a.is_symlink()
+          with a.open("rb") as f:digest=hashlib.file_digest(f,"sha256").hexdigest()
+          assert digest=="8fdc6542defc98fefdebf0d2887e6f541f7e135c4012e9f7dd3875439ba0247e"
+          sensitive=re.compile(r"api.?key|api.?secret|password|passwd|credential|access.?token|refresh.?token|private.?key|authorization|signature|(^|_)secret($|_)|(^|_)token($|_)",re.I)
+          # Inspect credential-bearing environment files locally only, solely to prevent their values
+          # from appearing in exported state. No values, hashes, or names from their contents are printed.
+          values=set()
+          for p in [root/".env",h/"delta-algo-demo/current/vps-btc-ema-st/.env",*list((root/"lane-env").glob("*.env"))]:
+              if not p.is_file() or p.stat().st_size>1024*1024:continue
+              for line in p.read_text(errors="strict").splitlines():
+                  if "=" not in line or line.lstrip().startswith("#"):continue
+                  k,v=line.split("=",1)
+                  if sensitive.search(k.strip()):
+                      v=v.strip().strip("'"+chr(34))
+                      if len(v)>=8:values.add(v.encode())
+          allowed={"state","lead-lag-subaccount1","lead-lag","lead-continuity","lead-lag-publishers","grouped-l2","l2-relay","l2-clients","market-data","paper-execution","paper-runtime","operations-v4","runtime-health-v2","dashboard-subaccount1","retired-strategies","retired-xaut-lead-lag","xaut","r8","r6-rsi","oi-expansion","flow-reversal-r19","flow-reversal-r23","eth-rsi","eth-rsi-d","btc-rsi-ab","btc-rsi-d","rsi-version-c","guarded-execution"}
+          excluded={"releases","release","deps","dependencies","site-packages","analysis","tests","test","__pycache__","lane-env","node_modules","logs","venv","lib","bin","include","dist-info","websocket","aiohttp","requests","numpy","pandas"}
+          skips=collections.Counter(); files={};total=0
+          def safe(x):
+              if isinstance(x,dict):
+                  return all(not sensitive.search(str(k)) and safe(v) for k,v in x.items())
+              if isinstance(x,list):return all(safe(y) for y in x)
+              if isinstance(x,str):
+                  return not re.search(r"-----BEGIN .*PRIVATE KEY-----|Bearer [A-Za-z0-9._-]{8,}|https?://[^/\s]+:[^/@\s]+@",x,re.I)
+              return True
+          with tarfile.open(a,"r:gz") as t,tarfile.open(fileobj=sys.stdout.buffer,mode="w|") as out:
+              for m in t:
+                  p=PurePosixPath(m.name)
+                  assert not p.is_absolute() and ".." not in p.parts and p.parts[0]=="shared"
+                  if not m.isfile() or len(p.parts)<3:continue
+                  rel=PurePosixPath(*p.parts[1:])
+                  if rel.parts[0] not in allowed or rel.suffix not in (".json",".jsonl",".csv"):continue
+                  if any(x in excluded or x.startswith(".") or x.endswith(".env") or x.endswith(".dist-info") or x.endswith(".egg-info") or re.fullmatch("[a-f0-9]{40}",x) for x in rel.parts):continue
+                  if sensitive.search(str(rel)) or re.search(r"auth|private|credential",str(rel),re.I):
+                      skips["sensitive_path"]+=1;continue
+                  if m.size>32*2**20:skips["size"]+=1;continue
+                  b=t.extractfile(m).read()
+                  if any(v in b for v in values):
+                      skips["credential_value"]+=1;continue
+                  try:
+                      s=b.decode("utf-8")
+                      if rel.suffix==".json":
+                          ok=safe(json.loads(s))
+                      elif rel.suffix==".jsonl":
+                          ok=all(safe(json.loads(l)) for l in s.splitlines() if l.strip())
+                      else:
+                          rd=csv.DictReader(io.StringIO(s))
+                          ok=bool(rd.fieldnames) and not any(sensitive.search(k or "") for k in rd.fieldnames) and all(safe(row) for row in rd)
+                      if not ok:skips["sensitive_or_unstructured"]+=1;continue
+                  except (ValueError,UnicodeError,TypeError,RecursionError,csv.Error):
+                      skips["parse_failure"]+=1;continue
+                  key=str(rel)
+                  assert key not in files
+                  total+=len(b);assert total<=128*2**20 and len(files)<4000
+                  files[key]=hashlib.sha256(b).hexdigest()
+                  item=tarfile.TarInfo("files/"+key);item.size=len(b);item.mode=0o600
+                  out.addfile(item,io.BytesIO(b))
+              idle()
+              assert files
+              b=json.dumps(dict(files=files,skips=skips,source_stopped=True,archive_sha256=digest)).encode()
+              item=tarfile.TarInfo("manifest.json");item.size=len(b);item.mode=0o600
+              out.addfile(item,io.BytesIO(b))
+          PY
