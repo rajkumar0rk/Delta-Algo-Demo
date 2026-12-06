@@ -1,0 +1,177 @@
+name: Install guarded automatic boot recovery on migrated VPS
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/install-migrated-boot-recovery.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps-migration
+  cancel-in-progress: false
+jobs:
+  install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    env:
+      HOST: ${{ secrets.TARGET_VPS_HOST }}
+      USERNAME: ${{ secrets.TARGET_VPS_USER }}
+      KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      KNOWN: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - name: Install boot timer without starting or restarting any running trading service
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$KEY" > "$d/key"
+          printf '%s\n' "$KNOWN" > "$d/known"
+          cat > "$d/boot.py" <<'PY'
+          """Automatic cold boot recovery; no one-time CPU override.
+          Never stop/restart a running writer, reset halts, or place orders here.
+          """
+          import json,os,re,subprocess,time,urllib.request
+          from pathlib import Path
+          root=Path.home()/"delta-algo-demo"
+          stage=Path.home()/"delta-migration-stage/149b55fde1ff1ddba8e8abfa2d41793e8c1e6aec"
+          writer="delta-algo-demo-lead-lag-subaccount1.service"
+          order=["delta-algo-demo-dashboard.service","delta-algo-demo-market-data.service","delta-algo-demo-resilient-market-data.service","delta-algo-demo-shared-l2.service","delta-algo-demo-btc-grouped-l2.service","delta-algo-demo-xaut-l2.service","delta-algo-demo-btc-lead-lag.service","delta-algo-demo-eth-lead-lag.service","delta-algo-demo-paper-execution-ledger.service","delta-algo-demo-runtime-observer.service","delta-algo-demo@ETH_futures_paper15m.service","delta-algo-demo@ETH_options_1h.service"]
+          def report(tag,d):print(tag,json.dumps(d),flush=True)
+          def ctl(*a):
+              p=subprocess.run(["systemctl","--user",*a],capture_output=True,text=True,timeout=30)
+              if p.returncode:raise RuntimeError("systemctl_"+a[0]+":"+a[-1])
+              return p.stdout.strip()
+          def active(n):return ctl("show",n,"-p","ActiveState","--value")=="active"
+          def collector():return subprocess.run(["systemctl","is-active","--quiet","btc-market-data.service"]).returncode==0
+          def mem():return {k:int(v.split()[0])/1024 for k,v in (l.split(":",1) for l in Path("/proc/meminfo").read_text().splitlines()) if k in ("MemAvailable","SwapTotal","SwapFree")}
+          def ticks():return [int(x) for x in Path("/proc/stat").read_text().splitlines()[0].split()[1:9]]
+          def wait(fn,seconds,label):
+              end=time.monotonic()+seconds
+              while True:
+                  if fn():return
+                  if time.monotonic()>=end:raise RuntimeError(label)
+                  time.sleep(5)
+          def resources(min_ram):
+              m=mem();ok=collector() and m["MemAvailable"]>=min_ram and m["SwapTotal"]>=1020 and os.getloadavg()[0]<4
+              report("BOOT_RESOURCE_CHECK",dict(available_mib=round(m["MemAvailable"],1),swap_mib=round(m["SwapTotal"],1),load=round(os.getloadavg()[0],2),collector_active=collector(),passed=ok))
+              return ok
+          def verify_writer_command():
+              c=ctl("show",writer,"-p","ExecStart","--value")
+              env=ctl("show",writer,"-p","Environment","--value")
+              return "--enable-demo-orders" in c and bool(re.search(r"(?:^|\s)MODE=demo(?:\s|$)",env)) and not re.search(r"MODE=live",env,re.I)
+          mark=json.loads((stage/"migration-started.json").read_text())
+          assert mark["source_fenced"] and mark["writer_demo_only"] and mark["destination_running_services"]==13
+          assert set(json.loads((stage/"source-inventory.json").read_text())["running_units"])==set(order)|{writer}
+          assert re.search(r"^TRADING_ENABLED=false$",(root/"shared/.env").read_text(),re.M)
+          assert verify_writer_command()
+          if active(writer):
+              report("BOOT_RECOVERY_NOOP",dict(writer_already_running=True))
+              raise SystemExit(0)
+          wait(collector,90,"collector_not_ready")
+          for n in order:
+              if not active(n):
+                  wait(lambda:resources(128),45,"paper_boot_resource_guard:"+n)
+                  assert "--enable-demo-orders" not in ctl("show",n,"-p","ExecStart","--value")
+                  ctl("start","--no-block",n)
+                  wait(lambda:active(n),30,"paper_service_failed:"+n)
+              assert not active(writer)
+          expected={"ETH_futures_paper15m","BTC-LEAD-LAG-L1","ETH-LEAD-LAG-L1","BTC-OI-RETEST-R8-FROZEN","XAUT-OI-EXPANSION-R6-FROZEN","XAUT-FLOW-REVERSAL-R19-FROZEN"}
+          paused={"BTC_rsi14_version_c","btc_rsi14_fixed_trailing","btc_rsi14_chandelier","btc_rsi14_swing_chandelier_d","eth_rsi14_fixed_trailing","eth_rsi14_chandelier","eth_rsi14_continuation","eth_rsi14_swing_chandelier_d"}
+          writer_ids={"BTC-LEAD-LAG-L1-SUB1","ETH-LEAD-LAG-L1-SUB1"}
+          def paper_ready():
+              try:
+                  with urllib.request.urlopen("http://127.0.0.1:8765/api/dashboard",timeout=12) as r:d=json.load(r)
+                  lanes=d["lanes"];by={x["id"]:x for x in lanes}
+                  return len(lanes)==16 and set(by)==expected|paused|writer_ids and all(by[i].get("state")=="healthy" and not by[i].get("halted") for i in expected) and all(by[i].get("state")=="paused" for i in paused)
+              except (OSError,KeyError,ValueError,TypeError):return False
+          wait(paper_ready,90,"paper_boot_health_not_verified")
+          for _ in range(3):
+              a=ticks();time.sleep(10);b=ticks();diff=[y-x for x,y in zip(a,b)];total=max(1,sum(diff))
+              steal=100*diff[7]/total;idle=100*diff[3]/total
+              report("BOOT_WRITER_CPU",dict(steal_pct=round(steal,2),idle_pct=round(idle,2)))
+              assert steal<20 and idle>=15 and resources(128),"writer_boot_cpu_guard"
+          # Reconcile all Demo identities and require flat accounts; never
+          # bypass a position or pending-order mismatch on reboot.
+          venv=root/"current/vps-btc-ema-st/.venv/bin/python"
+          probe=r'''import time,hmac,hashlib,json,sys,os
+          from pathlib import Path
+          from dotenv import dotenv_values
+          import requests
+          root=Path(sys.argv[1]);shared=root/"shared"; ids={}
+          for label,path in (("main",shared/".env"),("subaccount_1",shared/"lane-env/multi_btc_a.env"),("subaccount_2",shared/"lane-env/multi_btc_b.env")):
+              assert path.is_file() and not path.is_symlink() and path.stat().st_uid==os.getuid() and not path.stat().st_mode&0o077
+              e=dotenv_values(path,interpolate=False)
+              assert e.get("MODE","demo").lower()=="demo"
+              s=requests.Session()
+              def get(p):
+                  stamp=str(int(time.time()))
+                  sig=hmac.new(e["DELTA_DEMO_API_SECRET"].encode(),("GET"+stamp+p).encode(),hashlib.sha256).hexdigest()
+                  r=s.get("https://cdn-ind.testnet.deltaex.org"+p,headers={"api-key":e["DELTA_DEMO_API_KEY"],"timestamp":stamp,"signature":sig,"Accept":"application/json"},timeout=(3,8),allow_redirects=False)
+                  assert r.status_code==200 and r.json()["success"] is True,"demo_read_rejected"
+                  return r.json()["result"]
+              try:
+                  profile=get("/v2/profile");pref=get("/v2/users/trading_preferences")
+                  uid=str(profile["id"]);assert uid==str(pref["user_id"])
+                  if label=="main":assert uid==str(json.loads((shared/"lead-lag-subaccount1/ownership.json").read_text())["main_uid"])
+                  else:
+                      assert uid==str(e["EXPECTED_DELTA_ACCOUNT_ID"]) and profile["margin_mode"]=="isolated"
+                  pos=get("/v2/positions/margined");orders=get("/v2/orders?states=open%2Cpending")
+                  assert isinstance(pos,list) and isinstance(orders,list)
+                  assert not any(float(p["size"])!=0 for p in pos) and not orders,"demo_account_not_flat"
+                  ids[label]=uid
+              finally:s.close()
+          assert len(set(ids.values()))==3
+          print("DEMO_ACCOUNTS_FLAT")
+          '''
+          p=subprocess.run([str(venv),"-I","-c",probe,str(root)],capture_output=True,text=True,timeout=115)
+          assert p.returncode==0 and p.stdout.strip()=="DEMO_ACCOUNTS_FLAT","fresh_account_verification_failed"
+          report("ACCOUNT_RECONCILIATION",dict(authenticated=3,distinct=True,flat=3,orders_submitted=0))
+          assert resources(128) and paper_ready() and not active(writer) and verify_writer_command(),"writer_boot_final_guard"
+          ctl("start","--no-block",writer)
+          wait(lambda:active(writer),30,"writer_boot_start_failed")
+          report("BOOT_WRITER_STARTED",dict(mode="demo",real_money=False))
+          PY
+          python3 -m py_compile "$d/boot.py"
+          cat > "$d/install.py" <<'PY'
+          import json,os,subprocess,sys
+          from pathlib import Path
+          h=Path.home();root=h/"delta-algo-demo";stage=h/"delta-migration-stage/149b55fde1ff1ddba8e8abfa2d41793e8c1e6aec"
+          os.umask(0o077)
+          os.environ.setdefault("XDG_RUNTIME_DIR",f"/run/user/{os.getuid()}")
+          os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS","unix:path="+os.environ["XDG_RUNTIME_DIR"]+"/bus")
+          def ctl(*a):return subprocess.check_output(["systemctl","--user",*a],text=True,timeout=35).strip()
+          mark=json.loads((stage/"migration-started.json").read_text());assert mark["destination_running_services"]==13 and mark["writer_health_verified"]
+          units=json.loads((stage/"source-inventory.json").read_text())["running_units"]
+          assert len(units)==13
+          before={u:ctl("show",u,"-p","MainPID","--value") for u in units}
+          assert all(x.isdigit() and int(x)>0 for x in before.values())
+          assert subprocess.run(["systemctl","is-active","--quiet","btc-market-data.service"]).returncode==0
+          assert subprocess.check_output(["loginctl","show-user",str(os.getuid()),"-p","Linger","--value"],text=True).strip()=="yes"
+          p=root/"shared/ops/migration-guarded-boot.py";p.parent.mkdir(parents=True,exist_ok=True)
+          assert p.parent.resolve().is_relative_to(root.resolve()) and not p.is_symlink()
+          incoming=Path(__file__).with_name("boot.py").read_bytes()
+          compile(incoming,str(p),"exec")
+          if p.exists():assert p.read_bytes()==incoming,"existing_boot_script_conflict"
+          else:p.write_bytes(incoming);p.chmod(0o600)
+          udir=h/".config/systemd/user"
+          service=udir/"delta-migration-guarded-boot.service"
+          timer=udir/"delta-migration-guarded-boot.timer"
+          assert not any(c.isspace() for c in str(p))
+          configs={service:"[Unit]\nDescription=Guarded Delta Demo recovery after VPS boot\n[Service]\nType=oneshot\nExecStart=/usr/bin/python3 "+str(p)+"\nTimeoutStartSec=900\nUMask=0077\n",timer:"[Unit]\nDescription=Run guarded Delta Demo recovery once per user manager startup\n[Timer]\nOnStartupSec=45s\nAccuracySec=5s\nUnit=delta-migration-guarded-boot.service\n[Install]\nWantedBy=timers.target\n"}
+          for f,data in configs.items():
+              assert not f.is_symlink()
+              if f.exists():assert f.read_text()==data,"existing_boot_unit_conflict"
+              else:f.write_text(data);f.chmod(0o644)
+          subprocess.run(["systemd-analyze","--user","verify",str(service),str(timer)],capture_output=True,check=True,timeout=45)
+          ctl("daemon-reload");ctl("enable",timer.name)
+          assert ctl("is-enabled",timer.name)=="enabled"
+          assert before=={u:ctl("show",u,"-p","MainPID","--value") for u in units}
+          assert subprocess.run(["systemctl","is-active","--quiet","btc-market-data.service"]).returncode==0
+          print("GUARDED_BOOT_INSTALLED",json.dumps(dict(timer_enabled=True,started_now=False,bots_unchanged=13,cpu_guard_enforced=True,account_flatness_required=True,reboot_tested=False)),flush=True)
+          PY
+          python3 -m py_compile "$d/install.py"
+          receiver='import sys,tarfile,tempfile,subprocess,os;from pathlib import Path;os.umask(0o077);d=tempfile.TemporaryDirectory(prefix="delta-boot-");p=Path(d.name);t=tarfile.open(fileobj=sys.stdin.buffer,mode="r|");seen=set();exec("for m in t:\n assert m.isfile() and m.name in {\"boot.py\",\"install.py\"} and m.name not in seen and m.size < 1048576\n seen.add(m.name); (p/m.name).write_bytes(t.extractfile(m).read())");assert len(seen)==2;sys.exit(subprocess.call([sys.executable,str(p/"install.py")]))'
+          encoded="$(printf '%s' "$receiver" | base64 -w0)"
+          tar -C "$d" -cf - boot.py install.py | ssh -i "$d/key" -o "UserKnownHostsFile=$d/known" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 "$USERNAME@$HOST" "python3 -c 'import base64;exec(base64.b64decode(\"$encoded\"))'"
