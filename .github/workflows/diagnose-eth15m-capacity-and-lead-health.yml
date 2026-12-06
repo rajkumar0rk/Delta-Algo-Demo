@@ -1,0 +1,81 @@
+name: Inspect ETH activation hold and four Lead-Lag health alerts
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/diagnose-eth15m-capacity-and-lead-health.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps-migration
+  cancel-in-progress: false
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    env:
+      HOST: ${{ secrets.TARGET_VPS_HOST }}
+      USERNAME: ${{ secrets.TARGET_VPS_USER }}
+      KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      KNOWN: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - name: Read actual services, health endpoints and CPU pressure
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$KEY" > "$d/key"
+          printf '%s\n' "$KNOWN" > "$d/known"
+          ssh -i "$d/key" -o "UserKnownHostsFile=$d/known" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 "$USERNAME@$HOST" 'python3 -' <<'PY'
+          import os,time,json,subprocess,urllib.request,concurrent.futures
+          from pathlib import Path
+          h=Path.home();root=h/"delta-algo-demo"
+          os.environ.setdefault("XDG_RUNTIME_DIR",f"/run/user/{os.getuid()}")
+          os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS","unix:path="+os.environ["XDG_RUNTIME_DIR"]+"/bus")
+          def out(tag,d):print(tag,json.dumps(d),flush=True)
+          def ctl(*a):return subprocess.run(["systemctl","--user",*a],capture_output=True,text=True,timeout=25).stdout.strip()
+          names=["delta-algo-demo-btc-lead-lag.service","delta-algo-demo-eth-lead-lag.service","delta-algo-demo-lead-lag-subaccount1.service","delta-algo-demo-eth15m-exit-variants.service","delta-algo-demo-dashboard.service"]
+          def props(n):
+              s=ctl("show",n,"-p","ActiveState","-p","SubState","-p","Result","-p","NRestarts","-p","MainPID","-p","CPUUsageNSec","-p","MemoryCurrent")
+              return dict(l.split("=",1) for l in s.splitlines() if "=" in l)
+          def cpu():return list(map(int,Path("/proc/stat").read_text().splitlines()[0].split()[1:9]))
+          a=cpu();p0={n:props(n) for n in names};t=time.monotonic()
+          def get(port,path,timeout):
+              start=time.monotonic()
+              try:
+                  with urllib.request.urlopen(f"http://127.0.0.1:{port}"+path,timeout=timeout) as r:d=json.load(r)
+                  return d,round(time.monotonic()-start,3),None
+              except Exception as e:return None,round(time.monotonic()-start,3),type(e).__name__
+          def paper(port):
+              for timeout in (1,8):
+                  d,elapsed,err=get(port,"/health",timeout)
+                  d=d or {}
+                  market=d.get("market",{}) or {}
+                  out("LEAD_HEALTH",dict(port=port,timeout=timeout,elapsed=elapsed,error=err,loop_age_s=d.get("loop_age_s"),connected=d.get("connected"),market={k:market.get(k) for k in ("quote_age_s","mark_age_s","funding_age_s","product_age_s")}))
+          def writer():
+              f=root/"shared/lead-lag-subaccount1/health.json"
+              try:
+                  d=json.loads(f.read_text());out("WRITER_HEALTH",dict(age_s=round(time.time()-d.get("at",0),2),lanes={k:{f:v.get(f) for f in ("status","worker_alive","live_signal_ready","wallet_ready","demo_quote_age") } for k,v in d.get("lanes",{}).items() if k in ("BTC","ETH")}))
+              except Exception as e:out("WRITER_HEALTH_ERROR",type(e).__name__)
+          def dashboard():
+              d,elapsed,err=get(8765,"/api/dashboard",25)
+              out("DASHBOARD_HEALTH",dict(elapsed=elapsed,error=err,lanes=[{k:x.get(k) for k in ("id","state","service_state","heartbeat_age_seconds","market_data_status")} for x in (d or {}).get("lanes",[])]))
+          with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+              fs=[ex.submit(paper,8774),ex.submit(paper,8775),ex.submit(writer),ex.submit(dashboard)]
+              for f in fs:f.result()
+          if time.monotonic()-t<8:time.sleep(8-(time.monotonic()-t))
+          b=cpu();p1={n:props(n) for n in names};dt=time.monotonic()-t;delta=[y-x for x,y in zip(a,b)]
+          out("CPU_RESOURCE",dict(steal_pct=round(100*delta[7]/max(1,sum(delta)),2),idle_pct=round(100*delta[3]/max(1,sum(delta)),2),load=os.getloadavg(),pressure=Path("/proc/pressure/cpu").read_text().splitlines()[0]))
+          for n in names:
+              p=p1[n];out("SERVICE",dict(unit=n,active=p.get("ActiveState"),sub=p.get("SubState"),restarts=p.get("NRestarts"),result=p.get("Result"),cpu_pct=round(max(0,int(p.get("CPUUsageNSec") or 0)-int(p0[n].get("CPUUsageNSec") or 0))/1e9/dt*100,2) if str(p.get("CPUUsageNSec")).isdigit() and str(p0[n].get("CPUUsageNSec")).isdigit() else None))
+          marker=root/"shared/eth15m-exit-variants/activation-status.json"
+          if marker.is_file():
+              m=json.loads(marker.read_text());out("ETH_ACTIVATION",dict(status=m.get("status"),ids=m.get("ids")))
+          # Count relevant journal classifications without emitting order IDs or free-form payloads.
+          for n in names[:3]:
+              q=subprocess.run(["journalctl","--user","-u",n,"--since","-20min","--no-pager","-n","300","-o","cat"],capture_output=True,text=True,timeout=25).stdout.lower()
+              terms=("timeout","connection refused","stale","gap","rate limit","429","traceback","database is locked","oom","killed","heartbeat","audit","degraded")
+              out("JOURNAL_COUNTS",dict(unit=n,counts={k:q.count(k) for k in terms if k in q}))
+          PY
