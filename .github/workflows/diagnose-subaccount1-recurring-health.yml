@@ -1,0 +1,82 @@
+name: Inspect recurring BTC and ETH Subaccount 1 health alerts
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/diagnose-subaccount1-recurring-health.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps-migration
+  cancel-in-progress: false
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    env:
+      HOST: ${{ secrets.TARGET_VPS_HOST }}
+      USERNAME: ${{ secrets.TARGET_VPS_USER }}
+      KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      KNOWN: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - name: Sample writer readiness and report exact alert causes without changes
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$KEY" > "$d/key"
+          printf '%s\n' "$KNOWN" > "$d/known"
+          ssh -i "$d/key" -o "UserKnownHostsFile=$d/known" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 "$USERNAME@$HOST" 'python3 -' <<'PY'
+          import os,time,json,subprocess,collections,math
+          from pathlib import Path
+          root=Path.home()/"delta-algo-demo";state=root/"shared/lead-lag-subaccount1"
+          unit="delta-algo-demo-lead-lag-subaccount1.service"
+          os.environ.setdefault("XDG_RUNTIME_DIR",f"/run/user/{os.getuid()}")
+          os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS","unix:path="+os.environ["XDG_RUNTIME_DIR"]+"/bus")
+          def out(tag,**d):print(tag,json.dumps(d),flush=True)
+          def ctl(*a):
+              p=subprocess.run(["systemctl","--user",*a],capture_output=True,text=True,timeout=20)
+              if p.returncode:raise RuntimeError("systemctl_"+a[0])
+              return p.stdout.strip()
+          def read(path):
+              try:return json.loads(path.read_text())
+              except (OSError,ValueError):return {}
+          def age(ts):
+              try:
+                  d=time.time()-float(ts)
+                  return round(d,3) if math.isfinite(d) else None
+              except (TypeError,ValueError):return None
+          def cpu():return list(map(int,Path("/proc/stat").read_text().splitlines()[0].split()[1:9]))
+          def numeric(d):
+              return {k:v for k,v in (d or {}).items() if isinstance(v,(int,float,bool)) and (not isinstance(v,float) or math.isfinite(v))}
+          def category(x):
+              # Only short categorical labels; no raw exceptions/credentials.
+              return x if isinstance(x,str) and len(x)<=80 and all(c.isalnum() or c in "_-." for c in x) else None
+          before=ctl("show",unit,"-p","MainPID","-p","ActiveState","-p","NRestarts")
+          out("WRITER_SERVICE_BEFORE",properties=before)
+          counts={a:collections.Counter() for a in ("BTC","ETH")};causes={a:collections.Counter() for a in counts};samples={a:[] for a in counts}
+          stale={a:0 for a in counts};unready={a:0 for a in counts}
+          prev=cpu()
+          for i in range(25):
+              now=time.time();h=read(state/"health.json");audit=read(state/"fill-audit.json")
+              data={}
+              for a in counts:
+                  v=h.get("lanes",{}).get(a,{})
+                  status=category(v.get("status")) or "missing_status"
+                  counts[a][status]+=1
+                  ha=age(h.get("at"));ea=age(v.get("last_evaluation_at"))
+                  x=dict(status=status,worker_alive=v.get("worker_alive"),heartbeat_age_s=ha,evaluation_age_s=ea,owned_size=v.get("owned_size"),pending=v.get("pending"),live_signal_ready=v.get("live_signal_ready"),account_snapshot_age_s=v.get("account_snapshot_age_s"),wallet_ready=v.get("wallet_ready"),demo_quote_age=v.get("demo_quote_age"),demo_mark_age=v.get("demo_mark_age"),account_read_error=category(v.get("account_read_error")),wallet_read_error=category(v.get("wallet_read_error")),recovery_reason=category(v.get("recovery_reason")),error=category(v.get("error")),risk_warning=category(v.get("risk_warning")),account_read_metrics=numeric(v.get("account_read_metrics")),wallet_read_metrics=numeric(v.get("wallet_read_metrics")))
+                  for k in ("account_read_error","wallet_read_error","recovery_reason","error","risk_warning"):
+                      if x[k]:causes[a][k+":"+x[k]]+=1
+                  if ha is None or not 0<=ha<=15 or ea is None or not 0<=ea<=15:stale[a]+=1
+                  if v.get("worker_alive") is not True or v.get("live_signal_ready") is not True or v.get("account_snapshot_age_s") is None:unready[a]+=1
+                  data[a]=x
+              current=cpu();d=[y-x for x,y in zip(prev,current)];prev=current;total=max(1,sum(d))
+              out("WRITER_HEALTH_SAMPLE",sample=i,steal_pct=round(100*d[7]/total,2),idle_pct=round(100*d[3]/total,2),audit_age_s=age(audit.get("checked_at")),lanes=data)
+              if i<24:time.sleep(2)
+          after=ctl("show",unit,"-p","MainPID","-p","ActiveState","-p","NRestarts")
+          out("WRITER_HEALTH_SUMMARY",samples_per_lane=25,status_counts=counts,causes=causes,stale_samples=stale,unready_samples=unready,writer_unchanged=before==after)
+          out("WRITER_SERVICE_AFTER",properties=after)
+          PY
