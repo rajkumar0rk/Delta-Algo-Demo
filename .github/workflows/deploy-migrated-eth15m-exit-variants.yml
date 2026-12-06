@@ -1,0 +1,220 @@
+name: Deploy two ETH15M paper exit lanes on migrated VPS
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/deploy-migrated-eth15m-exit-variants.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps-migration
+  cancel-in-progress: false
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      HOST: ${{ secrets.TARGET_VPS_HOST }}
+      USERNAME: ${{ secrets.TARGET_VPS_USER }}
+      KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      KNOWN: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test both exit rules without trading credentials
+        run: |
+          python -m pip install -r vps-btc-ema-st/requirements.txt pytest
+          cd vps-btc-ema-st
+          python -m pytest -q tests/test_eth15m_exit_variants.py
+          python -m py_compile eth15m_exit_variants.py
+      - name: Stage isolated shared-feed service and activate only on safe capacity
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)";trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$KEY" > "$d/key"
+          printf '%s\n' "$KNOWN" > "$d/known"
+          cp vps-btc-ema-st/eth15m_exit_variants.py "$d/"
+          cat > "$d/install.py" <<'PY'
+          import os,sys,json,math,time,subprocess,urllib.request,sqlite3,tempfile,re,stat
+          from pathlib import Path
+          h=Path.home();root=h/"delta-algo-demo";stage=h/"delta-migration-stage/149b55fde1ff1ddba8e8abfa2d41793e8c1e6aec"
+          os.environ.setdefault("XDG_RUNTIME_DIR",f"/run/user/{os.getuid()}")
+          os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS","unix:path="+os.environ["XDG_RUNTIME_DIR"]+"/bus")
+          unit="delta-algo-demo-eth15m-exit-variants.service"
+          original="delta-algo-demo@ETH_futures_paper15m.service"
+          dash="delta-algo-demo-dashboard.service"
+          ids=("ETH_futures_paper15m_3atr_2r","ETH_futures_paper15m_3atr_protect")
+          def ctl(*a):
+              p=subprocess.run(["systemctl","--user",*a],capture_output=True,text=True,timeout=45)
+              if p.returncode:raise RuntimeError("systemctl_"+a[0]+":"+a[-1])
+              return p.stdout.strip()
+          def pid(n):return ctl("show",n,"-p","MainPID","--value")
+          def active(n):return ctl("show",n,"-p","ActiveState","--value")=="active"
+          def get(path):
+              with urllib.request.urlopen("http://127.0.0.1:8765"+path,timeout=25) as r:return json.load(r)
+          def report(tag,d):print(tag,json.dumps(d),flush=True)
+          def write(p,data,mode=0o600):
+              assert not p.is_symlink()
+              if isinstance(data,str):data=data.encode()
+              fd,tmp=tempfile.mkstemp(prefix=".eth15m-",dir=p.parent)
+              try:
+                  with os.fdopen(fd,"wb") as f:f.write(data);f.flush();os.fsync(f.fileno())
+                  os.chmod(tmp,mode);os.replace(tmp,p)
+              finally:
+                  if os.path.exists(tmp):os.unlink(tmp)
+          def safe(s):return s and not any(c.isspace() or c in "'\";\\%$" for c in s)
+          marker=json.loads((stage/"migration-started.json").read_text())
+          assert marker["writer_demo_only"] and marker["source_fenced"]
+          retained=json.loads((stage/"source-inventory.json").read_text())["running_units"]
+          assert len(retained)==13 and all(active(n) for n in retained)
+          before={n:pid(n) for n in retained}
+          assert subprocess.run(["systemctl","is-active","--quiet","btc-market-data.service"]).returncode==0
+          assert re.search(r"^TRADING_ENABLED=false$",(root/"shared/.env").read_text(),re.M)
+          wd=Path(ctl("show",original,"-p","WorkingDirectory","--value")).resolve()
+          args=Path("/proc/"+before[original]+"/cmdline").read_bytes().decode().rstrip(chr(0)).split(chr(0))
+          python=args[0]
+          assert wd.is_relative_to(root.resolve()) and Path(python).is_absolute() and Path(python).is_file()
+          assert (wd/"signals.py").is_file()
+          oldpp=next((x.split("=",1)[1] for x in Path("/proc/"+before[original]+"/environ").read_bytes().decode().split(chr(0)) if x.startswith("PYTHONPATH=")),"")
+          pp=":".join(x for x in (str(wd),oldpp) if x)
+          runtime=root/"shared/eth15m-exit-variants";runtime.mkdir(mode=0o700,exist_ok=True)
+          assert runtime.resolve().is_relative_to(root.resolve())
+          runner=runtime/"eth15m_exit_variants.py"
+          raw=(Path(__file__).parent/"eth15m_exit_variants.py").read_bytes()
+          compile(raw,str(runner),"exec")
+          state=(root/"shared/state/demo").resolve()
+          assert state.is_dir() and state.is_relative_to(root.resolve())
+          assert all(safe(s) for s in (python,str(wd),pp,str(runtime),str(state)))
+          if active(unit):
+              assert runner.read_bytes()==raw,"running_variant_update_requires_flat_verification"
+          else:write(runner,raw)
+          env=dict(os.environ,MODE="demo",TRADING_ENABLED="false",DELTA_RESILIENT_PUBLIC_FEED="1",PYTHONPATH=pp)
+          # Import only public market, paper quote and SQLite modules.
+          subprocess.run([python,"-c","import sys;sys.path.insert(0,sys.argv[1]);import eth15m_exit_variants as m;assert len(m.IDS)==2",str(runtime)],cwd=wd,env=env,check=True,capture_output=True,timeout=40)
+          udir=h/".config/systemd/user";uf=udir/unit
+          conf=f"""[Unit]
+          Description=ETH 15M fixed 2R and profit protection paper lanes (shared feed)
+          After=delta-algo-demo-resilient-market-data.service
+          [Service]
+          Type=simple
+          WorkingDirectory={wd}
+          Environment=MODE=demo TRADING_ENABLED=false DELTA_RESILIENT_PUBLIC_FEED=1 PYTHONPATH={pp} PYTHONUNBUFFERED=1
+          ExecStart={python} {runner} --state-root {state}
+          Restart=on-failure
+          RestartSec=15
+          Nice=10
+          CPUWeight=10
+          CPUQuota=20%
+          MemoryHigh=100M
+          MemoryMax=160M
+          UMask=0077
+          NoNewPrivileges=true
+          """
+          if uf.exists():assert uf.read_text()==conf,"unexpected_unit_drift"
+          else:write(uf,conf)
+          ctl("daemon-reload")
+          subprocess.run(["systemd-analyze","--user","verify",str(uf)],check=True,capture_output=True,timeout=30)
+          report("EXIT_VARIANTS_STAGED",dict(ids=ids,one_process=True,separate_wallets=True,original_unchanged=True,cpu_quota_pct=20,memory_max_mib=160))
+          def cpu():
+              return list(map(int,Path("/proc/stat").read_text().splitlines()[0].split()[1:9]))
+          def mem():
+              return int(re.search(r"^MemAvailable:\s+(\d+)",Path("/proc/meminfo").read_text(),re.M).group(1))//1024
+          samples=[]
+          for _ in range(3):
+              a=cpu();time.sleep(3);b=cpu();d=[y-x for x,y in zip(a,b)];total=sum(d)
+              samples.append(dict(steal=round(100*d[7]/max(1,total),2),idle=round(100*d[3]/max(1,total),2),available_mib=mem(),load=round(os.getloadavg()[0],2)))
+          safe_capacity=all(x["steal"]<20 and x["idle"]>=15 and x["available_mib"]>=220 and x["load"]<4 for x in samples)
+          report("EXIT_VARIANTS_CPU_GUARD",dict(samples=samples,passed=safe_capacity))
+          if not safe_capacity and not active(unit):
+              write(runtime/"activation-status.json",json.dumps(dict(status="staged_capacity_hold",samples=samples,ids=ids)))
+              report("EXIT_VARIANTS_STAGED_CAPACITY_HOLD",dict(running=False,reason="cpu_or_memory_guard",existing_pids_unchanged=all(pid(n)==before[n] for n in retained)))
+              sys.exit(0)
+          # Preflight dashboard source and prepare exact additions. Existing
+          # integrated Subaccount 1 overlay is left intact.
+          dw=Path(ctl("show",dash,"-p","WorkingDirectory","--value")).resolve()
+          backend=dw/"dashboard_grouped_l2.py"
+          assert backend.is_file() and backend.resolve().is_relative_to(root.resolve())
+          original_source=backend.read_text()
+          anchor="BY_ID={l.id:l for l in LANES}"
+          if "EXIT_VARIANT_LANES=" not in original_source:
+              assert original_source.count(anchor)==1,"dashboard_inventory_anchor"
+              block="""EXIT_VARIANT_LANES=(
+              Lane("ETH_futures_paper15m_3atr_2r","ETH","futures","15M","futures_paper","ETH_futures_paper15m_3atr_2r","ETH · Futures 15M · Fixed 2R"),
+              Lane("ETH_futures_paper15m_3atr_protect","ETH","futures","15M","futures_paper","ETH_futures_paper15m_3atr_protect","ETH · Futures 15M · Profit protection"),
+          )
+          LANES=LANES+EXIT_VARIANT_LANES
+          """
+              patched=original_source.replace(anchor,block+anchor,1)
+              config="def _config(lane):\n"
+              assert patched.count(config)==1
+              patched=patched.replace(config,config+"""    if lane in EXIT_VARIANT_LANES:
+                  protected=lane.id.endswith("_protect")
+                  return {"MODE":"demo","ASSET":"ETH","MARKET":"futures","TRADING_ENABLED":False,"FUTURES_PAPER_ENABLED":True,"FUTURES_STRATEGY_PROFILE":lane.id,"PORTFOLIO_BUDGET_USD":100,"MARGIN_PER_TRADE_USD":10,"LEVERAGE":100,"MARGIN_MODE":"portfolio","SL_ATR":3,"TP_R":2,"PROFIT_LOCK_R":1.75 if protected else None,"TRAIL_R":1.5 if protected else None,"PRELIQ_STOP_ENABLED":True},STATE_ROOT/lane.state_name,None
+          """,1)
+              service='    sysd=units.get(service)'
+              assert patched.count(service)==1
+              patched=patched.replace(service,'    if lane in EXIT_VARIANT_LANES:service="'+unit+'"\n'+service,1)
+              compile(patched,str(backend),"exec")
+          else:patched=original_source
+          boot=root/"shared/ops/migration-guarded-boot.py"
+          bootold=boot.read_text()
+          # At reboot original guarded writer admission still checks the
+          # exact pre-existing 16 lanes; experimental paper lanes start only
+          # under a separate admission check, never before the writer.
+          banchor="lanes="
+          line=[l for l in bootold.splitlines() if "len(lanes)==16" in l]
+          assert len(line)==1
+          if "ETH_futures_paper15m_3atr_2r" not in bootold:
+              target=line[0];indent=target[:len(target)-len(target.lstrip())]
+              bootnew=bootold.replace(target,indent+'lanes=[x for x in lanes if x.get("id") not in '+repr(ids)+']\n'+indent+'by={x["id"]:x for x in lanes}\n'+target,1)
+              compile(bootnew,str(boot),"exec")
+          else:bootnew=bootold
+          # Verify the new paper runner before changing dashboard inventory.
+          if not active(unit):ctl("start","--no-block",unit)
+          deadline=time.monotonic()+100
+          def ready():
+              for id in ids:
+                  p=state/id/"bot.sqlite3"
+                  if not p.is_file():return False
+                  try:
+                      with sqlite3.connect(p.as_uri()+"?mode=ro",uri=True,timeout=3) as c:
+                          def val(k):
+                              row=c.execute("SELECT value FROM kv WHERE key=?",(k,)).fetchone()
+                              return json.loads(row[0]) if row else None
+                          hb=val("heartbeat")
+                          if not hb or hb.get("market_data_status")!="healthy" or hb.get("trading_enabled") is not False or not 0<=time.time()-hb["now"]<12:return False
+                          assert val("exit_variant_identity")["id"]==id
+                  except (sqlite3.Error,TypeError,KeyError):return False
+              return active(unit)
+          while not ready():
+              if time.monotonic()>deadline:raise RuntimeError("variant_heartbeat_not_healthy")
+              time.sleep(3)
+          report("EXIT_VARIANTS_RUNNING",dict(ids=ids,healthy=True,order_writes=False))
+          # Do not alter original app or writer. Dashboard-only restart.
+          if patched!=original_source:
+              backup=backend.with_name(backend.name+".before-eth15m-exit-variants")
+              if not backup.exists():write(backup,original_source)
+              write(backend,patched,stat.S_IMODE(backend.stat().st_mode))
+              write(boot,bootnew,stat.S_IMODE(boot.stat().st_mode))
+              ctl("restart",dash)
+          deadline=time.monotonic()+90
+          while True:
+              try:
+                  d=get("/api/dashboard");by={x["id"]:x for x in d["lanes"]}
+                  if len(by)==18 and all(i in by and by[i]["state"]=="healthy" and by[i]["order_writes"] is False for i in ids):break
+              except Exception:pass
+              if time.monotonic()>deadline:raise RuntimeError("dashboard_variant_inventory_not_verified")
+              time.sleep(3)
+          for id in ids:
+              data=get("/api/dashboard/history?lane="+id+"&kind=trades&limit=1")
+              assert data.get("lane")==id
+          assert all(pid(n)==before[n] for n in retained if n!=dash)
+          assert subprocess.run(["systemctl","is-active","--quiet","btc-market-data.service"]).returncode==0
+          write(runtime/"active-dashboard.json",json.dumps(dict(ids=ids,unit=unit,order_writes=False)))
+          write(runtime/"activation-status.json",json.dumps(dict(status="active",ids=ids)))
+          report("EXIT_VARIANTS_DEPLOYED",dict(ids=ids,services_added=1,independent_lanes=2,dashboard_count=18,existing_trading_pids_unchanged=True,collector=True,boot_auto_activation=False))
+          PY
+          python -m py_compile "$d/install.py"
+          opts=(-i "$d/key" -o "UserKnownHostsFile=$d/known" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15)
+          tar -cf - -C "$d" install.py eth15m_exit_variants.py | ssh "${opts[@]}" "$USERNAME@$HOST" 'set -eu; umask 077; tmp="$(mktemp -d)"; trap "rm -rf \"$tmp\"" EXIT; tar -xf - -C "$tmp"; python3 "$tmp/install.py"'
