@@ -1,0 +1,34 @@
+name: Repair ETH variants dashboard and guarded activation
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/repair-eth15m-dashboard-and-admit.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps-migration
+  cancel-in-progress: false
+jobs:
+  repair:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      HOST: ${{ secrets.TARGET_VPS_HOST }}
+      USERNAME: ${{ secrets.TARGET_VPS_USER }}
+      KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      KNOWN: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate and apply scoped dashboard repair
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python -m py_compile deploy/repair_eth15m_capacity_dashboard.py
+          bash -n deploy/watch_demo_health_readonly_20261123.sh
+          bash -n deploy/verify_complete_runtime.sh
+          umask 077
+          d="$(mktemp -d)";trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$KEY" > "$d/key"
+          printf '%s\n' "$KNOWN" > "$d/known"
+          ssh -i "$d/key" -o "UserKnownHostsFile=$d/known" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 "$USERNAME@$HOST" 'set -eu; umask 077; tmp="$(mktemp -d)"; trap "rm -rf \"$tmp\"" EXIT; cat > "$tmp/repair.py"; python3 "$tmp/repair.py"' < deploy/repair_eth15m_capacity_dashboard.py
