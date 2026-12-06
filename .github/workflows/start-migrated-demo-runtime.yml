@@ -12,7 +12,7 @@ concurrency:
 jobs:
   activate:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 18
     env:
       VPS_HOST: ${{ secrets.VPS_HOST }}
       VPS_USER: ${{ secrets.VPS_USER }}
@@ -150,10 +150,44 @@ jobs:
           assert not active(writer),"writer_already_running_requires_read_only_verification"
           ledger=json.loads((h/"delta-migration-ledgers/c191c0be80af51578886c63b7493c22aede28c64/backup-manifest.json").read_text())
           assert len(ledger["ledgers"])==76
+          # The installation already verified the cold hashes before the first
+          # activation attempt. Paper workers may have committed valid data in
+          # the meantime; never rewind those databases to old snapshots.
+          snapshot=h/"delta-migration-ledgers/c191c0be80af51578886c63b7493c22aede28c64"
+          for e in ledger["ledgers"]:
+              p=root/"shared"/e["path"];original=snapshot/e["path"]
+              assert p.is_file() and not p.is_symlink()
+              assert original.is_file() and not original.is_symlink() and sha(original)==e["sha256"],"original_snapshot_changed"
           if not active_units():
+              resume=stage/"pre-persistent-startup-ledgers"
+              resume.mkdir(mode=0o700,exist_ok=True)
+              assert not resume.is_symlink()
+              changed=0
               for e in ledger["ledgers"]:
                   p=root/"shared"/e["path"]
-                  assert p.is_file() and not p.is_symlink() and sha(p)==e["sha256"],"pre_start_ledger_mismatch"
+                  if sha(p)!=e["sha256"]:changed+=1
+                  q=resume/e["path"]
+                  assert q.resolve().is_relative_to(resume.resolve()) and not q.is_symlink()
+                  q.parent.mkdir(parents=True,exist_ok=True)
+                  with sqlite3.connect(p.as_uri()+"?mode=ro",uri=True,timeout=10) as db:
+                      assert db.execute("PRAGMA quick_check").fetchall()==[("ok",)],"runtime_db_integrity_failed"
+                      if not q.exists():
+                          with sqlite3.connect(q) as target:
+                              db.backup(target)
+                              assert target.execute("PRAGMA quick_check").fetchall()==[("ok",)]
+                          q.chmod(0o600)
+              report("RESUME_LEDGERS",dict(checked=76,changed_since_cold_snapshot=changed,original_backup_preserved=True))
+          # Keep the user manager alive after Actions disconnects. Without
+          # linger, systemd stops all user units at the last logout.
+          user=str(os.getuid())
+          def linger_enabled():
+              r=subprocess.run(["loginctl","show-user",user,"-p","Linger","--value"],capture_output=True,text=True,timeout=15)
+              return r.returncode==0 and r.stdout.strip()=="yes"
+          if not linger_enabled():
+              p=subprocess.run(["sudo","-n","loginctl","enable-linger",user],capture_output=True,text=True,timeout=20)
+              assert p.returncode==0,"enable_user_linger_failed"
+          assert linger_enabled(),"user_linger_not_persistent"
+          report("USER_MANAGER_PERSISTENCE",dict(linger=True,services_survive_ssh_disconnect=True))
           # Restore the intentional RSI pause definitions, with their original
           # never-start conditions. Do not install enablement symlinks.
           stageunits=stage/".config/systemd/user"
@@ -187,7 +221,7 @@ jobs:
               p=root/"shared/lane-env"/name
               assert p.is_file() and not p.is_symlink() and re.search(r"^TRADING_ENABLED=false$",p.read_text(),re.M)
           resources(500 if not active_units() else 128)
-          order=["delta-algo-demo-market-data.service","delta-algo-demo-resilient-market-data.service","delta-algo-demo-shared-l2.service","delta-algo-demo-btc-grouped-l2.service","delta-algo-demo-xaut-l2.service","delta-algo-demo-btc-lead-lag.service","delta-algo-demo-eth-lead-lag.service","delta-algo-demo-paper-execution-ledger.service","delta-algo-demo-runtime-observer.service","delta-algo-demo@ETH_futures_paper15m.service","delta-algo-demo@ETH_options_1h.service","delta-algo-demo-dashboard.service"]
+          order=["delta-algo-demo-dashboard.service","delta-algo-demo-market-data.service","delta-algo-demo-resilient-market-data.service","delta-algo-demo-shared-l2.service","delta-algo-demo-btc-grouped-l2.service","delta-algo-demo-xaut-l2.service","delta-algo-demo-btc-lead-lag.service","delta-algo-demo-eth-lead-lag.service","delta-algo-demo-paper-execution-ledger.service","delta-algo-demo-runtime-observer.service","delta-algo-demo@ETH_futures_paper15m.service","delta-algo-demo@ETH_options_1h.service"]
           assert set(order)|{writer}==units
           for name in order:
               deps=ctl("list-dependencies","--plain","--all","--no-pager",name)
@@ -197,7 +231,7 @@ jobs:
               if not active(name):
                   ctl("start",name);started.append(name)
               wait_for(lambda:active(name),"service_not_active:"+name,20)
-              time.sleep(2)
+              time.sleep(5)
               assert active(name),"service_exited:"+name
               assert not active(writer),"writer_started_indirectly"
               assert not (active_units()-units),"unexpected_active_units"
@@ -272,7 +306,8 @@ jobs:
           resources()
           assert active_units()==units,"service_inventory_mismatch"
           assert all(active(n) for n in units)
-          result=dict(source_fenced=True,destination_running_services=13,paused_rsi=8,collector_active=True,writer_demo_only=True,writer_health_verified=True,global_trading_disabled=True,boot_enablement_pending=True)
+          assert linger_enabled()
+          result=dict(source_fenced=True,destination_running_services=13,paused_rsi=8,collector_active=True,writer_demo_only=True,writer_health_verified=True,global_trading_disabled=True,persistent_user_manager=True,boot_enablement_pending=True)
           (stage/"migration-started.json").write_text(json.dumps(result))
           report("MIGRATION_STARTUP_COMPLETE",result)
           PY
