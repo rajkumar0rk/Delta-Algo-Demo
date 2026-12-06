@@ -88,12 +88,16 @@ jobs:
           assert local.get("DELTA_DEMO_API_KEY") and local.get("DELTA_DEMO_API_SECRET")
           local={k:v for k,v in local.items() if not k.startswith("DELTA_LIVE") and k!="LIVE_TRADING_ACK"}
           assert m["settings"].get("MODE","demo")=="demo"
-          assert m["settings"].get("TRADING_ENABLED","false").lower() in ("false","0","no")
+          assert m["enabled_count"]==0,"source_autostart_not_disabled"
+          original_global_trading=m["settings"].get("TRADING_ENABLED","false").lower() in ("true","1","yes")
           # Use destination-local credentials only. Restore explicitly typed nonsecret
           # configuration values from source; never replace local credential values.
           merged=dict(local);merged.update(m["settings"])
           merged["MODE"]="demo"
-          assert merged.get("TRADING_ENABLED","false").lower() in ("false","0","no")
+          # Both retained paper lanes explicitly disable trading. The only retained
+          # Demo writer has a dedicated unit and explicit order-enable argument.
+          merged["TRADING_ENABLED"]="false"
+          print("GLOBAL_TRADING_GUARD",json.dumps(dict(source_global_enabled=original_global_trading,destination_global_enabled=False)),flush=True)
           shared=app/"shared"; lane=shared/"lane-env"
           assert shared.is_dir() and not shared.is_symlink() and lane.is_dir() and not lane.is_symlink()
           for n in ("ETH_futures_paper15m.env","ETH_options_1h.env"):
@@ -160,7 +164,7 @@ jobs:
               assert (root/"shared/lead-lag-subaccount1/ownership.json").is_file(),"writer_ownership_missing"
               assert len(json.loads((root/"shared/retired-strategies/retired.json").read_text())["ids"])==15
               idle()
-              result=dict(promoted=True,installed_units=len(m["units"]),unit_files=len(files),databases=76,local_config_installed=True,source_stopped=True,source_fenced=False,enabled_services=0,target_services_started=False,collector_active=True)
+              result=dict(promoted=True,installed_units=len(m["units"]),unit_files=len(files),databases=76,local_config_installed=True,source_stopped=True,source_fenced=False,source_autostart_disabled=True,enabled_services=0,target_services_started=False,collector_active=True)
               (stage/"promotion-ready.json").write_text(json.dumps(result))
               print("INACTIVE_PROMOTION_READY",json.dumps(result),flush=True)
           except BaseException:
