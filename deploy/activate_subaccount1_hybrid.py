@@ -117,10 +117,13 @@ passed=0;failed=0;skipped=Counter();mismatches=0;attempts=0
 try:
     verify_account(a,uid,json.loads((state/"ownership.json").read_text())["main_uid"],other)
     pids=tuple(int(product_spec(a,asset)["id"]) for asset in ("BTC","ETH"))
+    # Protocol parity uses authenticated ordinary reads, not execution
+    # snapshots. Separately verify short-timeout grouped read readiness.
     poll=PollDelta(a)
-    deadline=time.monotonic()+120
+    deadline=time.monotonic()+180
+    fast_ok=0;fast_failed=0;fast_ms=[]
     next_probe=0.
-    while time.monotonic()<deadline and attempts<6 and passed<3 and not mismatches:
+    while time.monotonic()<deadline and attempts<8 and (passed<3 or fast_ok<2) and not mismatches:
         try:
             h=json.loads((state/"health.json").read_text())
             lanes=h.get("lanes",{})
@@ -141,30 +144,39 @@ try:
             # this read-only order parity experiment. Limit extra API load.
             # Deployment still independently verifies current_flat/exchange_flat.
             attempts+=1;next_probe=time.monotonic()+15
-            first=complete_orders(poll,pids)
-            separate={p:active_orders(poll,p) for p in pids}
+            first=complete_orders(a,pids)
+            separate={p:active_orders(a,p) for p in pids}
             fields=("id","product_id","state","size","unfilled_size","reduce_only","side","stop_price","stop_order_type","stop_trigger_method")
             def canonical(rows):return sorted(tuple(str(r.get(k)) for k in fields) for r in rows)
-            second=complete_orders(poll,pids)
+            second=complete_orders(a,pids)
             if any(canonical(first[p])!=canonical(second[p]) for p in pids):
                 skipped["orders_changed_during_read"]+=1
             elif any(canonical(first[p])!=canonical(separate[p]) for p in pids):
                 mismatches+=1
                 print("HYBRID_GROUPED_PARITY_MISMATCH",flush=True)
-            elif any(position(poll,p)["size"]!=0 for p in pids):
+            elif any(position(a,p)["size"]!=0 for p in pids):
                 skipped["exchange_not_flat"]+=1
             else:
                 passed+=1
                 print("HYBRID_GROUPED_MATCH",passed,flush=True)
+                try:
+                    t=time.monotonic()
+                    short=complete_orders(poll,pids)
+                    ms=round((time.monotonic()-t)*1000,3)
+                    if ms<=2000 and all(canonical(short[p])==canonical(second[p]) for p in pids):
+                        fast_ok+=1;fast_ms.append(ms)
+                    else:fast_failed+=1
+                except Exception as e:
+                    fast_failed+=1;print("HYBRID_FAST_PROBE_FAILURE",getattr(e,"reason",type(e).__name__),flush=True)
         except Exception as e:
             failed+=1;print("HYBRID_GROUPED_READ_FAILURE",getattr(e,"reason",str(e) if type(e).__name__=="SafetyError" else type(e).__name__),flush=True)
             next_probe=max(next_probe,time.monotonic()+15)
         time.sleep(2)
-    print("HYBRID_GROUPED_PILOT",json.dumps(dict(matches=passed,failed=failed,skipped=dict(skipped),mismatches=mismatches,attempts=attempts,required=3,orders_written=False)),flush=True)
-    if passed<3 or mismatches:raise SystemExit(4)
+    print("HYBRID_GROUPED_PILOT",json.dumps(dict(matches=passed,failed=failed,skipped=dict(skipped),mismatches=mismatches,attempts=attempts,required=3,fast_matches=fast_ok,fast_failures=fast_failed,fast_latency_ms=fast_ms,fast_required=2,orders_written=False)),flush=True)
+    if passed<3 or fast_ok<2 or mismatches:raise SystemExit(4)
 finally:a.session.close();b.session.close()
 """
-    pilot_run=subprocess.run([args[0],"-c",pilot,str(root)],cwd=dest,env=dict(os.environ,PYTHONPATH=pp),timeout=210)
+    pilot_run=subprocess.run([args[0],"-c",pilot,str(root)],cwd=dest,env=dict(os.environ,PYTHONPATH=pp),timeout=330)
     if pilot_run.returncode:
         out("HYBRID_DEFERRED",reason="grouped_order_parity_unverified",writer_unchanged=True);raise SystemExit(4)
     sample(8,"before")
