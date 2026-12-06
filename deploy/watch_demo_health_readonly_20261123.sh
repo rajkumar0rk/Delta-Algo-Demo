@@ -37,6 +37,11 @@ if profile.is_file():
     retired_ids=set(json.loads(profile.read_text())["ids"])
     assert retired_ids<=set(["BTC-OI-EXPANSION-R6-FROZEN","BTC-LEAD-LAG-1M","BTC-FLOW-REVERSAL-R19-FROZEN","BTC-FLOW-REVERSAL-R23-FROZEN","ETH-OI-EXPANSION-R6-FROZEN","ETH-LEAD-LAG-1M","ETH-FLOW-REVERSAL-R19-FROZEN","ETH-FLOW-REVERSAL-R23-FROZEN","ETH-OI-RETEST-R8-FROZEN","XAUT-OI-RETEST-R8-FROZEN","XAUT-FLOW-REVERSAL-R23-FROZEN","BTC-OI-EXPANSION-R6-RSI","BTC_futures_paper15m","BTC_futures","ETH_futures"])
     expected-=retired_ids
+variants=Path.home()/"delta-algo-demo/shared/eth15m-exit-variants/dashboard-inventory.json"
+if variants.is_file():
+    v=json.loads(variants.read_text())
+    assert set(v.get("ids",[]))=={"ETH_futures_paper15m_3atr_2r","ETH_futures_paper15m_3atr_protect"} and v.get("order_writes") is False
+    expected.update(v["ids"])
 if not isinstance(lanes,list):
     raise SystemExit("HEALTH_WATCH_FAILURE=missing_strategy_inventory")
 actual=[l.get("id") for l in lanes]
