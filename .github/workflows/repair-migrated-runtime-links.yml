@@ -1,0 +1,150 @@
+name: Restore exact non-secret runtime links and verify migrated service paths
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/repair-migrated-runtime-links.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps-migration
+  cancel-in-progress: false
+jobs:
+  repair:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+      TARGET_VPS_HOST: ${{ secrets.TARGET_VPS_HOST }}
+      TARGET_VPS_USER: ${{ secrets.TARGET_VPS_USER }}
+      TARGET_VPS_SSH_KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      TARGET_VPS_KNOWN_HOSTS: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - name: Restore source-proven links, check runtime health and instance CPU shape
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" > "$d/sk"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$d/sh"
+          printf '%s\n' "$TARGET_VPS_SSH_KEY" > "$d/tk"
+          printf '%s\n' "$TARGET_VPS_KNOWN_HOSTS" > "$d/th"
+          opts=(-o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15)
+          src=("${opts[@]}" -i "$d/sk" -o "UserKnownHostsFile=$d/sh" -p "${VPS_PORT:-22}" "$VPS_USER@$VPS_HOST")
+          dst=("${opts[@]}" -i "$d/tk" -o "UserKnownHostsFile=$d/th" "$TARGET_VPS_USER@$TARGET_VPS_HOST")
+          ssh "${src[@]}" 'sha256sum /etc/machine-id' > "$d/source-id"
+          ssh "${dst[@]}" 'sha256sum /etc/machine-id' > "$d/target-id"
+          ! cmp -s "$d/source-id" "$d/target-id"
+          cat > "$d/repair.py" <<'PY'
+          import os,sys,json,subprocess,time,urllib.request,re,sqlite3
+          from pathlib import Path
+          h=Path.home();root=h/"delta-algo-demo";stage=h/"delta-migration-stage/149b55fde1ff1ddba8e8abfa2d41793e8c1e6aec"
+          os.umask(0o077)
+          os.environ.setdefault("XDG_RUNTIME_DIR",f"/run/user/{os.getuid()}")
+          os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS","unix:path="+os.environ["XDG_RUNTIME_DIR"]+"/bus")
+          def ctl(*a):
+              r=subprocess.run(["systemctl","--user",*a],capture_output=True,text=True,timeout=35,check=True)
+              return r.stdout.strip()
+          def report(tag,x):print(tag,json.dumps(x),flush=True)
+          def running():
+              return {x.split()[0] for x in ctl("list-units","--type=service","--state=running","--no-legend","delta-algo-demo*").splitlines() if x.split()}
+          def http(port,path,timeout=10):
+              with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}",timeout=timeout) as r:return json.load(r)
+          assert json.loads((stage/"promotion-ready.json").read_text())["promoted"]
+          assert subprocess.run(["systemctl","is-active","--quiet","btc-market-data.service"]).returncode==0
+          m=json.load(sys.stdin);assert m["source_stopped"] and m["home"]==str(h)
+          before=running();writer="delta-algo-demo-lead-lag-subaccount1.service";dash="delta-algo-demo-dashboard.service"
+          assert writer not in before,"writer_running"
+          restored=[];verified=[];conflicts=[]
+          for item in m["links"]:
+              rel=Path(item["path"]);target=Path(item["target"]);p=root/rel;q=root/target
+              assert not rel.is_absolute() and not target.is_absolute() and ".." not in rel.parts and ".." not in target.parts
+              assert rel.name in ("state","lane-env","journals")
+              assert p.parent.resolve().is_relative_to(root.resolve()) and q.resolve().is_relative_to(root.resolve())
+              if not p.parent.is_dir():continue
+              if not q.is_dir():
+                  conflicts.append(dict(path=str(rel),reason="missing_target_directory"));continue
+              if p.is_symlink():
+                  if p.resolve()==q.resolve():verified.append(str(rel))
+                  else:conflicts.append(dict(path=str(rel),reason="different_symlink"))
+              elif p.exists():
+                  conflicts.append(dict(path=str(rel),reason="existing_real_path_preserved"))
+              else:
+                  p.symlink_to(q,target_is_directory=True)
+                  assert p.resolve()==q.resolve()
+                  restored.append(str(rel))
+          report("RUNTIME_LINKS",dict(restored=len(restored),verified=len(verified),conflicts=conflicts,restored_paths=restored))
+          # The dashboard computes its absolute state root on import. Restart
+          # only this read-only service when its runtime links were missing.
+          wd=Path(ctl("show",dash,"-p","WorkingDirectory","--value"))
+          expected=m["dashboard_links"]
+          for name,target in expected.items():
+              assert (wd/name).resolve()==(root/target).resolve() and (wd/name).is_dir(),"dashboard_path_unresolved:"+name
+          if restored and dash in before:ctl("restart",dash)
+          if dash in before:
+              end=time.monotonic()+50
+              while time.monotonic()<end:
+                  try:
+                      data=http(8765,"/api/dashboard")
+                      lanes=data["lanes"]
+                      report("DASHBOARD_LANES",[{k:x.get(k) for k in ("id","state","service","service_state","heartbeat_age_seconds","configuration_error","market_data_status","market_data_source","halted")} for x in lanes])
+                      break
+                  except (OSError,ValueError,KeyError):time.sleep(3)
+              else:report("DASHBOARD_UNAVAILABLE",True)
+          for port in (8770,8771,8772,8773,8774,8775,8776):
+              try:
+                  d=http(port,"/health",6)
+                  fields=("connected","errors","error","loop_age_s","binance_book_age_s","delta_trade_age_s","paper_only","trading_enabled","ages","last_scan_age_s","symbols","local_clients","generation","gaps")
+                  report("FEED_HEALTH",dict(port=port,**{k:d.get(k) for k in fields if k in d}))
+              except Exception as exc:report("FEED_HEALTH",dict(port=port,error=type(exc).__name__))
+          # Only query the local OCI metadata service, and emit only nonsecret
+          # instance capacity fields. Never print the instance document.
+          try:
+              rq=urllib.request.Request("http://169.254.169.254/opc/v2/instance/",headers={"Authorization":"Bearer Oracle"})
+              with urllib.request.urlopen(rq,timeout=3) as r:doc=json.load(r)
+              config=doc.get("shapeConfig") or {}
+              shape=doc.get("shape")
+              if isinstance(shape,str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,100}",shape):
+                  report("OCI_CPU_SHAPE",dict(shape=shape,capacity={k:v for k,v in config.items() if k in ("ocpus","memoryInGBs","baselineOcpuUtilization","vcpus") and isinstance(v,(int,float,str))}))
+          except Exception as exc:report("OCI_CPU_SHAPE_UNAVAILABLE",type(exc).__name__)
+          assert writer not in running() and before-{dash}<=running()
+          assert subprocess.run(["systemctl","is-active","--quiet","btc-market-data.service"]).returncode==0
+          report("LINK_REPAIR_RESULT",dict(restored=len(restored),verified=len(verified),conflicts=len(conflicts),data_collector_active=True,order_writer_started=False))
+          if conflicts:raise SystemExit("runtime_link_conflicts_preserved")
+          PY
+          receiver="$(base64 -w0 "$d/repair.py")"
+          ssh "${src[@]}" 'python3 -' <<'PY' | ssh "${dst[@]}" "python3 -c 'import base64;exec(base64.b64decode(\"$receiver\"))'"
+          import os,json,subprocess
+          from pathlib import Path
+          h=Path.home();root=h/"delta-algo-demo"
+          os.environ.setdefault("XDG_RUNTIME_DIR",f"/run/user/{os.getuid()}")
+          os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS","unix:path="+os.environ["XDG_RUNTIME_DIR"]+"/bus")
+          def ctl(*a):return subprocess.check_output(["systemctl","--user",*a],text=True,timeout=30).strip()
+          assert not ctl("list-units","--type=service","--state=running","--no-legend","delta-algo-demo*","delta-lead-lag-subaccount1-fill-audit*")
+          links=[]
+          skip={".venv",".git","__pycache__","state","lane-env","journals","logs","site-packages"}
+          for base,dirs,files in os.walk(root,followlinks=False):
+              base=Path(base)
+              for n in dirs+files:
+                  if n not in ("state","lane-env","journals"):continue
+                  p=base/n
+                  if not p.is_symlink():continue
+                  q=p.resolve()
+                  if q.is_dir() and q.is_relative_to(root):
+                      links.append(dict(path=str(p.relative_to(root)),target=str(q.relative_to(root))))
+              dirs[:]=[n for n in dirs if n not in skip and not (base/n).is_symlink()]
+          assert len(links)<1000
+          wd=Path(ctl("show","delta-algo-demo-dashboard.service","-p","WorkingDirectory","--value"))
+          dashboard={}
+          for n in ("state","lane-env"):
+              p=wd/n;q=p.resolve()
+              assert q.is_relative_to(root) and q.is_dir()
+              dashboard[n]=str(q.relative_to(root))
+          print(json.dumps(dict(home=str(h),source_stopped=True,links=links,dashboard_links=dashboard)),flush=True)
+          PY
