@@ -218,9 +218,10 @@ jobs:
               elif k in flags:assert v.lower() in ("true","false","1","0","yes","no")
               elif k in enums:assert v in enums[k]
               elif k=="STATE_DIR":
-                  assert re.fullmatch(r"[A-Za-z0-9_./-]{1,250}",v) and ".." not in Path(v).parts
-                  if Path(v).is_absolute():assert Path(v).is_relative_to(root)
-                  else:assert Path(v).parts[0] in ("state","shared")
+                  if v:
+                      assert re.fullmatch(r"[A-Za-z0-9_./-]{1,250}",v) and ".." not in Path(v).parts,"unsupported_state_dir_syntax"
+                      if Path(v).is_absolute():assert Path(v).is_relative_to(root),"state_dir_outside_runtime"
+                      else:assert Path(v).parts[0] in ("state","shared"),"unexpected_relative_state_dir"
               else:unknown.add(k if re.fullmatch("[A-Z_][A-Z0-9_]{0,80}",k) else "unclassified");continue
               assert k not in settings
               settings[k]=v
