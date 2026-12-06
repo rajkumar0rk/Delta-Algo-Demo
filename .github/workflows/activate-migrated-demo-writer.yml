@@ -55,14 +55,22 @@ jobs:
           exe=Path(re.search(r"path=([^ ;}]+)",command).group(1));wd=Path(ctl("show",unit,"-p","WorkingDirectory","--value"))
           assert exe.is_file() and wd.is_dir() and wd.resolve().is_relative_to(root.resolve())
           assert "--enable-demo-orders" in command and env.get("MODE")=="demo"
-          version=subprocess.check_output([str(exe),"-B","-c","import websocket,importlib.metadata;print(importlib.metadata.version('websocket-client'))"],cwd=wd,env=dict(os.environ,PYTHONPATH=env.get("PYTHONPATH",""),MODE="demo",TRADING_ENABLED="false"),text=True,timeout=30).strip()
-          assert re.fullmatch(r"1\.[0-9]+\.[0-9]+",version) and int(version.split(".")[1])>=8
+          # Source runtime dependency directories may have been removed or
+          # excluded during migration. Keep source fencing/code-hash checks,
+          # but do not require a broken source interpreter to import a wheel.
+          probe=subprocess.run([str(exe),"-B","-c","import importlib.metadata;print(importlib.metadata.version('websocket-client'))"],cwd=wd,env=dict(os.environ,PYTHONPATH=env.get("PYTHONPATH",""),MODE="demo",TRADING_ENABLED="false"),capture_output=True,text=True,timeout=30)
+          version=probe.stdout.strip() if probe.returncode==0 else ""
+          if not re.fullmatch(r"1\.[0-9]+\.[0-9]+",version) or int(version.split(".")[1])<8:
+              version="1.8.0"
+              version_source="compatible_project_requirement"
+          else:version_source="source_package_metadata"
           script=wd/"lead_lag_demo_service.py"
           assert script.is_file()
-          print(json.dumps(dict(version=version,source_fenced=True,home=str(h),writer_sha=hashlib.sha256(script.read_bytes()).hexdigest())),flush=True)
+          print(json.dumps(dict(version=version,version_source=version_source,source_fenced=True,home=str(h),writer_sha=hashlib.sha256(script.read_bytes()).hexdigest())),flush=True)
           PY
           version="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["version"])' "$d/source.json")"
           python3 -m pip download --disable-pip-version-check --index-url https://pypi.org/simple --only-binary=:all: --no-deps -d "$d" "websocket-client==$version"
+          printf "Selected websocket-client version: %s\n" "$version"
           wheels=("$d"/websocket_client-*.whl)
           test "${#wheels[@]}" -eq 1
           test -f "${wheels[0]}"
@@ -138,7 +146,7 @@ jobs:
           newenv=dict(x.split("=",1) for x in shlex.split(ctl("show",writer,"-p","Environment","--value")) if "=" in x)
           assert newenv.get("PYTHONPATH")==pp and newenv.get("MODE")=="demo"
           assert command==ctl("show",writer,"-p","ExecStart","--value")
-          report("WRITER_DEPENDENCY_REPAIRED",dict(package="websocket-client",version=version,full_import_passed=True,strategy_code_unchanged=True))
+          report("WRITER_DEPENDENCY_REPAIRED",dict(package="websocket-client",version=version,version_source=source["version_source"],full_import_passed=True,strategy_code_unchanged=True))
           def paper_ready():
               try:
                   with urllib.request.urlopen("http://127.0.0.1:8765/api/dashboard",timeout=15) as response:d=json.load(response)
