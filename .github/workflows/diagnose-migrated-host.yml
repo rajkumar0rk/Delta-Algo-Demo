@@ -1,0 +1,68 @@
+name: Diagnose migrated runtime persistence and host contention
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/diagnose-migrated-host.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps-migration
+  cancel-in-progress: false
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    env:
+      HOST: ${{ secrets.TARGET_VPS_HOST }}
+      USERNAME: ${{ secrets.TARGET_VPS_USER }}
+      KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      KNOWN: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - name: Check actual service persistence, host CPU and collector health
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$KEY" > "$d/key"
+          printf '%s\n' "$KNOWN" > "$d/known"
+          ssh -i "$d/key" -o "UserKnownHostsFile=$d/known" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 "$USERNAME@$HOST" 'python3 -' <<'PY'
+          import os,sys,time,json,subprocess,urllib.request
+          from pathlib import Path
+          os.environ.setdefault("XDG_RUNTIME_DIR",f"/run/user/{os.getuid()}")
+          os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS","unix:path="+os.environ["XDG_RUNTIME_DIR"]+"/bus")
+          h=Path.home()
+          stage=h/"delta-migration-stage/149b55fde1ff1ddba8e8abfa2d41793e8c1e6aec"
+          assert json.loads((stage/"promotion-ready.json").read_text())["promoted"]
+          def call(*a):
+              r=subprocess.run(a,text=True,capture_output=True,timeout=15)
+              return r.returncode,r.stdout.strip()
+          def user(*a):return call("systemctl","--user",*a)[1]
+          inv=json.loads((stage/"source-inventory.json").read_text())
+          names=inv["running_units"]
+          def props(n):
+              return dict(l.split("=",1) for l in user("show",n,"-p","ActiveState","-p","SubState","-p","Result","-p","NRestarts","-p","MainPID","-p","MemoryCurrent","-p","CPUUsageNSec","-p","UnitFileState").splitlines() if "=" in l)
+          def ticks():return [int(x) for x in Path("/proc/stat").read_text().splitlines()[0].split()[1:9]]
+          def num(v):return int(v) if str(v).isdigit() else 0
+          def mem():return {k:int(v.split()[0])//1024 for k,v in (l.split(":",1) for l in Path("/proc/meminfo").read_text().splitlines()) if k in ("MemAvailable","MemTotal","SwapTotal","SwapFree")}
+          print("PERSISTENCE",json.dumps(dict(linger=call("loginctl","show-user",str(os.getuid()),"-p","Linger","--value")[1],user_manager=call("systemctl","is-active","user@"+str(os.getuid())+".service")[1],collector=call("systemctl","is-active","btc-market-data.service")[1],virtualization=call("systemd-detect-virt")[1],cpu_count=os.cpu_count(),memory=mem(),load=os.getloadavg(),migration_marker=(stage/"migration-started.json").is_file())),flush=True)
+          a=ticks();before={n:props(n) for n in names};t=time.monotonic();time.sleep(10);elapsed=time.monotonic()-t;b=ticks();after={n:props(n) for n in names}
+          diff=[y-x for x,y in zip(a,b)];total=max(1,sum(diff))
+          print("HOST_CPU",json.dumps(dict(steal_pct=round(100*diff[7]/total,2),idle_pct=round(100*diff[3]/total,2),iowait_pct=round(100*diff[4]/total,2),load=os.getloadavg(),pressure=Path("/proc/pressure/cpu").read_text().splitlines()[0],memory=mem())),flush=True)
+          for n,p in after.items():
+              cpu=round(max(0,num(p.get("CPUUsageNSec"))-num(before[n].get("CPUUsageNSec")))/1e9/elapsed*100,2)
+              print("UNIT_STATUS",json.dumps(dict(unit=n,active=p.get("ActiveState"),sub=p.get("SubState"),result=p.get("Result"),restarts=p.get("NRestarts"),memory_mib=round(num(p.get("MemoryCurrent"))/2**20,2),cpu_pct=cpu,enabled=p.get("UnitFileState"))),flush=True)
+          # Report only service lifecycle event counts, not raw potentially private journal text.
+          for n,p in after.items():
+              if p.get("ActiveState")!="active":
+                  rc,logs=call("journalctl","--user","-u",n,"--since","-30min","--no-pager","-o","cat","-n","80")
+                  events={k:logs.lower().count(k) for k in ("stopping","stopped","failed","traceback","oom","killed","condition","deactivated")}
+                  print("INACTIVE_REASON_COUNTS",json.dumps(dict(unit=n,events=events)),flush=True)
+          try:
+              with urllib.request.urlopen("http://127.0.0.1:8765/api/dashboard",timeout=8) as r:
+                  d=json.load(r)
+              print("DASHBOARD",json.dumps(dict(available=True,lanes=[dict(id=x["id"],state=x.get("state")) for x in d["lanes"]])),flush=True)
+          except Exception as e:print("DASHBOARD",json.dumps(dict(available=False,error=type(e).__name__)),flush=True)
+          PY
