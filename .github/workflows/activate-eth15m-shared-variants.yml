@@ -1,0 +1,50 @@
+name: Activate ETH fixed 2R and protected variants in existing paper service
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/activate-eth15m-shared-variants.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps-migration
+  cancel-in-progress: false
+jobs:
+  repair:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      HOST: ${{ secrets.TARGET_VPS_HOST }}
+      USERNAME: ${{ secrets.TARGET_VPS_USER }}
+      KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      KNOWN: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test original and variant paper logic and shared hook compatibility
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python -m pip install -r vps-btc-ema-st/requirements.txt pytest
+          (cd vps-btc-ema-st && python -m pytest -q tests/test_eth15m_exit_variants.py tests/test_futures_paper_compare.py)
+          python -m py_compile deploy/activate_eth15m_shared_variants.py vps-btc-ema-st/eth15m_shared_adapter.py
+          python - <<'PY'
+          import importlib.util
+          from pathlib import Path
+          p=Path("deploy/activate_eth15m_shared_variants.py")
+          spec=importlib.util.spec_from_file_location("shared_deploy",p);m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+          src=Path("vps-btc-ema-st/futures_paper.py").read_text()
+          patched=m.patch_runtime(src)
+          compile(patched,"futures_paper.py","exec")
+          print("SHARED_HOOK_COMPATIBILITY_TEST_PASSED")
+          PY
+      - name: Activate both independent lanes using existing paper feed
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)";trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$KEY" > "$d/key"
+          printf '%s\n' "$KNOWN" > "$d/known"
+          cp deploy/activate_eth15m_shared_variants.py vps-btc-ema-st/eth15m_shared_adapter.py vps-btc-ema-st/eth15m_exit_variants.py "$d/"
+          opts=(-i "$d/key" -o "UserKnownHostsFile=$d/known" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15)
+          tar -cf - -C "$d" activate_eth15m_shared_variants.py eth15m_shared_adapter.py eth15m_exit_variants.py | ssh "${opts[@]}" "$USERNAME@$HOST" 'set -eu; umask 077; tmp="$(mktemp -d)"; trap "rm -rf \"$tmp\"" EXIT; tar -xf - -C "$tmp"; python3 "$tmp/activate_eth15m_shared_variants.py"'
