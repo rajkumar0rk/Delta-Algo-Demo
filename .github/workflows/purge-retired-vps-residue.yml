@@ -1,0 +1,139 @@
+name: Purge remaining retired VPS application residue
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/purge-retired-vps-residue.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps-migration
+  cancel-in-progress: false
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+      TARGET_VPS_HOST: ${{ secrets.TARGET_VPS_HOST }}
+      TARGET_VPS_USER: ${{ secrets.TARGET_VPS_USER }}
+      TARGET_VPS_SSH_KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      TARGET_VPS_KNOWN_HOSTS: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - name: Verify migrated destination and purge retired-host residue only
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" > "$d/sk"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$d/sh"
+          printf '%s\n' "$TARGET_VPS_SSH_KEY" > "$d/tk"
+          printf '%s\n' "$TARGET_VPS_KNOWN_HOSTS" > "$d/th"
+          opts=(-o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15)
+          src=("${opts[@]}" -i "$d/sk" -o "UserKnownHostsFile=$d/sh" -p "${VPS_PORT:-22}" "$VPS_USER@$VPS_HOST")
+          dst=("${opts[@]}" -i "$d/tk" -o "UserKnownHostsFile=$d/th" "$TARGET_VPS_USER@$TARGET_VPS_HOST")
+          ssh "${src[@]}" 'sha256sum /etc/machine-id' > "$d/source-id"
+          ssh "${dst[@]}" 'sha256sum /etc/machine-id' > "$d/target-id"
+          ! cmp -s "$d/source-id" "$d/target-id"
+          # Confirm that both SSH endpoints are distinct and the destination
+          # is the completed migration target. Only backup storage is written
+          # on the destination; never modify its running services.
+          ssh "${dst[@]}" 'python3 -' <<'PY'
+          import json,hashlib,sqlite3,subprocess,os
+          from pathlib import Path
+          h=Path.home();stage=h/"delta-migration-stage/149b55fde1ff1ddba8e8abfa2d41793e8c1e6aec"
+          m=json.loads((stage/"migration-started.json").read_text())
+          assert m["source_fenced"] and m["writer_demo_only"]
+          base=h/"delta-migration-ledgers/c191c0be80af51578886c63b7493c22aede28c64"
+          d=json.loads((base/"backup-manifest.json").read_text());assert d["snapshot_only"] and len(d["ledgers"])==76
+          for e in d["ledgers"]:
+              p=base/e["path"];assert p.is_file() and not p.is_symlink() and p.resolve().is_relative_to(base.resolve())
+              with p.open("rb") as f:assert hashlib.file_digest(f,"sha256").hexdigest()==e["sha256"]
+              assert (h/"delta-algo-demo/shared"/e["path"]).is_file()
+          os.environ.setdefault("XDG_RUNTIME_DIR",f"/run/user/{os.getuid()}")
+          os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS","unix:path="+os.environ["XDG_RUNTIME_DIR"]+"/bus")
+          units=json.loads((stage/"source-inventory.json").read_text())["running_units"]
+          for n in units:assert subprocess.run(["systemctl","--user","is-active","--quiet",n]).returncode==0
+          assert subprocess.run(["systemctl","is-active","--quiet","btc-market-data.service"]).returncode==0
+          print("TARGET_VERIFIED",json.dumps(dict(ledgers=76,running_services=len(units),collector=True)),flush=True)
+          PY
+          # Verify the full cold archive still exists on the migrated host.
+          ssh "${dst[@]}" 'set -eu; p="$HOME/delta-migration-ledgers/retired-source-cold-archive/shared-final.tar.gz"; test -f "$p"; test ! -L "$p"; printf "%s  %s\n" 8fdc6542defc98fefdebf0d2887e6f541f7e135c4012e9f7dd3875439ba0247e "$p" | sha256sum -c --status; gzip -t "$p"; echo DESTINATION_COLD_ARCHIVE_VERIFIED'
+          ssh "${src[@]}" 'python3 -' <<'PY'
+          import os,stat,re,json,shutil,subprocess
+          from pathlib import Path
+          h=Path.home();app=h/"delta-algo-demo";udir=h/".config/systemd/user"
+          os.environ.setdefault("XDG_RUNTIME_DIR",f"/run/user/{os.getuid()}")
+          os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS","unix:path="+os.environ["XDG_RUNTIME_DIR"]+"/bus")
+          def out(tag,**d):print(tag,json.dumps(d),flush=True)
+          def run(*a,timeout=60):
+              return subprocess.run(a,capture_output=True,text=True,timeout=timeout,env=dict(os.environ,LC_ALL="C",DEBIAN_FRONTEND="noninteractive"))
+          def require(*a,timeout=60):
+              p=run(*a,timeout=timeout)
+              if p.returncode:raise RuntimeError("command_failed:"+a[0]+":"+a[1])
+              return p.stdout
+          def stopped():
+              for kind in ("service","timer","socket","path"):
+                  assert not require("systemctl","--user","list-units","--type="+kind,"--state=active,activating,reloading","--no-legend","--plain","delta-algo-demo*","delta-lead-lag-subaccount1-fill-audit*").strip()
+              assert not app.exists() and not app.is_symlink()
+          def delete(p):
+              assert p.is_relative_to(h) and p!=h
+              if p.is_symlink() or p.is_file():p.unlink()
+              elif p.is_dir():
+                  # Refuse crossing a mounted filesystem while deleting.
+                  assert not os.path.ismount(p)
+                  assert not any(os.path.ismount(x) for x in p.rglob("*") if x.is_dir() and not x.is_symlink())
+                  shutil.rmtree(p)
+              elif p.exists():raise RuntimeError("unexpected_file_type")
+          marker=h/".delta-algo-demo-migrated.json"
+          assert marker.is_file() and not marker.is_symlink() and json.loads(marker.read_text()).get("retired") is True
+          require("sudo","-n","true");stopped()
+          assert run("systemctl","is-active","--quiet","ssh.service").returncode==0
+          oldpid=require("systemctl","show","ssh.service","-p","MainPID","--value").strip()
+          before=shutil.disk_usage(h);removed=[]
+          for name in (".pytest_cache","delta-backup","delta-algo-demo-eth_rsi14_swing_chandelier_d.service"):
+              p=h/name
+              if p.exists() or p.is_symlink():delete(p);removed.append(name)
+          assert udir.is_dir() and not udir.is_symlink() and udir.resolve().is_relative_to(h)
+          old_backups=[]
+          for p in udir.iterdir():
+              if re.fullmatch(r"delta-(?:algo-demo|lead-lag-subaccount1-fill-audit)[A-Za-z0-9_.@-]*\.service\.pre-[a-f0-9]{7,64}",p.name):
+                  assert p.is_file() or p.is_symlink()
+                  delete(p);old_backups.append(p.name)
+          # Retain the tiny retirement fence and masks until repository
+          # source SSH secrets are revoked; otherwise legacy deployments
+          # could recreate a duplicate order writer on the retired machine.
+          masks=[p for p in udir.iterdir() if p.is_symlink() and os.readlink(p)=="/dev/null" and p.name.startswith(("delta-algo-demo","delta-lead-lag-subaccount1-fill-audit"))]
+          out("RESIDUAL_FILES_REMOVED",paths=removed,service_backups=len(old_backups),retirement_masks_retained=len(masks),retirement_marker_retained=True)
+          # Remove explicit optional packages only if apt simulation shows
+          # no other installed package would be removed/installed/upgraded.
+          # Preserve firewall persistence until an SSH-safe rule migration
+          # is separately verified. Never purge system Python or OS packages.
+          purged=[];retained={}
+          for pkg in ("git","python3-pip","python3-venv","curl","apt-transport-https"):
+              q=run("dpkg-query","-W","-f=${db:Status-Status}",pkg)
+              if q.returncode or q.stdout.strip()!="installed":continue
+              sim=run("sudo","-n","apt-get","-s","purge",pkg)
+              changes=[x.split() for x in sim.stdout.splitlines() if x.startswith(("Remv ","Purg ","Inst ","Conf "))]
+              if sim.returncode or not changes or any(x[0] not in ("Remv","Purg") or x[1].split(":")[0]!=pkg for x in changes):
+                  retained[pkg]="dependency_or_simulation_guard";continue
+              p=run("sudo","-n","apt-get","-y","purge",pkg,timeout=180)
+              if p.returncode:
+                  retained[pkg]="apt_purge_failed";continue
+              q=run("dpkg-query","-W","-f=${db:Status-Status}",pkg)
+              if q.returncode or q.stdout.strip()!="installed":purged.append(pkg)
+              else:retained[pkg]="still_installed"
+          retained["iptables-persistent"]="preserve_boot_firewall_and_ssh"
+          require("systemctl","--user","daemon-reload");stopped()
+          assert run("systemctl","is-active","--quiet","ssh.service").returncode==0
+          assert require("systemctl","show","ssh.service","-p","MainPID","--value").strip()==oldpid
+          after=shutil.disk_usage(h)
+          out("RESIDUAL_PURGE_RESULT",removed_packages=purged,retained_packages=retained,freed_mib=round((before.used-after.used)/1048576),free_mib=round(after.free/1048576),old_trading_services_active=0,ssh_unchanged=True,retirement_fence_retained=True,os_reinstalled=False)
+          PY
+          ssh "${src[@]}" 'echo OLD_SSH_RECONNECT_VERIFIED'
