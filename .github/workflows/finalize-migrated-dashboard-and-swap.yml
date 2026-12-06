@@ -1,0 +1,251 @@
+name: Finalize migrated authenticated HTTPS dashboard and persistent swap
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/finalize-migrated-dashboard-and-swap.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps-migration
+  cancel-in-progress: false
+jobs:
+  finalize:
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+      TARGET_VPS_HOST: ${{ secrets.TARGET_VPS_HOST }}
+      TARGET_VPS_USER: ${{ secrets.TARGET_VPS_USER }}
+      TARGET_VPS_SSH_KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      TARGET_VPS_KNOWN_HOSTS: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - name: Verify source login configuration, configure destination proxy and persist swap
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" > "$d/sk"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$d/sh"
+          printf '%s\n' "$TARGET_VPS_SSH_KEY" > "$d/tk"
+          printf '%s\n' "$TARGET_VPS_KNOWN_HOSTS" > "$d/th"
+          opts=(-o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15)
+          src=("${opts[@]}" -i "$d/sk" -o "UserKnownHostsFile=$d/sh" -p "${VPS_PORT:-22}" "$VPS_USER@$VPS_HOST")
+          dst=("${opts[@]}" -i "$d/tk" -o "UserKnownHostsFile=$d/th" "$TARGET_VPS_USER@$TARGET_VPS_HOST")
+          python3 - "$TARGET_VPS_HOST" <<'PY'
+          import ipaddress,sys
+          a=ipaddress.ip_address(sys.argv[1]);assert a.version==4 and a.is_global,"target_must_be_public_ipv4"
+          PY
+          ssh "${src[@]}" 'sha256sum /etc/machine-id' > "$d/source-id"
+          ssh "${dst[@]}" 'sha256sum /etc/machine-id' > "$d/target-id"
+          ! cmp -s "$d/source-id" "$d/target-id"
+          # Only the existing Caddy configuration is read; no plaintext
+          # dashboard credentials, API keys or certificates are exported.
+          ssh "${src[@]}" 'sudo -n cat /etc/caddy/Caddyfile' > "$d/old.caddy"
+          python3 - "$d/old.caddy" "$d/new.caddy" "$TARGET_VPS_HOST" <<'PY'
+          import re,sys
+          from pathlib import Path
+          s=Path(sys.argv[1]).read_text();ip=sys.argv[3]
+          assert s.count("# Managed: Delta Demo public read-only dashboard")==1
+          assert s.count("reverse_proxy 127.0.0.1:8765")==1 and "profile shortlived" in s
+          matches=re.findall(r"(?m)^\s*dashboard\s+(\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53})\s*$",s)
+          assert len(matches)==1,"source_auth_hash_not_recognized"
+          config="""# Managed: Delta Demo public read-only dashboard
+          {
+              admin off
+              default_sni IP
+          }
+          https://IP {
+              tls {
+                  issuer acme {
+                      profile shortlived
+                  }
+              }
+              basic_auth {
+                  dashboard HASH
+              }
+              header {
+                  X-Content-Type-Options nosniff
+                  X-Frame-Options DENY
+                  Referrer-Policy no-referrer
+                  Strict-Transport-Security "max-age=31536000"
+                  Cache-Control "no-store"
+                  -Server
+              }
+              reverse_proxy 127.0.0.1:8765
+          }
+          """
+          Path(sys.argv[2]).write_text(config.replace("IP",ip).replace("HASH",matches[0]))
+          print("SOURCE_AUTH_HASH_VERIFIED; plaintext password not read")
+          PY
+          cat > "$d/finalize.sh" <<'SH'
+          set -Eeuo pipefail
+          umask 077
+          work="$1"; ip="$2"
+          root="$HOME/delta-algo-demo"
+          stage="$HOME/delta-migration-stage/149b55fde1ff1ddba8e8abfa2d41793e8c1e6aec"
+          export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          sudo -n true
+          python3 - "$stage" <<'PY'
+          from pathlib import Path
+          import json,sys
+          d=json.loads((Path(sys.argv[1])/"migration-started.json").read_text())
+          assert d["destination_running_services"]==13 and d["writer_demo_only"] and d["source_fenced"]
+          PY
+          systemctl is-active --quiet btc-market-data.service
+          systemctl --user list-units --type=service --state=running --no-legend --plain 'delta-algo-demo*' | awk '{print $1}' | sort > "$work/units"
+          [[ "$(wc -l < "$work/units")" -eq 13 ]]
+          while read -r u;do
+              printf '%s %s\n' "$u" "$(systemctl --user show "$u" -p MainPID --value)"
+          done < "$work/units" > "$work/pids.before"
+          # Make the already active, root-owned swap file persistent, but
+          # never call swapoff, reboot or change the running service set.
+          sudo -n python3 - <<'PY'
+          import os,stat,shutil,tempfile
+          from pathlib import Path
+          p=Path("/delta-migration.swap");s=p.lstat()
+          assert stat.S_ISREG(s.st_mode) and s.st_uid==0 and stat.S_IMODE(s.st_mode)==0o600 and s.st_size==1073741824
+          assert any(l.split()[0]==str(p) for l in Path("/proc/swaps").read_text().splitlines()[1:])
+          f=Path("/etc/fstab");assert f.is_file() and not f.is_symlink()
+          old=f.read_text();rows=[l.split() for l in old.splitlines() if l.strip() and not l.lstrip().startswith("#")]
+          found=[r for r in rows if r[0]==str(p)]
+          if found:
+              assert len(found)==1 and found[0][1:3]==["none","swap"]
+          else:
+              backup=Path("/etc/fstab.before-delta-migration-swap")
+              if not backup.exists():shutil.copy2(f,backup)
+              fd,tmp=tempfile.mkstemp(prefix=".fstab.delta-",dir="/etc")
+              try:
+                  with os.fdopen(fd,"w") as out:out.write(old.rstrip("\n")+"\n/delta-migration.swap none swap sw,nofail 0 0\n");out.flush();os.fsync(out.fileno())
+                  os.chmod(tmp,stat.S_IMODE(f.stat().st_mode));os.replace(tmp,f)
+              finally:
+                  if os.path.exists(tmp):os.unlink(tmp)
+          print("SWAP_PERSISTENCE_VERIFIED active=1024MiB fstab=yes no_reboot=yes")
+          PY
+          sudo -n systemctl daemon-reload
+          curl -fsS --max-time 15 http://127.0.0.1:8765/api/health | python3 -c 'import sys,json;assert json.load(sys.stdin)["read_only"] is True'
+          # Require exact loopback-only binding, never expose raw API.
+          ss -H -ltn '( sport = :8765 )' | python3 -c 'import sys;ls=sys.stdin.read().splitlines();assert ls and all(l.split()[3]=="127.0.0.1:8765" for l in ls)'
+          if ss -H -ltn '( sport = :80 or sport = :443 )' | grep -q .; then
+              systemctl is-active --quiet caddy.service || { echo "PORT_CONFLICT: existing web service preserved";exit 3; }
+              sudo -n grep -Fq '# Managed: Delta Demo public read-only dashboard' /etc/caddy/Caddyfile || { echo "PORT_CONFLICT: unmanaged Caddy configuration preserved";exit 3; }
+          fi
+          if ! command -v caddy >/dev/null; then
+              echo "INSTALL_CADDY_SIGNED_REPOSITORY"
+              sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ca-certificates curl gnupg apt-transport-https debian-keyring debian-archive-keyring
+              curl --proto '=https' --tlsv1.2 -fsSL --retry 2 https://dl.cloudsmith.io/public/caddy/stable/gpg.key -o "$work/caddy.key"
+              curl --proto '=https' --tlsv1.2 -fsSL --retry 2 https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt -o "$work/caddy.list"
+              sudo -n gpg --batch --yes --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg "$work/caddy.key"
+              sudo -n chmod 0644 /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+              sudo -n install -m 0644 "$work/caddy.list" /etc/apt/sources.list.d/caddy-stable.list
+              sudo -n apt-get update -qq
+              sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends caddy
+              sudo -n systemctl stop caddy.service
+          fi
+          v="$(caddy version | head -n1 | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n1 | tr -d v)"
+          [[ -n "$v" && "$(printf '%s\n' 2.11.4 "$v" | sort -V | head -n1)" == "2.11.4" ]]
+          echo "CADDY_VERSION=$v"
+          if sudo -n test -f /etc/caddy/Caddyfile && ! sudo -n grep -Fq '# Managed: Delta Demo public read-only dashboard' /etc/caddy/Caddyfile; then
+              first="$(sudo -n sed '/^[[:space:]]*#/d;/^[[:space:]]*$/d' /etc/caddy/Caddyfile | head -n1 | tr -d '[:space:]')"
+              [[ "$first" == ":80{" ]] || { echo "UNMANAGED_CADDYFILE_PRESERVED";exit 3; }
+          fi
+          sudo -n caddy validate --config "$work/new.caddy" --adapter caddyfile >/dev/null 2>&1 || { echo "CADDY_CONFIG_VALIDATION_FAILED";exit 4; }
+          if sudo -n test -f /etc/caddy/Caddyfile && ! sudo -n test -f /etc/caddy/Caddyfile.before-migrated-dashboard; then
+              sudo -n cp -p /etc/caddy/Caddyfile /etc/caddy/Caddyfile.before-migrated-dashboard
+          fi
+          sudo -n install -d -o root -g caddy -m 0750 /etc/caddy
+          sudo -n install -o root -g caddy -m 0640 "$work/new.caddy" /etc/caddy/Caddyfile
+          sudo -n systemctl enable caddy.service >/dev/null
+          sudo -n systemctl restart caddy.service
+          systemctl is-active --quiet caddy.service
+          echo "CADDY_AUTHENTICATED_PROXY_ACTIVE"
+          # Same narrowly scoped OS firewall rule as old VPS.
+          cat > "$work/ingress" <<'ROOT'
+          #!/usr/bin/env bash
+          set -Eeuo pipefail
+          if ! /usr/sbin/iptables -C INPUT -p tcp -m conntrack --ctstate NEW -m multiport --dports 80,443 -j ACCEPT 2>/dev/null; then
+              /usr/sbin/iptables -I INPUT 1 -p tcp -m conntrack --ctstate NEW -m multiport --dports 80,443 -j ACCEPT
+          fi
+          ROOT
+          cat > "$work/ingress.service" <<'UNIT'
+          [Unit]
+          Description=Allow TCP 80/443 for authenticated Delta Demo dashboard only
+          Before=caddy.service
+          After=network-pre.target
+          [Service]
+          Type=oneshot
+          ExecStart=/usr/local/sbin/delta-dashboard-allow-https-ingress
+          RemainAfterExit=yes
+          [Install]
+          WantedBy=multi-user.target
+          UNIT
+          for file in /usr/local/sbin/delta-dashboard-allow-https-ingress /etc/systemd/system/delta-dashboard-https-ingress.service; do
+              if sudo -n test -e "$file";then
+                  case "$file" in */ingress.service|*/delta-dashboard-https-ingress.service) expected="$work/ingress.service";; *) expected="$work/ingress";; esac
+                  sudo -n cmp -s "$file" "$expected" || { echo "EXISTING_FIREWALL_HELPER_CONFLICT";exit 4; }
+              fi
+          done
+          sudo -n install -o root -g root -m 0755 "$work/ingress" /usr/local/sbin/delta-dashboard-allow-https-ingress
+          sudo -n install -o root -g root -m 0644 "$work/ingress.service" /etc/systemd/system/delta-dashboard-https-ingress.service
+          sudo -n systemctl daemon-reload
+          sudo -n systemctl enable --now delta-dashboard-https-ingress.service
+          sudo -n iptables -C INPUT -p tcp -m conntrack --ctstate NEW -m multiport --dports 80,443 -j ACCEPT
+          echo "OS_HTTPS_INGRESS_PERSISTENT=yes"
+          while read -r u;do
+              printf '%s %s\n' "$u" "$(systemctl --user show "$u" -p MainPID --value)"
+              systemctl --user is-active --quiet "$u"
+          done < "$work/units" > "$work/pids.after"
+          cmp -s "$work/pids.before" "$work/pids.after"
+          systemctl is-active --quiet btc-market-data.service
+          echo "ALL_13_BOT_PIDS_UNCHANGED=yes COLLECTOR_ACTIVE=yes"
+          SH
+          bash -n "$d/finalize.sh"
+          receiver='import sys,tarfile,tempfile,subprocess,os;from pathlib import Path;os.umask(0o077);d=tempfile.TemporaryDirectory(prefix="delta-proxy-");p=Path(d.name);t=tarfile.open(fileobj=sys.stdin.buffer,mode="r|");seen=set();exec("for m in t:\n assert m.isfile() and m.name in {\"finalize.sh\",\"new.caddy\"} and m.name not in seen and m.size < 1048576\n seen.add(m.name); (p/m.name).write_bytes(t.extractfile(m).read())");assert len(seen)==2;sys.exit(subprocess.call(["bash",str(p/"finalize.sh"),str(p),sys.argv[1]]))'
+          encoded="$(printf '%s' "$receiver" | base64 -w0)"
+          tar -C "$d" -cf - finalize.sh new.caddy | ssh "${dst[@]}" "python3 -c 'import base64;exec(base64.b64decode(\"$encoded\"))' '$TARGET_VPS_HOST'"
+      - name: Check public trusted TLS and login requirement externally
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          ok=false
+          for attempt in $(seq 1 18); do
+              status="$(curl --silent --show-error --connect-timeout 5 --max-time 10 -o /dev/null -w '%{http_code}' "https://$TARGET_VPS_HOST/api/health" 2>/dev/null || true)"
+              if [[ "$status" == "401" ]];then ok=true;break;fi
+              echo "HTTPS_EXTERNAL_PROBE attempt=$attempt status=${status:-unreachable}"
+              sleep 10
+          done
+          if [[ "$ok" != true ]];then
+              echo "::error::Public TLS validation not ready; check target OCI security list/NSG permits TCP 80 and 443 and ACME issuance"
+              exit 5
+          fi
+          for path in / /api/dashboard /dashboard.js; do
+              status="$(curl -sS --max-time 15 -o /dev/null -w '%{http_code}' "https://$TARGET_VPS_HOST$path")"
+              [[ "$status" == "401" ]] || { echo "::error::Unexpected anonymous status $status";exit 6; }
+          done
+          echo "EXTERNAL_TRUSTED_TLS=yes ALL_PATHS_REQUIRE_LOGIN=yes"
+          # Test the original login from the old host; the plaintext stays
+          # on that host and travels only over verified HTTPS, never in logs.
+          umask 077
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" > "$d/sk"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$d/sh"
+          ssh -i "$d/sk" -o "UserKnownHostsFile=$d/sh" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -p "${VPS_PORT:-22}" "$VPS_USER@$VPS_HOST" "python3 - '$TARGET_VPS_HOST'" <<'PY'
+          import base64,json,subprocess,sys,urllib.request
+          raw=subprocess.check_output(["sudo","-n","cat","/etc/caddy/delta-demo-dashboard-login.txt"],text=True,timeout=10)
+          e=dict(x.split("=",1) for x in raw.splitlines() if "=" in x)
+          assert e["username"]=="dashboard" and e["password"]
+          token=base64.b64encode((e["username"]+":"+e["password"]).encode()).decode()
+          req=urllib.request.Request("https://"+sys.argv[1]+"/api/health",headers={"Authorization":"Basic "+token})
+          with urllib.request.urlopen(req,timeout=20) as res:
+              assert res.status==200 and json.load(res)["read_only"] is True
+          print("EXISTING_DASHBOARD_LOGIN_VERIFIED=yes")
+          PY
+          echo "PUBLIC_DASHBOARD_READY=yes"
