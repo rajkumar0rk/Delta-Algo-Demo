@@ -1,0 +1,48 @@
+name: Optimize dashboard request load and verify shared ETH runtime
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/optimize-shared-runtime-dashboard.yml, deploy/optimize_dashboard_load.py]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps-migration
+  cancel-in-progress: false
+jobs:
+  repair:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      HOST: ${{ secrets.TARGET_VPS_HOST }}
+      USERNAME: ${{ secrets.TARGET_VPS_USER }}
+      KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      KNOWN: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate and apply read-only optimizations
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python -m py_compile deploy/optimize_dashboard_load.py
+          python - <<'PY'
+          import importlib.util
+          from pathlib import Path
+          spec=importlib.util.spec_from_file_location("opt",Path("deploy/optimize_dashboard_load.py"))
+          m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+          base=Path("vps-btc-ema-st")
+          v,old,new=m.patch_refresh((base/"dashboard_v2.js").read_text())
+          assert new>=30000 and m.patch_refresh(v)[0]==v
+          c=m.patch_compare((base/"dashboard_v3.js").read_text())
+          assert m.patch_compare(c)==c
+          Path("/tmp/dashboard_v2_test.js").write_text(v)
+          Path("/tmp/dashboard_v3_test.js").write_text(c)
+          print("DASHBOARD_OPTIMIZATION_TESTS_PASSED")
+          PY
+          node --check /tmp/dashboard_v2_test.js
+          node --check /tmp/dashboard_v3_test.js
+          umask 077
+          d="$(mktemp -d)";trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$KEY" > "$d/key"
+          printf '%s\n' "$KNOWN" > "$d/known"
+          ssh -i "$d/key" -o "UserKnownHostsFile=$d/known" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 "$USERNAME@$HOST" 'python3 -' < deploy/optimize_dashboard_load.py
