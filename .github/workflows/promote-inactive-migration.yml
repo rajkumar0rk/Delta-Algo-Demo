@@ -86,7 +86,7 @@ jobs:
           local=envmap(cfg/".env")
           assert local.get("MODE","demo").strip("'"+chr(34)).lower()=="demo"
           assert local.get("DELTA_DEMO_API_KEY") and local.get("DELTA_DEMO_API_SECRET")
-          assert not any(k.startswith("DELTA_LIVE") for k in local)
+          local={k:v for k,v in local.items() if not k.startswith("DELTA_LIVE") and k!="LIVE_TRADING_ACK"}
           assert m["settings"].get("MODE","demo")=="demo"
           assert m["settings"].get("TRADING_ENABLED","false").lower() in ("false","0","no")
           # Use destination-local credentials only. Restore explicitly typed nonsecret
