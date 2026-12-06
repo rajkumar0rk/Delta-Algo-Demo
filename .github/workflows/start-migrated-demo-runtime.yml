@@ -107,10 +107,28 @@ jobs:
           def active_units():
               return {x.split()[0] for x in ctl("list-units","--type=service","--state=running","--no-legend","delta-algo-demo*","delta-lead-lag-subaccount1-fill-audit*").splitlines() if x.split()}
           def resources(min_ram=128):
-              mem={x.split(":")[0]:int(x.split()[1]) for x in Path("/proc/meminfo").read_text().splitlines() if x.startswith(("MemAvailable:","MemTotal:","SwapTotal:","SwapFree:"))}
-              out=dict(available_mib=round(mem["MemAvailable"]/1024,1),load_1m=round(os.getloadavg()[0],2),swap_used_mib=round((mem["SwapTotal"]-mem["SwapFree"])/1024,1),collector_active=subprocess.run(["systemctl","is-active","--quiet","btc-market-data.service"]).returncode==0)
-              report("STARTUP_RESOURCES",out)
-              assert out["available_mib"]>=min_ram and out["load_1m"]<4.0 and out["collector_active"],"resource_or_collector_guard"
+              # A one-minute load average lags the startup burst. Let existing
+              # services settle rather than bypass the resource ceiling.
+              end=time.monotonic()+100
+              while True:
+                  mem={x.split(":")[0]:int(x.split()[1]) for x in Path("/proc/meminfo").read_text().splitlines() if x.startswith(("MemAvailable:","MemTotal:","SwapTotal:","SwapFree:"))}
+                  out=dict(available_mib=round(mem["MemAvailable"]/1024,1),load_1m=round(os.getloadavg()[0],2),swap_used_mib=round((mem["SwapTotal"]-mem["SwapFree"])/1024,1),collector_active=subprocess.run(["systemctl","is-active","--quiet","btc-market-data.service"]).returncode==0)
+                  report("STARTUP_RESOURCES",out)
+                  assert out["available_mib"]>=min_ram and out["collector_active"],"memory_or_collector_guard"
+                  if out["load_1m"]<4.0:return
+                  if time.monotonic()>=end:
+                      running=sorted(active_units())
+                      def cpu(n):
+                          v=ctl("show",n,"-p","CPUUsageNSec","--value")
+                          return int(v) if v.isdigit() else 0
+                      before={n:cpu(n) for n in running}
+                      def ticks():return [int(x) for x in Path("/proc/stat").read_text().splitlines()[0].split()[1:9]]
+                      a=ticks();start=time.monotonic();time.sleep(4);elapsed=time.monotonic()-start;b=ticks()
+                      d=[y-x for x,y in zip(a,b)];total=max(1,sum(d))
+                      per_unit={n:round(max(0,cpu(n)-before[n])/1e9/elapsed*100,1) for n in running}
+                      report("SUSTAINED_CPU_PRESSURE",dict(per_unit_cpu_pct=per_unit,steal_pct=round(100*d[7]/total,1),busy_pct=round(100*(total-d[3]-d[4])/total,1),pressure=Path("/proc/pressure/cpu").read_text().splitlines()[0]))
+                      raise RuntimeError("sustained_cpu_load_above_guard")
+                  time.sleep(10)
           def http(port,path,timeout=4):
               with urllib.request.urlopen("http://127.0.0.1:"+str(port)+path,timeout=timeout) as r:return json.load(r)
           def wait_for(fn,label,seconds=45):
@@ -171,6 +189,9 @@ jobs:
           resources(500 if not active_units() else 128)
           order=["delta-algo-demo-market-data.service","delta-algo-demo-resilient-market-data.service","delta-algo-demo-shared-l2.service","delta-algo-demo-btc-grouped-l2.service","delta-algo-demo-xaut-l2.service","delta-algo-demo-btc-lead-lag.service","delta-algo-demo-eth-lead-lag.service","delta-algo-demo-paper-execution-ledger.service","delta-algo-demo-runtime-observer.service","delta-algo-demo@ETH_futures_paper15m.service","delta-algo-demo@ETH_options_1h.service","delta-algo-demo-dashboard.service"]
           assert set(order)|{writer}==units
+          for name in order:
+              deps=ctl("list-dependencies","--plain","--all","--no-pager",name)
+              assert writer not in deps,"paper_service_requires_writer:"+name
           started=[]
           for name in order:
               if not active(name):
