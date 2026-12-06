@@ -3,7 +3,7 @@ admission or submits orders. No raw messages, secrets or identifiers logged.
 Positions/margins lack documented continuous sequence guarantees; therefore
 heartbeat alone must never promote this cache to an execution authority.
 """
-import hashlib,hmac,json,math,threading,time
+import hashlib,hmac,json,math,threading,time,re
 from collections import Counter
 from decimal import Decimal
 import websocket
@@ -31,7 +31,7 @@ def order_key(row):
 class AccountShadow:
     def __init__(self,uid,products):
         self.uid=str(uid);self.products=products;self.lock=threading.RLock()
-        self.counts=Counter();self.generation=0;self.reset()
+        self.counts=Counter();self.schemas={};self.generation=0;self.reset()
     def reset(self):
         with self.lock:
             self.generation+=1;self.authenticated=False;self.connected=False
@@ -41,9 +41,27 @@ class AccountShadow:
         if "user_id" in row and str(row["user_id"])!=self.uid:raise StreamFault("wrong_account")
         if "u" in row and str(row["u"])!=self.uid:raise StreamFault("wrong_account")
         if s and s in self.products and "product_id" in row and integer(row["product_id"])!=self.products[s]:raise StreamFault("wrong_product")
+    def schema(self,m):
+        # Record schema, not private payload values or identifiers.
+        def fields(x):
+            return sorted(k for k in x if isinstance(k,str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,40}",k))[:60] if isinstance(x,dict) else []
+        def scope(x):
+            return x if isinstance(x,str) and x in (*SYMBOLS,"all") else "missing" if x is None else "other"
+        rows=m.get("result")
+        meta=m.get("meta")
+        row=rows[0] if isinstance(rows,list) and rows and isinstance(rows[0],dict) else {}
+        return dict(keys=fields(m),action=m.get("action") if m.get("action") in ("snapshot","create","update","delete","error") else "other",symbol=scope(m.get("symbol")),sy=scope(m.get("sy")),product_symbol=scope(m.get("product_symbol")),meta_keys=fields(meta),meta_symbol=scope(meta.get("symbol")) if isinstance(meta,dict) else "missing",result_type=type(rows).__name__,result_count=len(rows) if isinstance(rows,list) else None,row_keys=fields(row),row_symbol=scope(symbol(row)),row_product_matches=any(str(row.get("product_id"))==str(pid) for pid in self.products.values()))
     def order(self,m):
-        s=m.get("symbol")
-        if s not in SYMBOLS:raise StreamFault("unknown_order_symbol")
+        s=m.get("symbol",m.get("product_symbol",m.get("sy")))
+        if s is None and isinstance(m.get("meta"),dict):s=m["meta"].get("symbol")
+        if s not in SYMBOLS:
+            # An empty, unscoped snapshot cannot prove either symbol flat.
+            # Keep the stream connected in shadow mode and collect evidence.
+            if m.get("action")=="snapshot":
+                self.schemas["unscoped_orders_snapshot"]=self.schema(m)
+                self.counts["unscoped_orders_snapshot"]+=1
+                return
+            raise StreamFault("unknown_order_symbol")
         action=m.get("action")
         if action=="snapshot":
             if m.get("success") is not True or not isinstance(m.get("result"),list):raise StreamFault("invalid_order_snapshot")
@@ -95,6 +113,7 @@ class AccountShadow:
             elif t in ("positions","orders","margins","v2/user_trades"):
                 if not self.authenticated:raise StreamFault("private_before_auth")
                 self.counts[t]+=1;self.version+=1
+                self.schemas[t]=self.schema(m)
                 if t=="positions":self.position(m)
                 elif t=="orders":self.order(m)
                 elif t=="margins":
@@ -112,7 +131,7 @@ class AccountShadow:
             elif t=="error" or m.get("success") is False:raise StreamFault("subscription_error")
     def view(self):
         with self.lock:
-            return dict(generation=self.generation,version=self.version,authenticated=self.authenticated,connected=self.connected,position_snapshot=self.position_snapshot,order_snapshots=sorted(self.order_seq),wallet_received=self.usd is not None,heartbeat_received=self.last_heartbeat>0,position_sizes={s:integer(self.positions.get(s,{}).get("size",0)) for s in SYMBOLS},order_counts={s:len(self.orders[s]) for s in SYMBOLS},fill_channels=sorted(self.fill_seq),messages=dict(self.counts),execution_authority=False)
+            return dict(generation=self.generation,version=self.version,authenticated=self.authenticated,connected=self.connected,position_snapshot=self.position_snapshot,order_snapshots=sorted(self.order_seq),wallet_received=self.usd is not None,heartbeat_received=self.last_heartbeat>0,position_sizes={s:integer(self.positions.get(s,{}).get("size",0)) for s in SYMBOLS},order_counts={s:len(self.orders[s]) for s in SYMBOLS},fill_channels=sorted(self.fill_seq),messages=dict(self.counts),schemas=dict(self.schemas),execution_authority=False)
     def compare(self,positions,orders,wallet,token):
         """Only compare stable generations/versions across REST request. A
         matching sample is evidence, never a license to trade from the cache."""
@@ -125,7 +144,7 @@ class AccountShadow:
             return dict(comparable=True,positions_match=p,orders_match=o,wallet_match=w,wallet_observed=self.usd is not None)
 def run_stream(cache,key,secret,stop,connect=None):
     connect=connect or websocket.create_connection
-    delay=2
+    delay=5
     while not stop.is_set():
         cache.reset();ws=None;fault=None
         try:
@@ -144,7 +163,7 @@ def run_stream(cache,key,secret,stop,connect=None):
                 if m.get("type")=="key-auth" and cache.authenticated and not subscribed:
                     ws.send(json.dumps(subscription()));ws.send(json.dumps(dict(type="enable_heartbeat")))
                     subscribed=True;last_heartbeat=time.monotonic()
-                if m.get("type")=="heartbeat":last_heartbeat=time.monotonic();delay=2
+                if m.get("type")=="heartbeat":last_heartbeat=time.monotonic();delay=5
         except Exception as exc:
             fault=str(exc) if isinstance(exc,StreamFault) else type(exc).__name__
             with cache.lock:cache.counts["fault:"+fault]+=1
@@ -155,4 +174,4 @@ def run_stream(cache,key,secret,stop,connect=None):
             if ws:
                 try:ws.close(timeout=1)
                 except Exception:pass
-        stop.wait(delay);delay=min(600,max(2,delay*2))
+        stop.wait(delay);delay=min(600,max(5,delay*2))
