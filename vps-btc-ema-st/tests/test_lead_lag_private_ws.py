@@ -56,6 +56,11 @@ def test_unscoped_snapshot_never_implies_flat_and_logs_only_schema():
     assert v["schemas"]["unscoped_orders_snapshot"]["symbol"]=="missing"
     assert v["schemas"]["unscoped_orders_snapshot"]["result_count"]==0
     assert not c.compare({}, {}, 0, (c.generation,c.version))["comparable"]
+    assert v["legacy_candidate_received"] and not v["sequence_verified"]
+    c.accept(dict(type="positions",action="snapshot",success=True,result=[]),3)
+    result=c.compare({s:{"size":0} for s in c.products},{s:[] for s in c.products},100,(c.generation,c.version))
+    assert result["comparable"] and result["orders_match"] and not result["order_continuity_verified"]
+    assert not c.view()["execution_authority"]
 def test_explicit_symbol_alias_snapshot():
     c=AccountShadow("123",{"BTCUSD":27,"ETHUSD":28})
     c.connected=True;c.accept({"type":"key-auth","success":True},1)
