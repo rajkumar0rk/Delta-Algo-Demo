@@ -129,7 +129,9 @@ jobs:
                       data=z.read(i)
                       if dest.exists():assert dest.is_file() and not dest.is_symlink() and dest.read_bytes()==data
                       else:dest.write_bytes(data)
-          pp=":".join(x for x in (str(target),env.get("PYTHONPATH","")) if x)
+          # Preserve existing import search paths without adding duplicates on
+          # rerun after a successful dependency install or daemon-reload.
+          pp=":".join(dict.fromkeys(x for x in [str(target),*env.get("PYTHONPATH","").split(":")] if x))
           assert not any(c.isspace() or c in '"\\;%$' for c in pp)
           p=subprocess.run([str(venv),"-B","-c","import websocket,importlib.metadata,lead_lag_demo_service;assert importlib.metadata.version('websocket-client')=="+repr(version)],cwd=wd,env=dict(os.environ,PYTHONPATH=pp,MODE="demo",TRADING_ENABLED="false"),capture_output=True,text=True,timeout=45)
           if p.returncode:
@@ -140,12 +142,20 @@ jobs:
           drop.parent.mkdir(parents=True,exist_ok=True)
           assert not drop.is_symlink() and drop.parent.resolve().is_relative_to(udir.resolve())
           text='[Service]\nEnvironment="PYTHONPATH='+pp+'"\n'
-          if drop.exists():assert drop.read_text()==text
+          if drop.exists():
+              assert drop.is_file() and not drop.is_symlink() and drop.read_text()==text,"existing_dependency_override_conflict"
           else:drop.write_text(text);drop.chmod(0o644)
           ctl("daemon-reload")
           newenv=dict(x.split("=",1) for x in shlex.split(ctl("show",writer,"-p","Environment","--value")) if "=" in x)
           assert newenv.get("PYTHONPATH")==pp and newenv.get("MODE")=="demo"
-          assert command==ctl("show",writer,"-p","ExecStart","--value")
+          # ExecStart includes pid, exit status and timestamps which are reset
+          # by daemon-reload. Compare only the immutable executable/arguments.
+          def exec_identity(value):
+              m=re.search(r"path=([^ ;}]+)\s*;\s*argv\[\]=([^;]+)\s*;",value)
+              if not m:raise RuntimeError("unexpected_execstart_format")
+              return m.group(1),tuple(shlex.split(m.group(2)))
+          assert exec_identity(command)==exec_identity(ctl("show",writer,"-p","ExecStart","--value")),"writer_exec_command_changed"
+          report("WRITER_EXEC_IDENTITY_VERIFIED",dict(executable_unchanged=True,arguments_unchanged=True,demo_only=True))
           report("WRITER_DEPENDENCY_REPAIRED",dict(package="websocket-client",version=version,version_source=source["version_source"],full_import_passed=True,strategy_code_unchanged=True))
           def paper_ready():
               try:
@@ -154,7 +164,9 @@ jobs:
                   p=[x for x in lanes if x["id"] not in ("BTC-LEAD-LAG-L1-SUB1","ETH-LEAD-LAG-L1-SUB1") and x.get("state")!="paused"]
                   return len(lanes)==16 and len(p)==6 and all(x.get("state")=="healthy" and not x.get("halted") for x in p) and sum(x.get("state")=="paused" for x in lanes)==8
               except (OSError,KeyError,ValueError):return False
-          assert paper_ready(),"paper_runtime_not_healthy"
+          if not paper_ready():
+              report("PAPER_RUNTIME_NOT_READY",dict(reason="dashboard_health_not_verified",writer_started=False))
+              raise RuntimeError("paper_runtime_not_healthy")
           # Fresh account proof using the same previously successful verifier.
           probe=r'''import time,hmac,hashlib,json,sys,os
           from pathlib import Path
