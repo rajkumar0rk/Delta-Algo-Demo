@@ -2,6 +2,11 @@
 No private API client, credentials, exchange order methods or original-lane DB writes.
 """
 import argparse,fcntl,math,os,threading,time
+
+def startup(stage):
+    print('ETH_VARIANTS_STARTUP '+stage,flush=True)
+
+if __name__=='__main__':startup('python_started_before_dependencies')
 from datetime import datetime,timezone
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
@@ -133,23 +138,36 @@ class Lane:
 
 def main():
     ap=argparse.ArgumentParser();ap.add_argument("--state-root",type=Path,required=True);a=ap.parse_args()
+    startup('dependencies_loaded')
     assert os.environ.get("TRADING_ENABLED")=="false" and os.environ.get("MODE")=="demo"
     assert a.state_root.name=="demo" and a.state_root.is_dir()
     lock=(a.state_root/".eth15m-exit-variants.lock").open("a")
     fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     # Public shared hub with bounded production fallback; no private API calls.
+    startup("public_contract_metadata_read")
     api=PublicMarket();product=api.product("ETHUSD")
     assert product["symbol"]=="ETHUSD"
     tick=float(product["tick_size"]);lot=float(product["contract_value"])
     assert math.isclose(tick,.05) and math.isclose(lot,.01),"contract_metadata_changed"
+    startup("contract_metadata_verified")
     lanes=[Lane(a.state_root,id,tick,lot) for id in IDS]
+    startup("independent_wallets_initialized")
     wake=threading.Event();feed=PaperQuoteFeed("ETHUSD",wake,15);feed.start()
+    startup("shared_quote_reader_started")
     pool=ThreadPoolExecutor(max_workers=1)
     def fetch_bar():
         now=time.time();closed=int((now-10)//900)*900
         raw=PublicMarket().candles(closed-900000,int(now)+1,"ETHUSD","15m")
         frame=closed_bars(raw,now,900)
-        f=indicators(frame);return int(frame.index[-1].timestamp()),signal(frame,"ETH","legacy_15m"),int(f.dir.iloc[-2]),int(f.dir.iloc[-1])
+        if len(frame)<100:raise ValueError("Insufficient history")
+        f=indicators(frame);x=f.iloc[-1];prior=f.iloc[-2]
+        direction=int(x["dir"]);previous=int(prior["dir"])
+        # Single calculation of the same legacy signal for both lanes.
+        s=None
+        if all(math.isfinite(float(x[k])) for k in ("ema","atr14","atr_ratio","volume_ratio")) and x.atr_ratio>=1.0 and x.volume_ratio>=1.5:
+            side="buy" if direction==previous==-1 and x.low<=x.ema and x.close>x.ema else "sell" if direction==previous==1 and x.high>=x.ema and x.close<x.ema else None
+            if side:s=dict(bar_ts=int(frame.index[-1].timestamp()),side=side,signal_close=float(x.close),atr14=float(x.atr14),stop_distance_points=max(tick,round(float(2*x.atr14)/tick)*tick),atr_ratio=float(x.atr_ratio),volume_ratio=float(x.volume_ratio))
+        return int(frame.index[-1].timestamp()),s,previous,direction
     task=None;frame=None;next_read=0.;cursor=0.;gap=False
     try:
         while True:
