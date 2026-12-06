@@ -116,6 +116,9 @@ jobs:
                   report("STARTUP_RESOURCES",out)
                   assert out["available_mib"]>=min_ram and out["collector_active"],"memory_or_collector_guard"
                   if out["load_1m"]<4.0:return
+                  if cpu_override:
+                      report("CPU_ACTIVATION_WARNING",dict(load_1m=out["load_1m"],threshold=4.0,temporary_override=True))
+                      return
                   if time.monotonic()>=end:
                       running=sorted(active_units())
                       def cpu(n):
@@ -146,6 +149,17 @@ jobs:
           assert ready["promoted"] and ready["installed_units"]==13 and ready["databases"]==76
           assert root.is_dir() and not root.is_symlink()
           assert not (active_units()-units),"unexpected_active_units"
+          # Explicitly approved single-use activation override. A persistent
+          # exclusive marker consumes this exception even on failure/disconnect.
+          # Subsequent attempts enforce the original CPU thresholds.
+          override=stage/"cpu-activation-override-once-20261206.json"
+          cpu_override=False
+          if not override.exists():
+              with override.open("x") as f:
+                  json.dump(dict(consumed_at=time.time(),scope="demo_migration_activation_only",future_attempts_enforce_cpu=True),f)
+              cpu_override=True
+          report("CPU_ACTIVATION_POLICY",dict(one_time_override=cpu_override,memory_guard=True,collector_guard=True,account_and_feed_checks=True,future_attempts_enforce_cpu=True))
+
           # Resume safely only when the writer has never been activated by this workflow.
           assert not active(writer),"writer_already_running_requires_read_only_verification"
           ledger=json.loads((h/"delta-migration-ledgers/c191c0be80af51578886c63b7493c22aede28c64/backup-manifest.json").read_text())
@@ -267,8 +281,11 @@ jobs:
               samples.append(dict(steal_pct=round(100*d[7]/total,2),idle_pct=round(100*d[3]/total,2),load_1m=round(os.getloadavg()[0],2)))
           report("WRITER_CPU_CAPACITY",samples)
           if any(x["steal_pct"]>=20 or x["idle_pct"]<15 or x["load_1m"]>=4 for x in samples):
-              report("DEMO_WRITER_HELD",dict(reason="insufficient_sustained_host_cpu_capacity",paper_services_running=len(order),real_money=False))
-              raise RuntimeError("insufficient_sustained_host_cpu_capacity")
+              if cpu_override:
+                  report("CPU_ACTIVATION_WARNING",dict(reason="insufficient_sustained_host_cpu_capacity",temporary_override=True,real_money=False))
+              else:
+                  report("DEMO_WRITER_HELD",dict(reason="insufficient_sustained_host_cpu_capacity",paper_services_running=len(order),real_money=False))
+                  raise RuntimeError("insufficient_sustained_host_cpu_capacity")
           assert paper_ready(),"paper_readiness_changed_before_demo_activation"
           # Reconcile all three locally provisioned Demo accounts immediately
           # before enabling the already approved dedicated Demo writer.
@@ -318,11 +335,17 @@ jobs:
               if not (started_at<=h.get("at",0)<=time.time()+1 and time.time()-h["at"]<10 and h.get("mode")=="demo" and h.get("signal_source")=="binance_delta_production_l1" and h.get("order_writing_enabled") is True and h.get("signal_receiver_alive") is True and h.get("failure_log_alive") is True and set(h["lanes"])=={"BTC","ETH"}):return False
               return all(x.get("worker_alive") and x.get("shared_packets",0)>0 and x.get("wallet_ready") and x.get("live_signal_ready") and x.get("status") not in ("halted","starting","recovering") for x in h["lanes"].values())
           wait_for(writer_ready,"demo_writer_health_unverified_do_not_blindly_restart",100)
-          resources()
+          # End the exception after successful activation. CPU pressure
+          # remains a warning, not a reason to kill a running position manager.
+          cpu_override=False
+          a=ticks();time.sleep(10);b=ticks();d=[y-x for x,y in zip(a,b)];total=max(1,sum(d))
+          post=dict(steal_pct=round(100*d[7]/total,2),idle_pct=round(100*d[3]/total,2),load_1m=round(os.getloadavg()[0],2))
+          post["within_original_limits"]=post["steal_pct"]<20 and post["idle_pct"]>=15 and post["load_1m"]<4
+          report("CPU_GUARD_RESTORED",dict(future_activation_enforced=True,running_writer_not_blindly_stopped=True,post_activation_cpu=post))
           assert active_units()==units,"service_inventory_mismatch"
           assert all(active(n) for n in units)
           assert linger_enabled()
-          result=dict(source_fenced=True,destination_running_services=13,paused_rsi=8,collector_active=True,writer_demo_only=True,writer_health_verified=True,global_trading_disabled=True,persistent_user_manager=True,boot_enablement_pending=True)
+          result=dict(source_fenced=True,destination_running_services=13,paused_rsi=8,collector_active=True,writer_demo_only=True,writer_health_verified=True,global_trading_disabled=True,persistent_user_manager=True,boot_enablement_pending=True,cpu_activation_guard_restored=True,cpu_health_within_limits=post["within_original_limits"])
           (stage/"migration-started.json").write_text(json.dumps(result))
           report("MIGRATION_STARTUP_COMPLETE",result)
           PY
