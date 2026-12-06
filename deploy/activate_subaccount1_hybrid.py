@@ -112,32 +112,59 @@ from lead_lag_hybrid import complete_orders
 root=Path(sys.argv[1]);state=root/"shared/lead-lag-subaccount1"
 a,uid=private_credentials(root/"shared/lane-env/multi_btc_a.env")
 b,other=private_credentials(root/"shared/lane-env/multi_btc_b.env")
-passed=0;failed=0;skipped=0
+from collections import Counter
+passed=0;failed=0;skipped=Counter();mismatches=0;attempts=0
 try:
     verify_account(a,uid,json.loads((state/"ownership.json").read_text())["main_uid"],other)
     pids=tuple(int(product_spec(a,asset)["id"]) for asset in ("BTC","ETH"))
     poll=PollDelta(a)
-    for i in range(8):
+    deadline=time.monotonic()+120
+    next_probe=0.
+    while time.monotonic()<deadline and attempts<6 and passed<3 and not mismatches:
         try:
             h=json.loads((state/"health.json").read_text())
-            if not 0<=time.time()-h["at"]<=5 or any(v.get("account_read_error") or v.get("wallet_read_error") or v.get("pending") or v.get("owned_size")!=0 for v in h["lanes"].values()):
-                skipped+=1;time.sleep(2);continue
+            lanes=h.get("lanes",{})
+            reason=None
+            if not 0<=time.time()-h["at"]<=5 or set(lanes)!={"BTC","ETH"}:
+                reason="health_stale_or_missing"
+            elif any(v.get("worker_alive") is not True or v.get("pending") is not False or v.get("owned_size")!=0 for v in lanes.values()):
+                reason="worker_or_exposure_not_verified"
+            elif any("429" in str(v.get(k,"")) for v in lanes.values() for k in ("account_read_error","wallet_read_error")):
+                reason="rate_limit"
+            elif all(v.get("account_read_error") for v in lanes.values()):
+                reason="both_account_readers_degraded"
+            elif time.monotonic()<next_probe:
+                reason="probe_spacing"
+            if reason:
+                skipped[reason]+=1;time.sleep(2);continue
+            # Wallet-only errors and one degraded reader do not invalidate
+            # this read-only order parity experiment. Limit extra API load.
+            # Deployment still independently verifies current_flat/exchange_flat.
+            attempts+=1;next_probe=time.monotonic()+15
             first=complete_orders(poll,pids)
             separate={p:active_orders(poll,p) for p in pids}
             fields=("id","product_id","state","size","unfilled_size","reduce_only","side","stop_price","stop_order_type","stop_trigger_method")
             def canonical(rows):return sorted(tuple(str(r.get(k)) for k in fields) for r in rows)
             second=complete_orders(poll,pids)
-            if all(canonical(first[p])==canonical(second[p])==canonical(separate[p]) for p in pids) and all(position(poll,p)["size"]==0 for p in pids):
+            if any(canonical(first[p])!=canonical(second[p]) for p in pids):
+                skipped["orders_changed_during_read"]+=1
+            elif any(canonical(first[p])!=canonical(separate[p]) for p in pids):
+                mismatches+=1
+                print("HYBRID_GROUPED_PARITY_MISMATCH",flush=True)
+            elif any(position(poll,p)["size"]!=0 for p in pids):
+                skipped["exchange_not_flat"]+=1
+            else:
                 passed+=1
-            else:failed+=1
+                print("HYBRID_GROUPED_MATCH",passed,flush=True)
         except Exception as e:
-            failed+=1;print("HYBRID_GROUPED_READ_FAILURE",getattr(e,"reason",type(e).__name__),flush=True)
-        if i<7:time.sleep(2)
-    print("HYBRID_GROUPED_PILOT",json.dumps(dict(matches=passed,failed=failed,skipped=skipped,required=3,orders_written=False)),flush=True)
-    if passed<3:raise SystemExit(4)
+            failed+=1;print("HYBRID_GROUPED_READ_FAILURE",getattr(e,"reason",str(e) if type(e).__name__=="SafetyError" else type(e).__name__),flush=True)
+            next_probe=max(next_probe,time.monotonic()+15)
+        time.sleep(2)
+    print("HYBRID_GROUPED_PILOT",json.dumps(dict(matches=passed,failed=failed,skipped=dict(skipped),mismatches=mismatches,attempts=attempts,required=3,orders_written=False)),flush=True)
+    if passed<3 or mismatches:raise SystemExit(4)
 finally:a.session.close();b.session.close()
 """
-    pilot_run=subprocess.run([args[0],"-c",pilot,str(root)],cwd=dest,env=dict(os.environ,PYTHONPATH=pp),timeout=150)
+    pilot_run=subprocess.run([args[0],"-c",pilot,str(root)],cwd=dest,env=dict(os.environ,PYTHONPATH=pp),timeout=210)
     if pilot_run.returncode:
         out("HYBRID_DEFERRED",reason="grouped_order_parity_unverified",writer_unchanged=True);raise SystemExit(4)
     sample(8,"before")
