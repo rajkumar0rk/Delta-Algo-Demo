@@ -1,0 +1,102 @@
+name: Refresh inactive runtime with final database snapshots
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/refresh-inactive-migration-ledgers.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  assemble:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      HOST: ${{ secrets.TARGET_VPS_HOST }}
+      USERNAME: ${{ secrets.TARGET_VPS_USER }}
+      KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      KNOWN: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - name: Assemble only verified SQLite and non-sensitive settings in the isolated stage
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$KEY" > "$d/key"
+          printf '%s\n' "$KNOWN" > "$d/known"
+          ssh -i "$d/key" -o "UserKnownHostsFile=$d/known" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 "$USERNAME@$HOST" 'python3 -' <<'PY'
+          import os,json,hashlib,shutil,sqlite3,subprocess,stat,time
+          from pathlib import Path
+          os.umask(0o077)
+          home=Path.home()
+          live=home/"delta-algo-demo"
+          stage=home/"delta-migration-stage/149b55fde1ff1ddba8e8abfa2d41793e8c1e6aec"
+          base=stage/"delta-algo-demo/shared"
+          source=home/"delta-migration-ledgers/c191c0be80af51578886c63b7493c22aede28c64"
+          config=home/"delta-migration-config"
+          assert not live.exists() and not live.is_symlink()
+          assert base.is_dir() and not base.is_symlink()
+          assert json.loads((stage/"stage-ready.json").read_text())["stage_ready"]
+          assert subprocess.run(["systemctl","is-active","--quiet","btc-market-data.service"]).returncode==0
+          def digest(p):
+              with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          def safe_path(root,rel):
+              rel=Path(rel)
+              assert not rel.is_absolute() and ".." not in rel.parts
+              p=root/rel
+              assert p.resolve().is_relative_to(root.resolve())
+              for q in (p,*p.parents):
+                  if q==root.parent:break
+                  assert not q.is_symlink()
+              return p
+          m=json.loads((source/"backup-manifest.json").read_text())
+          assert m["snapshot_only"] and len(m["ledgers"])==76
+          assert m["created_at"]>1796490509.646218,"backup_not_refreshed"
+          os.environ.setdefault("XDG_RUNTIME_DIR",f"/run/user/{os.getuid()}")
+          os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS","unix:path="+os.environ["XDG_RUNTIME_DIR"]+"/bus")
+          running=subprocess.check_output(["systemctl","--user","list-units","--type=service","--state=running","--no-legend","delta-algo-demo*"],text=True)
+          assert not running.strip(),"destination_services_running"
+          for e in m["ledgers"]:
+              src=safe_path(source,e["path"]);dst=safe_path(base,e["path"])
+              assert src.suffix in (".sqlite",".sqlite3",".db") and src.is_file()
+              assert digest(src)==e["sha256"] and src.stat().st_size==e["bytes"]
+              assert not dst.exists() or dst.is_file()
+              for suffix in ("-wal","-shm","-journal"):
+                  q=Path(str(dst)+suffix)
+                  assert not q.is_symlink()
+                  if q.exists() and suffix!="-shm":assert q.stat().st_size==0,"unexpected_staged_sqlite_journal"
+          for e in m["ledgers"]:
+              src=safe_path(source,e["path"]);dst=safe_path(base,e["path"])
+              dst.parent.mkdir(parents=True,exist_ok=True)
+              tmp=dst.with_name(dst.name+".refresh")
+              assert not tmp.exists() and not tmp.is_symlink()
+              shutil.copyfile(src,tmp)
+              assert digest(tmp)==e["sha256"]
+              for suffix in ("-wal","-shm","-journal"):
+                  q=Path(str(dst)+suffix)
+                  if q.exists():q.unlink()
+              os.replace(tmp,dst)
+              dst.chmod(0o600)
+              assert digest(dst)==e["sha256"]
+              with sqlite3.connect(dst.as_uri()+"?mode=ro",uri=True,timeout=10) as db:
+                  assert db.execute("PRAGMA quick_check").fetchall()==[("ok",)]
+          common=dict(MODE="demo",ASSET="ETH",TRADING_ENABLED="false",FUTURES_PAPER_ENABLED="true")
+          configs={
+              "ETH_futures_paper15m.env":dict(common,MARKET="futures",FUTURES_STRATEGY_PROFILE="legacy_15m",STRATEGY_INSTANCE_ID="eth_paper15m",MARGIN_MODE="portfolio",STATE_DIR=str(live/"shared/state/demo/ETH_futures_paper15m")),
+              "ETH_options_1h.env":dict(common,MARKET="options",OPTIONS_TIMEFRAME="1h",STRATEGY_INSTANCE_ID="eth_options_1h",STATE_DIR=str(live/"shared/state/demo/ETH_options_1h"))
+          }
+          for name,expected in configs.items():
+              p=safe_path(config,name)
+              data="".join(k+"="+v+"\n" for k,v in expected.items())
+              assert p.read_text()==data and stat.S_IMODE(p.stat().st_mode)==0o600
+              dest=safe_path(base,"lane-env/"+name)
+              dest.parent.mkdir(parents=True,exist_ok=True)
+              if dest.exists():assert dest.read_text()==data
+              else:
+                  with dest.open("x") as f:f.write(data)
+              dest.chmod(0o600)
+          result=dict(databases=76,paper_lane_configs=2,integrity_ok=True,source_snapshot_only=True,latest_database_snapshot_restored=True,requires_other_runtime_state_sync=True,manual_account_config_untouched=True,target_services_started=False,collector_running=True,assembled_at=time.time())
+          (stage/"inactive-assembly.json").write_text(json.dumps(result))
+          print("INACTIVE_LEDGERS_REFRESHED",json.dumps(result),flush=True)
+          PY
