@@ -12,7 +12,7 @@ concurrency:
 jobs:
   activate:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 12
     env:
       VPS_HOST: ${{ secrets.VPS_HOST }}
       VPS_USER: ${{ secrets.VPS_USER }}
@@ -76,7 +76,7 @@ jobs:
           test -f "${wheels[0]}"
           cp "${wheels[0]}" "$d/dependency.whl"
           cat > "$d/activate.py" <<'PY'
-          import os,sys,json,subprocess,time,re,shlex,hashlib,zipfile,stat,urllib.request
+          import os,sys,json,subprocess,time,re,shlex,hashlib,zipfile,stat,urllib.request,shutil
           from pathlib import Path
           os.umask(0o077)
           h=Path.home();root=h/"delta-algo-demo";stage=h/"delta-migration-stage/149b55fde1ff1ddba8e8abfa2d41793e8c1e6aec";udir=h/".config/systemd/user"
@@ -89,11 +89,55 @@ jobs:
               return r.stdout.strip()
           def report(tag,obj):print(tag,json.dumps(obj),flush=True)
           def active(n):return ctl("show",n,"-p","ActiveState","--value")=="active"
-          def resources():
-              mem=int(next(l.split()[1] for l in Path("/proc/meminfo").read_text().splitlines() if l.startswith("MemAvailable:")))/1024
-              collector=subprocess.run(["systemctl","is-active","--quiet","btc-market-data.service"]).returncode==0
-              report("ACTIVATION_RESOURCES",dict(available_mib=round(mem,1),load_1m=round(os.getloadavg()[0],2),collector_active=collector))
-              assert mem>=128 and collector,"memory_or_collector_guard"
+          def memory():
+              return {k:int(v.split()[0])/1024 for k,v in (l.split(":",1) for l in Path("/proc/meminfo").read_text().splitlines()) if k in ("MemAvailable","SwapTotal","SwapFree")}
+          def collector_ok():
+              return subprocess.run(["systemctl","is-active","--quiet","btc-market-data.service"]).returncode==0
+          def prepare_swap():
+              assert collector_ok() and not active(writer),"unsafe_swap_preflight"
+              before=memory()
+              report("MEMORY_PREFLIGHT",before)
+              if before["SwapTotal"]>0:
+                  report("SWAP_BUFFER",dict(existing=True,configured_mib=before["SwapTotal"]))
+                  return
+              path=Path("/delta-migration.swap")
+              assert shutil.disk_usage("/").free>=3*1024**3,"insufficient_disk_for_swap"
+              def privileged(*args):
+                  r=subprocess.run(["sudo","-n",*args],capture_output=True,text=True,timeout=50)
+                  if r.returncode:
+                      report("SWAP_COMMAND_FAILED",dict(command=args[0],exit_code=r.returncode))
+                      raise RuntimeError("swap_setup_failed:"+args[0])
+                  return r.stdout.strip()
+              created=False
+              try:
+                  if not path.exists():
+                      assert not path.is_symlink()
+                      privileged("install","-o","root","-g","root","-m","600","/dev/null",str(path))
+                      created=True
+                      privileged("fallocate","-l","1073741824",str(path))
+                      st=path.lstat()
+                      assert stat.S_ISREG(st.st_mode) and st.st_uid==0 and stat.S_IMODE(st.st_mode)==0o600 and st.st_size==1073741824
+                      privileged("mkswap",str(path))
+                  else:
+                      st=path.lstat()
+                      assert stat.S_ISREG(st.st_mode) and st.st_uid==0 and stat.S_IMODE(st.st_mode)==0o600 and st.st_size==1073741824
+                      assert privileged("blkid","-p","-s","TYPE","-o","value",str(path))=="swap","existing_file_not_swap"
+                  privileged("swapon",str(path))
+                  assert memory()["SwapTotal"]>=1020,"swap_not_active"
+              except Exception:
+                  if created and str(path) not in Path("/proc/swaps").read_text():
+                      privileged("rm","--",str(path))
+                  raise
+              report("SWAP_BUFFER",dict(existing=False,configured_mib=memory()["SwapTotal"],persistent_after_reboot=False,root_only=True,physical_ram_guard_unchanged=True))
+          def resources(wait_seconds=75):
+              deadline=time.monotonic()+wait_seconds
+              while True:
+                  m=memory();collector=collector_ok()
+                  report("ACTIVATION_RESOURCES",dict(available_mib=round(m["MemAvailable"],1),swap_total_mib=round(m["SwapTotal"],1),swap_used_mib=round(m["SwapTotal"]-m["SwapFree"],1),load_1m=round(os.getloadavg()[0],2),collector_active=collector))
+                  assert collector,"collector_guard"
+                  if m["MemAvailable"]>=128:return
+                  if time.monotonic()>=deadline:raise RuntimeError("physical_ram_below_128_mib_after_memory_recovery")
+                  time.sleep(5)
           source=json.loads((Path(__file__).parent/"source.json").read_text())
           assert source["source_fenced"] and source["home"]==str(h)
           assert json.loads((stage/"promotion-ready.json").read_text())["promoted"]
@@ -157,6 +201,8 @@ jobs:
           assert exec_identity(command)==exec_identity(ctl("show",writer,"-p","ExecStart","--value")),"writer_exec_command_changed"
           report("WRITER_EXEC_IDENTITY_VERIFIED",dict(executable_unchanged=True,arguments_unchanged=True,demo_only=True))
           report("WRITER_DEPENDENCY_REPAIRED",dict(package="websocket-client",version=version,version_source=source["version_source"],full_import_passed=True,strategy_code_unchanged=True))
+          prepare_swap()
+          resources()
           # Require the exact retained inventory, not just the count, and log
           # the actual failing lanes. Under load a single dashboard sample can
           # be transiently stale. Retry within a bounded window without
@@ -254,6 +300,7 @@ jobs:
           (stage/"migration-started.json").write_text(json.dumps(result))
           report("MIGRATION_STARTUP_COMPLETE",result)
           PY
+          python3 -m py_compile "$d/activate.py"
           receiver='import sys,tarfile,tempfile,subprocess,os; from pathlib import Path; os.umask(0o077); d=tempfile.TemporaryDirectory(prefix="delta-writer-"); p=Path(d.name); t=tarfile.open(fileobj=sys.stdin.buffer,mode="r|"); expected={"activate.py","source.json","dependency.whl"}; seen=set(); exec("for m in t:\n assert m.isfile() and m.name in expected and m.name not in seen and m.size < 1048576\n seen.add(m.name); (p/m.name).write_bytes(t.extractfile(m).read())"); assert seen==expected; sys.exit(subprocess.call([sys.executable,str(p/"activate.py")]))'
           encoded="$(printf '%s' "$receiver" | base64 -w0)"
           tar -C "$d" -cf - activate.py source.json dependency.whl | ssh "${dst[@]}" "python3 -c 'import base64;exec(base64.b64decode(\"$encoded\"))'"
