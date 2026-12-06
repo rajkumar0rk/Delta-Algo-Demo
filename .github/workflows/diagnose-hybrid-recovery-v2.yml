@@ -1,0 +1,84 @@
+name: Diagnose remaining hybrid Demo reader runtime failures
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/diagnose-hybrid-recovery-v2.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps-migration
+  cancel-in-progress: false
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      HOST: ${{ secrets.TARGET_VPS_HOST }}
+      USERNAME: ${{ secrets.TARGET_VPS_USER }}
+      KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      KNOWN: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - name: Inspect sanitized failures, CPU steal and private WebSocket events
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$KEY" > "$d/key"
+          printf '%s\n' "$KNOWN" > "$d/known"
+          ssh -i "$d/key" -o "UserKnownHostsFile=$d/known" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 "$USERNAME@$HOST" 'python3 -' <<'PY'
+          import os,time,json,subprocess,collections,re,math
+          from pathlib import Path
+          root=Path.home()/"delta-algo-demo";state=root/"shared/lead-lag-subaccount1"
+          unit="delta-algo-demo-lead-lag-subaccount1.service"
+          os.environ.setdefault("XDG_RUNTIME_DIR",f"/run/user/{os.getuid()}")
+          os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS","unix:path="+os.environ["XDG_RUNTIME_DIR"]+"/bus")
+          def out(tag,**d):print(tag,json.dumps(d),flush=True)
+          def run(*a):
+              return subprocess.run(a,capture_output=True,text=True,timeout=30).stdout
+          def read(p):
+              try:return json.loads(p.read_text())
+              except (OSError,ValueError):return {}
+          def category(x):
+              return x if isinstance(x,str) and re.fullmatch(r"[A-Za-z0-9_.:/-]{1,90}",x) else None
+          props=run("systemctl","--user","show",unit,"-p","MainPID","-p","NRestarts","-p","ActiveState","-p","SubState","-p","Result","-p","WorkingDirectory")
+          d=dict(l.split("=",1) for l in props.splitlines() if "=" in l)
+          out("HYBRID_SERVICE",**{k:v for k,v in d.items() if k!="WorkingDirectory"},using_recovery_v2="/shared/hybrid-recovery-v2/" in d.get("WorkingDirectory",""))
+          logs=run("journalctl","--user","-u",unit,"--since","-20min","--no-pager","-n","300","-o","cat")
+          exceptions=collections.Counter(re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*(?:Error|Exception)):",logs))
+          # Never print raw logs (may contain credential or HTTP payload data).
+          out("UPGRADE_JOURNAL",exceptions=exceptions,traceback_count=logs.count("Traceback"),restart_count=logs.count("Scheduled restart job"),module_not_found="ModuleNotFoundError" in exceptions,service_failed=logs.count("Failed with result"))
+          for a in ("btc","eth","shared"):
+              rows=[]
+              for p in (state/(a+"-failure.jsonl.1"),state/(a+"-failure.jsonl")):
+                  if p.is_file():
+                      for line in p.read_text().splitlines()[-500:]:
+                          try:
+                              x=json.loads(line)
+                              if time.time()-float(x.get("at",0))<=1200:rows.append(x)
+                          except (ValueError,TypeError):pass
+              counts=collections.Counter((category(x.get("event")),category(x.get("reason")),category(x.get("endpoint")),category(x.get("exception_type")),category(x.get("error_code"))) for x in rows)
+              out("RECENT_FAILURE_CATEGORIES",asset=a,categories=[dict(event=k[0],reason=k[1],endpoint=k[2],exception=k[3],code=k[4],count=v) for k,v in counts.most_common(12)])
+          def cpu():
+              return [int(x) for x in Path("/proc/stat").read_text().splitlines()[0].split()[1:9]]
+          def metrics(h):
+              return {a:{k:{n:x for n,x in v.get(k,{}).items() if n in ("successful_reads","failed_reads","last_read_ms","max_read_ms","last_read_error","private_event_invalidations","discarded_inflight_reads","over_age_reads")} for k in ("account_read_metrics","wallet_read_metrics")} for a,v in h.get("lanes",{}).items()}
+          before=read(state/"health.json");last=cpu()
+          counts=collections.Counter();simultaneous=collections.Counter()
+          for i in range(31):
+              h=read(state/"health.json")
+              cur=cpu();diff=[x-y for x,y in zip(cur,last)];last=cur;total=sum(diff)
+              steal=round(diff[7]/total*100,2) if total>0 else None
+              idle=round(diff[3]/total*100,2) if total>0 else None
+              lanes=h.get("lanes",{})
+              for a,v in lanes.items():counts[(a,category(v.get("status")))]+=1
+              if len(lanes)==2:
+                  simultaneous[str(sum(bool(v.get("account_read_error")) for v in lanes.values()))]+=1
+              w=h.get("private_account_ws",{});g=h.get("hybrid_account_reader",{})
+              out("HYBRID_SAMPLE",index=i,health_age_s=round(time.time()-h.get("at",0),3),cpu_steal_pct=steal,cpu_idle_pct=idle,load=round(os.getloadavg()[0],2),group_error=category(g.get("last_group_error")),ws={k:w.get(k) for k in ("connected","authenticated","heartbeat_age_s","execution_authority")},lanes={a:{k:v.get(k) for k in ("status","worker_alive","owned_size","pending","live_signal_ready","wallet_ready","account_snapshot_age_s","account_read_error","wallet_read_error")} for a,v in lanes.items() if a in ("BTC","ETH")})
+              if i<30:time.sleep(2)
+          after=read(state/"health.json")
+          out("HYBRID_DIAGNOSTIC_SUMMARY",samples=31,status=[dict(asset=k[0],status=k[1],count=v) for k,v in counts.items()],simultaneous_account_errors=simultaneous,before=metrics(before),after=metrics(after),private_events=after.get("private_account_ws",{}).get("events",{}),grouped_reader=after.get("hybrid_account_reader",{}),read_only=True,service_restarted=False)
+          PY
