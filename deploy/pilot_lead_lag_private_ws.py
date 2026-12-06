@@ -34,7 +34,7 @@ def main():
             if time.monotonic()>=next_read:
                 next_read=time.monotonic()+15
                 out("PRIVATE_WS_SHADOW",**v)
-                if v["authenticated"] and v["position_snapshot"] and len(v["order_snapshots"])==2:
+                if v["authenticated"] and v["position_snapshot"] and (len(v["order_snapshots"])==2 or v["legacy_candidate_received"]):
                     try:
                         h=json.loads((state/"health.json").read_text())
                         if not 0<=time.time()-h["at"]<=10 or any(x.get("account_read_error") or x.get("wallet_read_error") for x in h["lanes"].values()):
@@ -58,8 +58,14 @@ def main():
         out("PRIVATE_WS_PILOT_RESULT",**v,comparisons=counts,writer_unchanged=before==after,order_writes=False,execution_switched=False)
         # Pilot reports an incomplete observation rather than treating absent
         # wallet/fill updates or unverified continuity as a pass.
-        if not (v["authenticated"] and v["position_snapshot"] and len(v["order_snapshots"])==2 and v["heartbeat_received"]):
-            raise SystemExit(4)
+        transport_ok=v["authenticated"] and v["position_snapshot"] and v["heartbeat_received"]
+        out("PRIVATE_WS_ASSESSMENT",transport_ok=transport_ok,rest_parity_samples=counts["comparable"],continuity_verified=v["sequence_verified"],wallet_observed=v["wallet_received"],execution_eligible=False)
+        if not transport_ok or before!=after:raise SystemExit(4)
+        if not counts["comparable"]:raise SystemExit("NO_REST_COMPARISONS")
+        if counts["positions_match"]!=counts["comparable"] or counts["orders_match"]!=counts["comparable"]:raise SystemExit("REST_PARITY_MISMATCH")
+        # A successful observation workflow is not an execution readiness pass.
+        if not v["sequence_verified"]:out("PRIVATE_WS_BLOCKER",reason="demo_order_sequence_unavailable_keep_rest_authority")
+        if not v["wallet_received"]:out("PRIVATE_WS_BLOCKER",reason="wallet_event_only_requires_rest_baseline")
     finally:
         stop.set();worker.join(7);a.session.close()
 if __name__=="__main__":main()
