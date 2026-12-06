@@ -97,11 +97,37 @@ def install():
     old_marker=marker.read_bytes() if marker.exists() else None
     try:
         # Keep actual freshness validation; only allow sufficient time for HTTP/systemd reads.
+        # Locate the actual urlopen call in the pinned health() implementation.
+        import ast
         for p,port in ((paths[1],8774),(paths[2],8775)):
-            old=f'urlopen("http://127.0.0.1:{port}/health",timeout=1)'
-            new=f'urlopen("http://127.0.0.1:{port}/health",timeout=5)'
-            changed=patch(p,old,new) or changed
-        changed=patch(paths[3],'status in ("degraded","waiting_demo_quote")','status in ("degraded","waiting_demo_quote","waiting_production_signal")') or changed
+            raw=p.read_text();tree=ast.parse(raw)
+            funcs=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=="health"]
+            assert len(funcs)==1,"health_function_missing:"+p.name
+            calls=[n for n in ast.walk(funcs[0]) if isinstance(n,ast.Call) and ((isinstance(n.func,ast.Attribute) and n.func.attr=="urlopen") or (isinstance(n.func,ast.Name) and n.func.id=="urlopen"))]
+            assert len(calls)==1,"health_urlopen_count:"+p.name
+            call=calls[0]
+            kw=[k for k in call.keywords if k.arg=="timeout"]
+            assert len(kw)==1,"health_timeout_keyword_missing:"+p.name
+            val=kw[0].value
+            assert isinstance(val,ast.Constant) and isinstance(val.value,(float,int)),"health_timeout_not_literal:"+p.name
+            out("DEPLOYED_HEALTH_TIMEOUT",module=p.name,previous=val.value,new=max(5,val.value))
+            if val.value<5:
+                lines=raw.splitlines(keepends=True)
+                assert val.lineno==val.end_lineno
+                i=val.lineno-1
+                line=lines[i].encode()
+                lines[i]=(line[:val.col_offset]+b"5"+line[val.end_col_offset:]).decode()
+                updated="".join(lines)
+                compile(updated,str(p),"exec")
+                atomic(p,updated,stat.S_IMODE(p.stat().st_mode));changed=True
+        # Classify waiting for production signal as degraded, not healthy.
+        writer_source=paths[3].read_text()
+        if '"waiting_production_signal"' not in writer_source:
+            pattern=r'status\s+in\s+\(\s*["\x27]degraded["\x27]\s*,\s*["\x27]waiting_demo_quote["\x27]\s*,?\s*\)'
+            updated,n=re.subn(pattern,'status in ("degraded","waiting_demo_quote","waiting_production_signal")',writer_source)
+            if n==1:
+                compile(updated,str(paths[3]),"exec");atomic(paths[3],updated,stat.S_IMODE(paths[3].stat().st_mode));changed=True
+            else:out("WRITER_STATUS_PROJECTION_UNCHANGED",reason="pinned_status_mapping_differs")
         raw=backend.read_text()
         if "EXIT_VARIANT_LANES=" not in raw:
             anchor="BY_ID={l.id:l for l in LANES}"
