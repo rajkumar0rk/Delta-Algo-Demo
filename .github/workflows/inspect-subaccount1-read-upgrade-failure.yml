@@ -1,0 +1,68 @@
+name: Inspect Demo writer upgrade failure and verify rollback
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/inspect-subaccount1-read-upgrade-failure.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps-migration
+  cancel-in-progress: false
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    env:
+      HOST: ${{ secrets.TARGET_VPS_HOST }}
+      USERNAME: ${{ secrets.TARGET_VPS_USER }}
+      KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      KNOWN: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - name: Verify restored writer and inspect sanitized startup failures
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$KEY" > "$d/key"
+          printf '%s\n' "$KNOWN" > "$d/known"
+          ssh -i "$d/key" -o "UserKnownHostsFile=$d/known" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 "$USERNAME@$HOST" 'python3 -' <<'PY'
+          import os,time,json,subprocess,collections,re,math
+          from pathlib import Path
+          root=Path.home()/"delta-algo-demo";state=root/"shared/lead-lag-subaccount1"
+          unit="delta-algo-demo-lead-lag-subaccount1.service"
+          os.environ.setdefault("XDG_RUNTIME_DIR",f"/run/user/{os.getuid()}")
+          os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS","unix:path="+os.environ["XDG_RUNTIME_DIR"]+"/bus")
+          def out(tag,**d):print(tag,json.dumps(d),flush=True)
+          def run(*a):
+              return subprocess.run(a,capture_output=True,text=True,timeout=30).stdout
+          def read(p):
+              try:return json.loads(p.read_text())
+              except (OSError,ValueError):return {}
+          def category(x):
+              return x if isinstance(x,str) and re.fullmatch(r"[A-Za-z0-9_.:/-]{1,90}",x) else None
+          props=run("systemctl","--user","show",unit,"-p","MainPID","-p","NRestarts","-p","ActiveState","-p","SubState","-p","Result","-p","WorkingDirectory")
+          d=dict(l.split("=",1) for l in props.splitlines() if "=" in l)
+          out("ROLLBACK_SERVICE",**{k:v for k,v in d.items() if k!="WorkingDirectory"},using_upgrade="/shared/read-reliability/" in d.get("WorkingDirectory",""))
+          logs=run("journalctl","--user","-u",unit,"--since","-20min","--no-pager","-n","300","-o","cat")
+          exceptions=collections.Counter(re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*(?:Error|Exception)):",logs))
+          # Never print raw logs (may contain credential or HTTP payload data).
+          out("UPGRADE_JOURNAL",exceptions=exceptions,traceback_count=logs.count("Traceback"),restart_count=logs.count("Scheduled restart job"),module_not_found="ModuleNotFoundError" in exceptions,service_failed=logs.count("Failed with result"))
+          for a in ("btc","eth","shared"):
+              rows=[]
+              for p in (state/(a+"-failure.jsonl.1"),state/(a+"-failure.jsonl")):
+                  if p.is_file():
+                      for line in p.read_text().splitlines()[-500:]:
+                          try:
+                              x=json.loads(line)
+                              if time.time()-float(x.get("at",0))<=1200:rows.append(x)
+                          except (ValueError,TypeError):pass
+              counts=collections.Counter((category(x.get("event")),category(x.get("reason")),category(x.get("endpoint")),category(x.get("exception_type")),category(x.get("error_code"))) for x in rows)
+              out("RECENT_FAILURE_CATEGORIES",asset=a,categories=[dict(event=k[0],reason=k[1],endpoint=k[2],exception=k[3],code=k[4],count=v) for k,v in counts.most_common(12)])
+          for i in range(8):
+              h=read(state/"health.json")
+              out("ROLLBACK_HEALTH",age_s=round(time.time()-h.get("at",0),2),mode=h.get("mode"),lanes={a:{k:v.get(k) for k in ("status","worker_alive","owned_size","pending","live_signal_ready","wallet_ready","account_snapshot_age_s","account_read_error","wallet_read_error")} for a,v in h.get("lanes",{}).items() if a in ("BTC","ETH")})
+              if i<7:time.sleep(2)
+          PY
