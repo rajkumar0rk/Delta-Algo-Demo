@@ -1,0 +1,253 @@
+name: Guarded migration startup on collector VPS
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/start-migrated-demo-runtime.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps-migration
+  cancel-in-progress: false
+jobs:
+  activate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+      TARGET_VPS_HOST: ${{ secrets.TARGET_VPS_HOST }}
+      TARGET_VPS_USER: ${{ secrets.TARGET_VPS_USER }}
+      TARGET_VPS_SSH_KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      TARGET_VPS_KNOWN_HOSTS: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - name: Fence the stopped source, start only retained destination services, verify health
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" > "$d/sk"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$d/sh"
+          printf '%s\n' "$TARGET_VPS_SSH_KEY" > "$d/tk"
+          printf '%s\n' "$TARGET_VPS_KNOWN_HOSTS" > "$d/th"
+          opts=(-o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
+          src=("${opts[@]}" -i "$d/sk" -o "UserKnownHostsFile=$d/sh" -p "${VPS_PORT:-22}" "$VPS_USER@$VPS_HOST")
+          dst=("${opts[@]}" -i "$d/tk" -o "UserKnownHostsFile=$d/th" "$TARGET_VPS_USER@$TARGET_VPS_HOST")
+          ssh "${src[@]}" 'sha256sum /etc/machine-id' > "$d/source-id"
+          ssh "${dst[@]}" 'sha256sum /etc/machine-id' > "$d/target-id"
+          ! cmp -s "$d/source-id" "$d/target-id"
+          ssh "${src[@]}" 'python3 -' > "$d/source-fence.json" <<'PY'
+          import os,json,subprocess,hashlib
+          from pathlib import Path
+          os.umask(0o077)
+          h=Path.home();udir=h/".config/systemd/user"
+          os.environ.setdefault("XDG_RUNTIME_DIR",f"/run/user/{os.getuid()}")
+          os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS","unix:path="+os.environ["XDG_RUNTIME_DIR"]+"/bus")
+          def ctl(*a):
+              return subprocess.run(["systemctl","--user",*a],capture_output=True,text=True,check=True,timeout=30).stdout.strip()
+          patterns=("delta-algo-demo*","delta-lead-lag-subaccount1-fill-audit*")
+          def stopped():
+              assert not ctl("list-units","--type=service,timer","--state=active,activating,reloading","--no-legend",*patterns),"source_not_stopped"
+              enabled=[x for x in ctl("list-unit-files","--no-legend",*patterns).splitlines() if len(x.split())>1 and x.split()[1] in ("enabled","enabled-runtime")]
+              assert not enabled,"source_autostart_enabled"
+          stopped()
+          a=h/"delta-backup/shared-final.tar.gz"
+          with a.open("rb") as f:assert hashlib.file_digest(f,"sha256").hexdigest()=="8fdc6542defc98fefdebf0d2887e6f541f7e135c4012e9f7dd3875439ba0247e"
+          units=["delta-algo-demo-btc-grouped-l2.service","delta-algo-demo-btc-lead-lag.service","delta-algo-demo-dashboard.service","delta-algo-demo-eth-lead-lag.service","delta-algo-demo-lead-lag-subaccount1.service","delta-algo-demo-market-data.service","delta-algo-demo-paper-execution-ledger.service","delta-algo-demo-resilient-market-data.service","delta-algo-demo-runtime-observer.service","delta-algo-demo-shared-l2.service","delta-algo-demo-xaut-l2.service","delta-algo-demo@ETH_futures_paper15m.service","delta-algo-demo@ETH_options_1h.service"]
+          paused={}
+          for p in sorted(udir.glob("delta-algo-demo*.service.d/zz-temporary-rsi-pause.conf")):
+              assert not p.is_symlink() and p.is_file()
+              if "ConditionPathExists=/dev/null/RSI_TEMPORARILY_PAUSED" in p.read_text():
+                  with p.open("rb") as f:paused[str(p.relative_to(udir))]=hashlib.file_digest(f,"sha256").hexdigest()
+          assert len(paused)==8,"unexpected_pause_inventory"
+          # Preserve the original service definitions and backup. A reversible
+          # condition drop-in prevents accidental starts of the retained source units.
+          text="[Unit]\nConditionPathExists=/dev/null/DELTA_MIGRATION_SOURCE_FENCED\n"
+          for name in units:
+              assert ctl("show",name,"-p","LoadState","--value")=="loaded"
+              p=udir/(name+".d")/"zzzz-migration-source-fence.conf"
+              p.parent.mkdir(parents=True,exist_ok=True)
+              assert not p.is_symlink() and p.parent.resolve().is_relative_to(udir.resolve())
+              if p.exists():assert p.read_text()==text
+              else:
+                  with p.open("x") as f:f.write(text)
+                  p.chmod(0o644)
+          ctl("daemon-reload")
+          for name in units:
+              assert "/dev/null/DELTA_MIGRATION_SOURCE_FENCED" in ctl("show",name,"-p","Conditions","--value"),"source_fence_not_effective"
+          stopped()
+          print(json.dumps(dict(source_fenced=True,units=units,paused=paused)),flush=True)
+          PY
+          cat > "$d/activate.py" <<'PY'
+          import os,sys,json,subprocess,hashlib,shutil,time,sqlite3,urllib.request,stat,re
+          from pathlib import Path
+          os.umask(0o077)
+          h=Path.home();root=h/"delta-algo-demo";stage=h/"delta-migration-stage/149b55fde1ff1ddba8e8abfa2d41793e8c1e6aec";udir=h/".config/systemd/user"
+          os.environ.setdefault("XDG_RUNTIME_DIR",f"/run/user/{os.getuid()}")
+          os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS","unix:path="+os.environ["XDG_RUNTIME_DIR"]+"/bus")
+          def ctl(*a,check=True):
+              r=subprocess.run(["systemctl","--user",*a],capture_output=True,text=True,timeout=40)
+              if check and r.returncode:raise RuntimeError("systemctl_failed:"+a[0]+":"+str(a[-1]))
+              return r.stdout.strip()
+          def report(tag,obj):print(tag,json.dumps(obj),flush=True)
+          def sha(p):
+              with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          def active(name):return ctl("show",name,"-p","ActiveState","--value")=="active"
+          def active_units():
+              return {x.split()[0] for x in ctl("list-units","--type=service","--state=running","--no-legend","delta-algo-demo*","delta-lead-lag-subaccount1-fill-audit*").splitlines() if x.split()}
+          def resources(min_ram=128):
+              mem={x.split(":")[0]:int(x.split()[1]) for x in Path("/proc/meminfo").read_text().splitlines() if x.startswith(("MemAvailable:","MemTotal:","SwapTotal:","SwapFree:"))}
+              out=dict(available_mib=round(mem["MemAvailable"]/1024,1),load_1m=round(os.getloadavg()[0],2),swap_used_mib=round((mem["SwapTotal"]-mem["SwapFree"])/1024,1),collector_active=subprocess.run(["systemctl","is-active","--quiet","btc-market-data.service"]).returncode==0)
+              report("STARTUP_RESOURCES",out)
+              assert out["available_mib"]>=min_ram and out["load_1m"]<4.0 and out["collector_active"],"resource_or_collector_guard"
+          def http(port,path,timeout=4):
+              with urllib.request.urlopen("http://127.0.0.1:"+str(port)+path,timeout=timeout) as r:return json.load(r)
+          def wait_for(fn,label,seconds=45):
+              end=time.monotonic()+seconds
+              while time.monotonic()<end:
+                  try:
+                      if fn():return
+                  except (OSError,ValueError,KeyError,TypeError):pass
+                  time.sleep(2)
+              raise RuntimeError(label)
+          source=json.load(sys.stdin)
+          assert source["source_fenced"] and len(source["units"])==13
+          units=set(source["units"]);writer="delta-algo-demo-lead-lag-subaccount1.service"
+          ready=json.loads((stage/"promotion-ready.json").read_text())
+          assert ready["promoted"] and ready["installed_units"]==13 and ready["databases"]==76
+          assert root.is_dir() and not root.is_symlink()
+          assert not (active_units()-units),"unexpected_active_units"
+          # Resume safely only when the writer has never been activated by this workflow.
+          assert not active(writer),"writer_already_running_requires_read_only_verification"
+          ledger=json.loads((h/"delta-migration-ledgers/c191c0be80af51578886c63b7493c22aede28c64/backup-manifest.json").read_text())
+          assert len(ledger["ledgers"])==76
+          if not active_units():
+              for e in ledger["ledgers"]:
+                  p=root/"shared"/e["path"]
+                  assert p.is_file() and not p.is_symlink() and sha(p)==e["sha256"],"pre_start_ledger_mismatch"
+          # Restore the intentional RSI pause definitions, with their original
+          # never-start conditions. Do not install enablement symlinks.
+          stageunits=stage/".config/systemd/user"
+          for rel,digest in source["paused"].items():
+              p=Path(rel);assert not p.is_absolute() and ".." not in p.parts and p.name=="zz-temporary-rsi-pause.conf"
+              src=stageunits/p;dst=udir/p
+              assert src.is_file() and not src.is_symlink() and sha(src)==digest
+              assert "ConditionPathExists=/dev/null/RSI_TEMPORARILY_PAUSED" in src.read_text()
+              name=p.parent.name.removesuffix(".d")
+              assert name not in units and name.startswith("delta-algo-demo-") and name.endswith(".service")
+              dst.parent.mkdir(parents=True,exist_ok=True)
+              assert dst.parent.resolve().is_relative_to(udir.resolve())
+              if dst.exists():assert not dst.is_symlink() and sha(dst)==digest
+              else:shutil.copyfile(src,dst);dst.chmod(0o644)
+              definition=stageunits/name;target=udir/name
+              if definition.is_file() and not definition.is_symlink():
+                  if target.exists():assert not target.is_symlink() and sha(target)==sha(definition)
+                  else:shutil.copyfile(definition,target);target.chmod(0o644)
+          ctl("daemon-reload")
+          for name in units:
+              assert ctl("show",name,"-p","LoadState","--value")=="loaded"
+              cmd=ctl("show",name,"-p","ExecStart","--value")
+              env=ctl("show",name,"-p","Environment","--value")
+              assert ("--enable-demo-orders" in cmd)==(name==writer)
+              assert not re.search(r"MODE=[\"']?live\b",env,re.I),"live_mode_forbidden"
+              if name!=writer:assert not re.search(r"TRADING_ENABLED=[\"']?(?:true|1|yes)\b",env,re.I),"unexpected_order_writer"
+          globalenv=root/"shared/.env"
+          assert globalenv.is_file() and not globalenv.is_symlink() and stat.S_IMODE(globalenv.stat().st_mode)==0o600
+          assert re.search(r"^TRADING_ENABLED=false$",globalenv.read_text(),re.M)
+          for name in ("ETH_futures_paper15m.env","ETH_options_1h.env"):
+              p=root/"shared/lane-env"/name
+              assert p.is_file() and not p.is_symlink() and re.search(r"^TRADING_ENABLED=false$",p.read_text(),re.M)
+          resources(500 if not active_units() else 128)
+          order=["delta-algo-demo-market-data.service","delta-algo-demo-resilient-market-data.service","delta-algo-demo-shared-l2.service","delta-algo-demo-btc-grouped-l2.service","delta-algo-demo-xaut-l2.service","delta-algo-demo-btc-lead-lag.service","delta-algo-demo-eth-lead-lag.service","delta-algo-demo-paper-execution-ledger.service","delta-algo-demo-runtime-observer.service","delta-algo-demo@ETH_futures_paper15m.service","delta-algo-demo@ETH_options_1h.service","delta-algo-demo-dashboard.service"]
+          assert set(order)|{writer}==units
+          started=[]
+          for name in order:
+              if not active(name):
+                  ctl("start",name);started.append(name)
+              wait_for(lambda:active(name),"service_not_active:"+name,20)
+              time.sleep(2)
+              assert active(name),"service_exited:"+name
+              assert not active(writer),"writer_started_indirectly"
+              assert not (active_units()-units),"unexpected_active_units"
+              resources()
+              report("SERVICE_STARTED",dict(service=name,active=True))
+          # Allow publishers and paper lanes to obtain fresh public data.
+          wait_for(lambda:all(active(n) for n in order),"paper_service_health",20)
+          def paper_ready():
+              d=http(8765,"/api/dashboard",12)
+              lanes=d["lanes"]
+              ids=[x["id"] for x in lanes]
+              if len(ids)!=16 or len(set(ids))!=16:return False
+              active_paper=[x for x in lanes if x["id"] not in {"BTC-LEAD-LAG-L1-SUB1","ETH-LEAD-LAG-L1-SUB1"} and x.get("state")!="paused"]
+              return len(active_paper)==6 and all(x.get("state")=="healthy" and not x.get("halted") for x in active_paper) and sum(x.get("state")=="paused" for x in lanes)==8
+          try:wait_for(paper_ready,"paper_dashboard_not_healthy",90)
+          except RuntimeError:
+              try:
+                  lanes=http(8765,"/api/dashboard",10)["lanes"]
+                  report("PAPER_READINESS",[{k:x.get(k) for k in ("id","state","halted","heartbeat_age_seconds")} for x in lanes])
+              except Exception:pass
+              raise
+          resources()
+          report("PAPER_RUNTIME_READY",dict(active_services=len(order),active_paper_strategies=6,paused_strategies=8,writer_started=False))
+          # Reconcile all three locally provisioned Demo accounts immediately
+          # before enabling the already approved dedicated Demo writer.
+          venv=root/"current/vps-btc-ema-st/.venv/bin/python"
+          probe=r'''import time,hmac,hashlib,json,sys,os
+          from pathlib import Path
+          from dotenv import dotenv_values
+          import requests
+          root=Path(sys.argv[1]);shared=root/"shared"; ids={}
+          for label,path in (("main",shared/".env"),("subaccount_1",shared/"lane-env/multi_btc_a.env"),("subaccount_2",shared/"lane-env/multi_btc_b.env")):
+              assert path.is_file() and not path.is_symlink() and path.stat().st_uid==os.getuid() and not path.stat().st_mode&0o077
+              e=dotenv_values(path,interpolate=False)
+              assert e.get("MODE","demo").lower()=="demo"
+              s=requests.Session()
+              def get(p):
+                  stamp=str(int(time.time()))
+                  sig=hmac.new(e["DELTA_DEMO_API_SECRET"].encode(),("GET"+stamp+p).encode(),hashlib.sha256).hexdigest()
+                  r=s.get("https://cdn-ind.testnet.deltaex.org"+p,headers={"api-key":e["DELTA_DEMO_API_KEY"],"timestamp":stamp,"signature":sig,"Accept":"application/json"},timeout=(3,8),allow_redirects=False)
+                  assert r.status_code==200 and r.json()["success"] is True,"demo_read_rejected"
+                  return r.json()["result"]
+              try:
+                  profile=get("/v2/profile");pref=get("/v2/users/trading_preferences")
+                  uid=str(profile["id"]);assert uid==str(pref["user_id"])
+                  if label=="main":assert uid==str(json.loads((shared/"lead-lag-subaccount1/ownership.json").read_text())["main_uid"])
+                  else:
+                      assert uid==str(e["EXPECTED_DELTA_ACCOUNT_ID"]) and profile["margin_mode"]=="isolated"
+                  pos=get("/v2/positions/margined");orders=get("/v2/orders?states=open%2Cpending")
+                  assert isinstance(pos,list) and isinstance(orders,list)
+                  assert not any(float(p["size"])!=0 for p in pos) and not orders,"demo_account_not_flat"
+                  ids[label]=uid
+              finally:s.close()
+          assert len(set(ids.values()))==3
+          print("DEMO_ACCOUNTS_FLAT")
+          '''
+          p=subprocess.run([str(venv),"-I","-c",probe,str(root)],capture_output=True,text=True,timeout=115)
+          assert p.returncode==0 and p.stdout.strip()=="DEMO_ACCOUNTS_FLAT","fresh_account_verification_failed"
+          report("ACCOUNT_RECONCILIATION",dict(authenticated=3,distinct=True,flat=3,orders_submitted=0))
+          resources()
+          started_at=time.time()
+          ctl("start",writer)
+          report("DEMO_WRITER_STARTED",dict(service=writer,mode="demo",real_money=False))
+          # Never automatically stop a running order writer solely for a slow
+          # health probe: it may own a new position that must remain protected.
+          def writer_ready():
+              assert active(writer),"demo_writer_exited"
+              h=json.loads((root/"shared/lead-lag-subaccount1/health.json").read_text())
+              if not (started_at<=h.get("at",0)<=time.time()+1 and time.time()-h["at"]<10 and h.get("mode")=="demo" and h.get("signal_source")=="binance_delta_production_l1" and h.get("order_writing_enabled") is True and h.get("signal_receiver_alive") is True and h.get("failure_log_alive") is True and set(h["lanes"])=={"BTC","ETH"}):return False
+              return all(x.get("worker_alive") and x.get("shared_packets",0)>0 and x.get("wallet_ready") and x.get("live_signal_ready") and x.get("status") not in ("halted","starting","recovering") for x in h["lanes"].values())
+          wait_for(writer_ready,"demo_writer_health_unverified_do_not_blindly_restart",100)
+          resources()
+          assert active_units()==units,"service_inventory_mismatch"
+          assert all(active(n) for n in units)
+          result=dict(source_fenced=True,destination_running_services=13,paused_rsi=8,collector_active=True,writer_demo_only=True,writer_health_verified=True,global_trading_disabled=True,boot_enablement_pending=True)
+          (stage/"migration-started.json").write_text(json.dumps(result))
+          report("MIGRATION_STARTUP_COMPLETE",result)
+          PY
+          receiver="$(base64 -w0 "$d/activate.py")"
+          ssh "${dst[@]}" "python3 -c 'import base64;exec(base64.b64decode(\"$receiver\"))'" < "$d/source-fence.json"
