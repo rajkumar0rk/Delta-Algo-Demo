@@ -54,7 +54,7 @@ def patch_hybrid(src):
                 stop.wait(retry_delay(reason,consecutive))
 
 def complete_orders""")
-    rep("        group_delay=READ_INTERVAL","        group_failures=0;group_previous=None\n        lane_failures={a:0 for a in self.products};lane_previous={a:None for a in self.products}")
+    rep("\n        group_delay=READ_INTERVAL\n","\n        group_failures=0;group_previous=None\n        lane_failures={a:0 for a in self.products};lane_previous={a:None for a in self.products}\n")
     rep("retry_at[a]=0.;backoff[a]=READ_INTERVAL","retry_at[a]=0.;lane_failures[a]=0;lane_previous[a]=None")
     rep("                        backoff[a]=min(8.,max(1.5,backoff[a]*2));retry_at[a]=time.monotonic()+backoff[a]","""                        lane_failures[a]=lane_failures[a]+1 if reason==lane_previous[a] else 1
                         lane_previous[a]=reason;retry_at[a]=time.monotonic()+retry_delay(reason,lane_failures[a])""")
