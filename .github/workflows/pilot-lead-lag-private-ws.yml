@@ -2,7 +2,7 @@ name: Pilot authenticated Demo private WebSocket without changing writer
 on:
   push:
     branches: [main]
-    paths: [.github/workflows/pilot-lead-lag-private-ws.yml, deploy/pilot_lead_lag_private_ws.py]
+    paths: [.github/workflows/pilot-lead-lag-private-ws.yml, deploy/pilot_lead_lag_private_ws.py, vps-btc-ema-st/lead_lag_private_ws.py, vps-btc-ema-st/tests/test_lead_lag_private_ws.py]
   workflow_dispatch:
 permissions:
   contents: read
