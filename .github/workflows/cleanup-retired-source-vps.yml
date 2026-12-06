@@ -1,0 +1,195 @@
+name: Clean retired Delta application from source VPS after verified migration
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/cleanup-retired-source-vps.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps-migration
+  cancel-in-progress: false
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+      TARGET_VPS_HOST: ${{ secrets.TARGET_VPS_HOST }}
+      TARGET_VPS_USER: ${{ secrets.TARGET_VPS_USER }}
+      TARGET_VPS_SSH_KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      TARGET_VPS_KNOWN_HOSTS: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - name: Verify destination identity, independent snapshots, current runtime and public HTTPS
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" > "$d/sk"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$d/sh"
+          printf '%s\n' "$TARGET_VPS_SSH_KEY" > "$d/tk"
+          printf '%s\n' "$TARGET_VPS_KNOWN_HOSTS" > "$d/th"
+          opts=(-o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15)
+          src=("${opts[@]}" -i "$d/sk" -o "UserKnownHostsFile=$d/sh" -p "${VPS_PORT:-22}" "$VPS_USER@$VPS_HOST")
+          dst=("${opts[@]}" -i "$d/tk" -o "UserKnownHostsFile=$d/th" "$TARGET_VPS_USER@$TARGET_VPS_HOST")
+          ssh "${src[@]}" 'sha256sum /etc/machine-id' > "$d/source-id"
+          ssh "${dst[@]}" 'sha256sum /etc/machine-id' > "$d/target-id"
+          ! cmp -s "$d/source-id" "$d/target-id"
+          ssh "${dst[@]}" 'python3 -' <<'PY'
+          import os,json,sqlite3,hashlib,subprocess,time,urllib.request
+          from pathlib import Path
+          h=Path.home();root=h/"delta-algo-demo";stage=h/"delta-migration-stage/149b55fde1ff1ddba8e8abfa2d41793e8c1e6aec"
+          os.environ.setdefault("XDG_RUNTIME_DIR",f"/run/user/{os.getuid()}")
+          os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS","unix:path="+os.environ["XDG_RUNTIME_DIR"]+"/bus")
+          def ctl(*a):return subprocess.check_output(["systemctl","--user",*a],text=True,timeout=30).strip()
+          m=json.loads((stage/"migration-started.json").read_text())
+          assert m["destination_running_services"]==13 and m["writer_health_verified"] and m["writer_demo_only"] and m["source_fenced"]
+          assert json.loads((stage/"cold-state-restored.json").read_text())["databases_unchanged"]==76
+          base=h/"delta-migration-ledgers/c191c0be80af51578886c63b7493c22aede28c64"
+          ledger=json.loads((base/"backup-manifest.json").read_text())
+          assert ledger["snapshot_only"] and len(ledger["ledgers"])==76
+          checked=0
+          for e in ledger["ledgers"]:
+              p=base/e["path"]
+              assert p.is_file() and not p.is_symlink() and p.resolve().is_relative_to(base.resolve())
+              assert p.stat().st_size==e["bytes"]
+              with p.open("rb") as f:assert hashlib.file_digest(f,"sha256").hexdigest()==e["sha256"]
+              with sqlite3.connect(p.as_uri()+"?mode=ro",uri=True,timeout=5) as c:
+                  assert c.execute("PRAGMA quick_check").fetchall()==[("ok",)]
+              live=root/"shared"/e["path"]
+              assert live.is_file() and live.resolve().is_relative_to(root.resolve()),"migrated_ledger_missing"
+              checked+=1
+          print("DESTINATION_BACKUPS_VERIFIED",json.dumps(dict(databases=checked,checksums=True,integrity=True,live_paths_present=True)),flush=True)
+          expected=set(json.loads((stage/"source-inventory.json").read_text())["running_units"])
+          def ready():
+              try:
+                  actual={l.split()[0] for l in ctl("list-units","--type=service","--state=running","--no-legend","--plain","delta-algo-demo*").splitlines() if l.split()}
+                  with urllib.request.urlopen("http://127.0.0.1:8765/api/dashboard",timeout=15) as r:lanes=json.load(r)["lanes"]
+                  return actual==expected and len(actual)==13 and len(lanes)==16 and sum(x.get("state")=="paused" for x in lanes)==8 and all(x.get("state") in ("healthy","paused") and not x.get("halted") for x in lanes)
+              except (OSError,ValueError,KeyError,subprocess.SubprocessError):return False
+          deadline=time.monotonic()+100
+          while not ready():
+              if time.monotonic()>=deadline:raise RuntimeError("destination_runtime_not_healthy")
+              time.sleep(5)
+          assert subprocess.run(["systemctl","is-active","--quiet","btc-market-data.service"]).returncode==0
+          assert ctl("is-enabled","delta-migration-guarded-boot.timer")=="enabled"
+          assert "/delta-migration.swap" in Path("/proc/swaps").read_text()
+          print("DESTINATION_RUNTIME_VERIFIED",json.dumps(dict(services=13,healthy=8,paused=8,collector=True,guarded_boot=True,swap=True)),flush=True)
+          PY
+          for path in / /api/dashboard;do
+              status="$(curl -sS --connect-timeout 8 --max-time 15 -o /dev/null -w '%{http_code}' "https://$TARGET_VPS_HOST$path")"
+              [[ "$status" == 401 ]] || { echo "DESTINATION_HTTPS_NOT_PROTECTED";exit 4; }
+          done
+          echo "DESTINATION_PUBLIC_HTTPS_VERIFIED"
+          # Cleanup occurs only on the separately identified old SSH host.
+          # No target write, no reboot, no Oracle termination.
+          ssh "${src[@]}" 'python3 -' <<'PY'
+          import os,sys,stat,shutil,json,hashlib,subprocess,re,time
+          from pathlib import Path
+          os.umask(0o077)
+          h=Path.home();root=h/"delta-algo-demo";udir=h/".config/systemd/user"
+          os.environ.setdefault("XDG_RUNTIME_DIR",f"/run/user/{os.getuid()}")
+          os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS","unix:path="+os.environ["XDG_RUNTIME_DIR"]+"/bus")
+          def run(*args,check=True):
+              p=subprocess.run(args,capture_output=True,text=True,timeout=40)
+              if check and p.returncode:raise RuntimeError("command_failed:"+args[0]+":"+args[1])
+              return p.stdout.strip(),p.returncode
+          def ctl(*a,check=True):return run("systemctl","--user",*a,check=check)[0]
+          def report(tag,d):print(tag,json.dumps(d),flush=True)
+          def belongs(n):return bool(re.fullmatch(r"(?:delta-algo-demo(?:[-@][A-Za-z0-9_@.-]+)?|delta-lead-lag-subaccount1-fill-audit(?:[-@][A-Za-z0-9_@.-]+)?)\.(?:service|timer|socket|target|path)(?:\.d)?",n))
+          def ensure_stopped():
+              for kind in ("service","timer","socket","path"):
+                  rows=ctl("list-units","--type="+kind,"--state=active,activating,reloading","--no-legend","--plain","delta-algo-demo*","delta-lead-lag-subaccount1-fill-audit*")
+                  assert not rows,"source_active_delta_units"
+          ensure_stopped()
+          assert root.is_dir() and not root.is_symlink() and root.resolve()==root,"unexpected_source_application_root"
+          archive=h/"delta-backup/shared-final.tar.gz"
+          assert archive.is_file() and not archive.is_symlink()
+          with archive.open("rb") as f:assert hashlib.file_digest(f,"sha256").hexdigest()=="8fdc6542defc98fefdebf0d2887e6f541f7e135c4012e9f7dd3875439ba0247e","source_rollback_archive_changed"
+          # Preserve the only full cold archive, restrict access, and leave
+          # unrelated files, user accounts, SSH, firewall and cloud resources.
+          archive.chmod(0o600);archive.parent.chmod(0o700)
+          assert udir.is_dir() and not udir.is_symlink()
+          units=set()
+          for p in udir.iterdir():
+              if belongs(p.name):
+                  units.add(p.name.removesuffix(".d"))
+          for line in ctl("list-unit-files","--no-legend","--plain","delta-algo-demo*","delta-lead-lag-subaccount1-fill-audit*").splitlines():
+              fields=line.split()
+              if fields and belongs(fields[0]):units.add(fields[0])
+          assert units,"source_unit_inventory_empty"
+          # All source services must already be stopped. Mask known units
+          # rather than allow a stale deployment to accidentally start them.
+          for n in sorted(units):
+              assert belongs(n)
+              state=ctl("show",n,"-p","ActiveState","--value",check=False)
+              assert state not in ("active","activating","reloading"),"source_unit_active"
+          sudo_ok=run("sudo","-n","true",check=False)[1]==0
+          assert sudo_ok,"sudo_unavailable"
+          # Preflight the existing managed proxy. Do not touch shared/unmanaged
+          # Caddy installations, other sites, or common HTTP firewall rules.
+          conf="/etc/caddy/Caddyfile"
+          cfg,rc=run("sudo","-n","cat",conf,check=False)
+          managed=rc==0 and cfg.count("# Managed: Delta Demo public read-only dashboard")==1 and cfg.count("reverse_proxy 127.0.0.1:8765")==1
+          if managed:
+              # Ensure exactly one site and no imports/other reverse proxies.
+              assert len(re.findall(r"(?m)^https://[0-9.]+\s*\{",cfg))==1 and not re.search(r"(?m)^\s*import\s",cfg)
+              assert len(re.findall(r"(?m)^\s*reverse_proxy\s",cfg))==1
+              assert not re.search(r"(?m)^[^\s#{][^\n]*\{",cfg.replace(re.search(r"(?m)^https://[0-9.]+\s*\{",cfg).group(0),"")), "unrelated_caddy_sites"
+          else:
+              assert rc!=0 or not re.search(r"127\.0\.0\.1:8765",cfg),"unmanaged_delta_proxy_requires_review"
+          # Record only names/counts. Never log env contents, credential hashes,
+          # unit arguments, or source IP.
+          report("SOURCE_CLEANUP_PREFLIGHT",dict(stopped=True,unit_count=len(units),rollback_archive_verified=True,managed_proxy=managed,unrelated_apps_preserved=True))
+          # Keep a small root-relative tombstone and user masks; remove only
+          # Delta-specific service files and drop-in directories.
+          for n in sorted(units):
+              ctl("disable",n,check=False)
+              p=udir/n
+              if p.is_symlink() or p.is_file():p.unlink()
+              elif p.exists():raise RuntimeError("unexpected_unit_path_type")
+              dr=udir/(n+".d")
+              if dr.is_symlink():dr.unlink()
+              elif dr.is_dir():shutil.rmtree(dr)
+              elif dr.exists():raise RuntimeError("unexpected_dropin_path_type")
+              p.symlink_to("/dev/null")
+          ctl("daemon-reload")
+          ensure_stopped()
+          assert all((udir/n).is_symlink() and os.readlink(udir/n)=="/dev/null" for n in units)
+          report("SOURCE_UNITS_CLEANED",dict(masked=len(units),active=0,autostart=False))
+          if managed:
+              run("sudo","-n","systemctl","disable","--now","caddy.service")
+              assert run("systemctl","is-active","--quiet","caddy.service",check=False)[1]!=0
+              # Only paths created by the Delta dashboard deployment.
+              for p in ("/etc/caddy/Caddyfile","/etc/caddy/delta-demo-dashboard-login.txt","/etc/caddy/Caddyfile.before-ip-default-sni-20261120","/etc/caddy/Caddyfile.before-delta-dashboard"):
+                  run("sudo","-n","rm","-f","--",p)
+              # Remove the dedicated boot helper, but retain generic firewall
+              # rules; another application may rely on TCP 80/443.
+              unit="/etc/systemd/system/delta-dashboard-https-ingress.service"
+              helper="/usr/local/sbin/delta-dashboard-allow-https-ingress"
+              txt,rc=run("sudo","-n","cat",unit,check=False)
+              if rc==0:
+                  assert "ExecStart="+helper in txt
+                  run("sudo","-n","systemctl","disable","--now","delta-dashboard-https-ingress.service")
+                  run("sudo","-n","rm","-f","--",unit,helper)
+                  run("sudo","-n","systemctl","daemon-reload")
+              report("SOURCE_PROXY_CLEANED",dict(caddy_disabled=True,login_removed=True,delta_ingress_helper_removed=rc==0,package_retained=True,shared_firewall_rules_unchanged=True))
+          else:report("SOURCE_PROXY_UNCHANGED",dict(reason="no_managed_delta_proxy"))
+          # Exact old application path only; shutil.rmtree does not follow
+          # directory symlinks. Preserve the source rollback archive.
+          assert root.resolve()==root and archive.resolve().is_relative_to(h.resolve()) and not archive.resolve().is_relative_to(root)
+          shutil.rmtree(root)
+          assert not root.exists()
+          ensure_stopped()
+          tombstone=h/".delta-algo-demo-migrated.json"
+          assert not tombstone.is_symlink()
+          tombstone.write_text(json.dumps(dict(retired=True,at=time.time(),source_app_removed=True,rollback_archive_retained=True,masked_units=len(units))))
+          tombstone.chmod(0o600)
+          report("SOURCE_CLEANUP_COMPLETE",dict(application_removed=True,credentials_under_app_removed=True,old_runtime_databases_removed=True,rollback_archive_retained=True,masked_units=len(units),source_vps_terminated=False,unrelated_services_untouched=True))
+          PY
