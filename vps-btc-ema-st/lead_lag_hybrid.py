@@ -54,30 +54,38 @@ class SharedAccountPoller:
     def event_refresh(self):
         for c in self.caches.values():c.event_refresh()
     def run(self,stop):
-        delay=READ_INTERVAL
+        retry_at={a:0. for a in self.products};backoff={a:READ_INTERVAL for a in self.products}
+        group_delay=READ_INTERVAL
         try:
             while not stop.is_set():
                 self.wake.clear();started=time.time();began=time.monotonic()
-                futures={a:self.pool.submit(self.position_fn,self.positions[a],pid) for a,pid in self.products.items()}
+                due={a:pid for a,pid in self.products.items() if retry_at[a]<=began}
+                if not due:
+                    stop.wait(min(.75,max(.05,min(retry_at.values())-began)));continue
+                futures={a:self.pool.submit(self.position_fn,self.positions[a],pid) for a,pid in due.items()}
                 of=self.pool.submit(complete_orders,self.orders,tuple(self.products.values()))
-                failed=[]
-                try:orders=of.result()
+                group_error=None;rate_limited=False
+                try:orders=of.result();self.last_group_error=None
                 except Exception as exc:
-                    orders=None;reason=getattr(exc,"reason",type(exc).__name__)
-                    self.last_group_error=reason;failed.append(reason)
+                    orders=None;group_error=getattr(exc,"reason",type(exc).__name__)
+                    self.last_group_error=group_error;rate_limited=group_error=="HTTP_429"
+                    for c in self.caches.values():c.invalidate(group_error)
                 for a,f in futures.items():
                     c=self.caches[a]
                     try:
                         p=f.result()
-                        if orders is None:c.invalidate(self.last_group_error)
-                        else:c.publish(started,time.time(),(p,orders[self.products[a]]))
+                        if orders is not None:c.publish(started,time.time(),(p,orders[self.products[a]]))
+                        retry_at[a]=0.;backoff[a]=READ_INTERVAL
                     except Exception as exc:
-                        reason=getattr(exc,"reason",type(exc).__name__);failed.append(reason);c.invalidate(reason)
+                        reason=getattr(exc,"reason",type(exc).__name__)
+                        c.invalidate(reason);rate_limited=rate_limited or reason=="HTTP_429"
+                        backoff[a]=min(8.,max(1.5,backoff[a]*2));retry_at[a]=time.monotonic()+backoff[a]
                 self.cycles+=1
-                if failed:
-                    delay=max(8.,min(60.,delay*2)) if "HTTP_429" in failed else min(8.,max(1.5,delay*2))
-                    stop.wait(delay)
+                if rate_limited or group_error:
+                    group_delay=min(60.,max(8. if rate_limited else 1.5,group_delay*2))
+                    stop.wait(group_delay)
                 else:
+                    group_delay=READ_INTERVAL
                     delay=max(.05,READ_INTERVAL-(time.monotonic()-began))
                     if self.wake.wait(delay):stop.wait(.05)
         finally:
