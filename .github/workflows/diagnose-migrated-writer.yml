@@ -1,0 +1,66 @@
+name: Diagnose migrated Demo writer exit without submitting orders
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/diagnose-migrated-writer.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps-migration
+  cancel-in-progress: false
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      HOST: ${{ secrets.TARGET_VPS_HOST }}
+      USERNAME: ${{ secrets.TARGET_VPS_USER }}
+      KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      KNOWN: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - name: Inspect writer exit metadata and classified journal evidence
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$KEY" > "$d/key"
+          printf '%s\n' "$KNOWN" > "$d/known"
+          ssh -i "$d/key" -o "UserKnownHostsFile=$d/known" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 "$USERNAME@$HOST" 'python3 -' <<'PY'
+          import os,json,subprocess,time,re
+          from pathlib import Path
+          os.environ.setdefault("XDG_RUNTIME_DIR",f"/run/user/{os.getuid()}")
+          os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS","unix:path="+os.environ["XDG_RUNTIME_DIR"]+"/bus")
+          root=Path.home()/"delta-algo-demo"
+          writer="delta-algo-demo-lead-lag-subaccount1.service"
+          def run(*a):
+              return subprocess.run(a,text=True,capture_output=True,timeout=25)
+          def ctl(*a):return run("systemctl","--user",*a).stdout.strip()
+          def report(tag,d):print(tag,json.dumps(d),flush=True)
+          fields=("ActiveState","SubState","Result","ExecMainCode","ExecMainStatus","NRestarts","MainPID","MemoryCurrent","MemoryPeak","OOMPolicy","Restart")
+          props=dict(l.split("=",1) for l in ctl("show",writer,*sum((["-p",f] for f in fields),[])).splitlines() if "=" in l)
+          report("WRITER_STATUS",props)
+          # Do not emit raw journal lines, credentials, paths containing secrets,
+          # order IDs or account identifiers.
+          r=run("journalctl","--user","-u",writer,"-n","180","--no-pager","-o","cat")
+          lines=r.stdout.splitlines()
+          patterns={"oom":r"oom|out of memory|memory pressure","killed":r"killed|status=9/KILL","import_error":r"ModuleNotFoundError|ImportError","permission":r"PermissionError|permission denied","missing_file":r"FileNotFoundError|No such file","sqlite":r"sqlite3\.|database is locked|database disk image","assertion":r"AssertionError","config":r"ValueError|configuration|invalid config","network":r"TimeoutError|ConnectionError|connection refused|timeout","authentication":r"authentication|401|403|invalid signature","identity":r"account.*mismatch|identity.*mismatch","ownership":r"ownership|unreconciled|unattributed","restart":r"scheduled restart|start request repeated","systemd_exit":r"main process exited|failed with result","traceback":r"Traceback"}
+          counts={k:sum(bool(re.search(p,l,re.I)) for l in lines) for k,p in patterns.items()}
+          types=sorted(set(m.group(1) for l in lines for m in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*(?:Error|Exception))\s*:",l)))
+          statuses=sorted(set(m.group(1) for l in lines for m in re.finditer(r"status=([0-9]+(?:/[A-Z]+)?)",l)))
+          report("WRITER_JOURNAL_CLASSIFICATION",dict(lines=len(lines),counts=counts,exception_types=types,exit_statuses=statuses))
+          wd=Path(ctl("show",writer,"-p","WorkingDirectory","--value"))
+          command=ctl("show",writer,"-p","ExecStart","--value")
+          paths=re.findall(r"path=([^ ;}]+)",command)
+          report("WRITER_PATH_CHECK",dict(working_directory_exists=wd.is_dir(),executable_paths_exist=all(Path(p).is_file() for p in paths),explicit_demo_orders="--enable-demo-orders" in command,ownership_exists=(root/"shared/lead-lag-subaccount1/ownership.json").is_file()))
+          h=root/"shared/lead-lag-subaccount1/health.json"
+          try:
+              v=json.loads(h.read_text())
+              # Only expose health status and age; never report free-form errors.
+              report("WRITER_HEALTH",dict(age_s=round(time.time()-v.get("at",0),2),mode=v.get("mode"),lanes={k:dict(status=x.get("status"),worker_alive=x.get("worker_alive"),pending=bool(x.get("pending")),live_signal_ready=x.get("live_signal_ready"),wallet_ready=x.get("wallet_ready")) for k,x in v.get("lanes",{}).items() if k in ("BTC","ETH")}))
+          except Exception as e:report("WRITER_HEALTH_UNAVAILABLE",type(e).__name__)
+          mem={k:int(v.split()[0])//1024 for k,v in (l.split(":",1) for l in Path("/proc/meminfo").read_text().splitlines()) if k in ("MemAvailable","MemTotal","SwapTotal","SwapFree")}
+          report("RUNTIME_STATUS",dict(memory=mem,load=os.getloadavg(),collector_active=run("systemctl","is-active","--quiet","btc-market-data.service").returncode==0,running_services=len(ctl("list-units","--type=service","--state=running","--no-legend","delta-algo-demo*").splitlines())))
+          PY
