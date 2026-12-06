@@ -59,6 +59,12 @@ jobs:
           OPTS=(-i "$KEY" -p "$port" -o StrictHostKeyChecking=yes
                 -o "UserKnownHostsFile=$KNOWN" -o IdentitiesOnly=yes
                 -o BatchMode=yes -o ConnectTimeout=15)
+          # Legacy source deployment must never recreate a retired application.
+          retired="$(ssh "${OPTS[@]}" "$HOST" 'if test -f "$HOME/.delta-algo-demo-migrated.json"; then echo retired; else echo not_retired; fi')"
+          if [[ "$retired" == retired ]]; then
+            echo "SOURCE_RETIRED: upload skipped; migrated target uses its own verification workflow"
+            exit 0
+          fi
           echo "Upload new immutable dashboard code without changing current bot release"
           ssh "${OPTS[@]}" "$HOST" "mkdir -p \$HOME/delta-algo-demo/releases/$GITHUB_SHA"
           RSYNC_SSH="ssh -i $KEY -p $port -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$KNOWN -o IdentitiesOnly=yes -o BatchMode=yes"
