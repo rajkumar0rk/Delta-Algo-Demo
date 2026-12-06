@@ -1,0 +1,144 @@
+name: Finalize retired VPS cleanup and inventory remaining system customizations
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/final-clean-retired-vps.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps-migration
+  cancel-in-progress: false
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+      TARGET_VPS_HOST: ${{ secrets.TARGET_VPS_HOST }}
+      TARGET_VPS_USER: ${{ secrets.TARGET_VPS_USER }}
+      TARGET_VPS_SSH_KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      TARGET_VPS_KNOWN_HOSTS: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - name: Verify destination backup, preserve cold archive, clean old host only
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" > "$d/sk"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$d/sh"
+          printf '%s\n' "$TARGET_VPS_SSH_KEY" > "$d/tk"
+          printf '%s\n' "$TARGET_VPS_KNOWN_HOSTS" > "$d/th"
+          opts=(-o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15)
+          src=("${opts[@]}" -i "$d/sk" -o "UserKnownHostsFile=$d/sh" -p "${VPS_PORT:-22}" "$VPS_USER@$VPS_HOST")
+          dst=("${opts[@]}" -i "$d/tk" -o "UserKnownHostsFile=$d/th" "$TARGET_VPS_USER@$TARGET_VPS_HOST")
+          ssh "${src[@]}" 'sha256sum /etc/machine-id' > "$d/source-id"
+          ssh "${dst[@]}" 'sha256sum /etc/machine-id' > "$d/target-id"
+          ! cmp -s "$d/source-id" "$d/target-id"
+          # Confirm that both SSH endpoints are distinct and the destination
+          # is the completed migration target. Only backup storage is written
+          # on the destination; never modify its running services.
+          ssh "${dst[@]}" 'python3 -' <<'PY'
+          import json,hashlib,sqlite3,subprocess,os
+          from pathlib import Path
+          h=Path.home();stage=h/"delta-migration-stage/149b55fde1ff1ddba8e8abfa2d41793e8c1e6aec"
+          m=json.loads((stage/"migration-started.json").read_text())
+          assert m["source_fenced"] and m["writer_demo_only"]
+          base=h/"delta-migration-ledgers/c191c0be80af51578886c63b7493c22aede28c64"
+          d=json.loads((base/"backup-manifest.json").read_text());assert d["snapshot_only"] and len(d["ledgers"])==76
+          for e in d["ledgers"]:
+              p=base/e["path"];assert p.is_file() and not p.is_symlink() and p.resolve().is_relative_to(base.resolve())
+              with p.open("rb") as f:assert hashlib.file_digest(f,"sha256").hexdigest()==e["sha256"]
+              assert (h/"delta-algo-demo/shared"/e["path"]).is_file()
+          os.environ.setdefault("XDG_RUNTIME_DIR",f"/run/user/{os.getuid()}")
+          os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS","unix:path="+os.environ["XDG_RUNTIME_DIR"]+"/bus")
+          units=json.loads((stage/"source-inventory.json").read_text())["running_units"]
+          for n in units:assert subprocess.run(["systemctl","--user","is-active","--quiet",n]).returncode==0
+          assert subprocess.run(["systemctl","is-active","--quiet","btc-market-data.service"]).returncode==0
+          print("TARGET_VERIFIED",json.dumps(dict(ledgers=76,running_services=len(units),collector=True)),flush=True)
+          PY
+          # Source archive was intentionally retained by the earlier cleanup.
+          # Verify and copy encrypted in transit via SSH; no artifact upload,
+          # credential output, or Git commit of archive contents.
+          expected=8fdc6542defc98fefdebf0d2887e6f541f7e135c4012e9f7dd3875439ba0247e
+          ssh "${src[@]}" 'set -eu; test ! -e "$HOME/delta-algo-demo"; test -f "$HOME/.delta-algo-demo-migrated.json"; test -f "$HOME/delta-backup/shared-final.tar.gz"; test ! -L "$HOME/delta-backup/shared-final.tar.gz"; cat "$HOME/delta-backup/shared-final.tar.gz"' > "$d/cold.tar.gz"
+          printf '%s  %s\n' "$expected" "$d/cold.tar.gz" | sha256sum -c --status
+          gzip -t "$d/cold.tar.gz"
+          ssh "${dst[@]}" 'set -eu; umask 077; base="$HOME/delta-migration-ledgers/retired-source-cold-archive"; mkdir -p "$base"; test ! -L "$base"; tmp="$(mktemp "$base/.incoming.XXXXXX")"; trap "rm -f \"$tmp\"" EXIT; cat > "$tmp"; printf "%s  %s\n" 8fdc6542defc98fefdebf0d2887e6f541f7e135c4012e9f7dd3875439ba0247e "$tmp" | sha256sum -c --status; gzip -t "$tmp"; chmod 600 "$tmp"; mv -f "$tmp" "$base/shared-final.tar.gz"; echo COLD_ARCHIVE_PRESERVED_ON_DESTINATION' < "$d/cold.tar.gz"
+          rm -f "$d/cold.tar.gz"
+          # This is strictly the previously retired old VPS.
+          ssh "${src[@]}" 'python3 -' <<'PY'
+          import os,re,json,hashlib,subprocess,shutil,stat
+          from pathlib import Path
+          h=Path.home();udir=h/".config/systemd/user"
+          os.environ.setdefault("XDG_RUNTIME_DIR",f"/run/user/{os.getuid()}")
+          os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS","unix:path="+os.environ["XDG_RUNTIME_DIR"]+"/bus")
+          def out(tag,**d):print(tag,json.dumps(d),flush=True)
+          def run(*a,check=True,timeout=60):
+              p=subprocess.run(a,capture_output=True,text=True,timeout=timeout)
+              if check and p.returncode:raise RuntimeError("command_failed:"+a[0]+":"+a[1])
+              return p
+          def ctl(*a,check=True):return run("systemctl","--user",*a,check=check).stdout.strip()
+          assert not (h/"delta-algo-demo").exists()
+          tomb=h/".delta-algo-demo-migrated.json"
+          assert json.loads(tomb.read_text())["retired"] is True
+          assert run("sudo","-n","true").returncode==0
+          patterns=("delta-algo-demo*","delta-lead-lag-subaccount1-fill-audit*")
+          for kind in ("service","timer","socket","path"):
+              assert not ctl("list-units","--type="+kind,"--state=active,activating,reloading","--no-legend","--plain",*patterns)
+          def disk():
+              u=shutil.disk_usage(h);return dict(used_mib=round(u.used/1048576),free_mib=round(u.free/1048576))
+          out("OLD_DISK_BEFORE",**disk())
+          archive=h/"delta-backup/shared-final.tar.gz"
+          assert archive.is_file() and not archive.is_symlink()
+          with archive.open("rb") as f:assert hashlib.file_digest(f,"sha256").hexdigest()=="8fdc6542defc98fefdebf0d2887e6f541f7e135c4012e9f7dd3875439ba0247e"
+          archive.unlink()
+          # Remove other empty directories only; do not silently discard
+          # unverified backups that might be unique.
+          if not any(archive.parent.iterdir()):archive.parent.rmdir()
+          def belongs(n):return bool(re.fullmatch(r"(?:delta-algo-demo(?:[-@][A-Za-z0-9_@.-]+)?|delta-lead-lag-subaccount1-fill-audit(?:[-@][A-Za-z0-9_@.-]+)?)\.(?:service|timer|socket|target|path)",n))
+          masks=[p for p in udir.iterdir() if belongs(p.name) and p.is_symlink() and os.readlink(p)=="/dev/null"]
+          # Retain the masks until old deployment credentials/workflows are
+          # retired; they are zero-cost guards, not running applications.
+          out("OLD_ARCHIVE_REMOVED",preserved_on_destination=True,retirement_masks_retained=len(masks),tombstone_retained=True)
+          # Inventory remaining non-system content. Names only, no secrets,
+          # shell history, credential files, file contents or process args.
+          known_system={".ssh",".config",".cache",".local",".bashrc",".profile",".bash_logout",".sudo_as_admin_successful",".bash_history",".lesshst",".wget-hsts",".viminfo"}
+          names=[]
+          for p in h.iterdir():
+              if p.name in known_system:continue
+              if not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}",p.name):continue
+              names.append(dict(name=p.name,kind="symlink" if p.is_symlink() else "directory" if p.is_dir() else "file"))
+          out("OLD_HOME_INVENTORY",entries=names)
+          for scope in ("system","user"):
+              prefix=("systemctl","--user") if scope=="user" else ("systemctl",)
+              rows=run(*prefix,"list-units","--type=service","--state=running","--no-legend","--plain").stdout.splitlines()
+              out("OLD_RUNNING_SERVICES",scope=scope,services=[x.split()[0] for x in rows if x.split()])
+          p=run("apt-mark","showmanual",check=False);out("OLD_MANUAL_PACKAGES",packages=[x for x in p.stdout.splitlines() if re.fullmatch(r"[a-zA-Z0-9+.:_-]+",x)])
+          custom=[]
+          for directory in (Path("/etc/systemd/system"),Path("/opt"),Path("/usr/local/bin"),Path("/usr/local/sbin"),udir):
+              if not directory.is_dir():continue
+              custom.append(dict(directory=str(directory),entries=[p.name for p in directory.iterdir() if re.fullmatch(r"[A-Za-z0-9_.@-]{1,120}",p.name)]))
+          out("OLD_CUSTOM_PATHS",paths=custom)
+          # A disabled, unused dedicated Caddy package is safe to purge only
+          # if the prior managed proxy is gone and no other site is configured.
+          caddy=run("dpkg-query","-W","-f=${db:Status-Status}","caddy",check=False)
+          installed=caddy.returncode==0 and caddy.stdout.strip()=="installed"
+          config=Path("/etc/caddy")
+          if installed and run("systemctl","is-active","--quiet","caddy.service",check=False).returncode!=0:
+              remaining=run("sudo","-n","find","/etc/caddy","-type","f","-print",check=False)
+              if remaining.returncode==0 and not remaining.stdout.strip():
+                  # No autoremove: preserve unrelated packages and SSH.
+                  run("sudo","-n","apt-get","-y","purge","caddy",timeout=180)
+                  out("OLD_CADDY_PURGED",removed=True)
+              else:out("OLD_CADDY_RETAINED",reason="configuration_requires_review")
+          else:out("OLD_CADDY_RETAINED",installed=installed,reason="not_installed_or_in_use")
+          out("OLD_DISK_AFTER",**disk())
+          out("OLD_CLEANUP_RESULT",archive_removed=True,original_app_absent=True,old_trading_units_active=0,ssh_preserved=True,os_reinstalled=False,unknown_files_not_deleted=True,retirement_guard_retained=True)
+          PY
