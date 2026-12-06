@@ -64,11 +64,12 @@ def patch_runtime(raw):
         '''    def paper_runtime_tick(self):
         import os
         _eth_variants=None
-        if os.environ.get("DELTA_ETH15M_SHARED_VARIANTS")=="1":
+        if os.environ.get("DELTA_ETH15M_SHARED_VARIANTS")=="1" and time.monotonic()>=getattr(self,"_eth_variant_retry_at",0):
             try:
                 from eth15m_shared_adapter import attach
                 _eth_variants=attach(self)
             except Exception as exc:
+                self._eth_variant_retry_at=time.monotonic()+30
                 # Original paper service is never halted by variant setup.
                 if not getattr(self,"_eth_variant_init_logged",False):
                     self.emit("ERROR","shared_variant_init_failed",category=type(exc).__name__)
@@ -85,9 +86,10 @@ def patch_runtime(raw):
     # If a quote was temporarily stale at bar processing, independently
     # evaluate the current completed frame when a new verified quote returns.
     raw=replace(raw,'        if (previous is None or previous<closed) and getattr(self,"_paper_frame",None) is None:',
-        '        _variant_needs_bar=_eth_variants is not None and any(l.bar is None or l.bar<closed for l in _eth_variants.lanes)\n        if (previous is None or previous<closed or _variant_needs_bar) and getattr(self,"_paper_frame",None) is None:')
+        '        _variant_needs_bar=_eth_variants is not None and time.monotonic()>=getattr(self,"_eth_variant_bar_retry_at",0) and any(l.bar is None or l.bar<closed for l in _eth_variants.lanes)\n        if (previous is None or previous<closed or _variant_needs_bar) and getattr(self,"_paper_frame",None) is None:')
     raw=replace(raw,'                self.on_bar(frame,last,mark)\n            else:',
         '''                if _eth_variants is not None and previous is not None and previous>=closed and _variant_needs_bar:
+                    self._eth_variant_bar_retry_at=time.monotonic()+15
                     _eth_variants.on_bar(frame,indicators(frame),last,mark,self.quote)
                 self.on_bar(frame,last,mark)
             else:''')
@@ -130,6 +132,7 @@ def main():
     payload=Path(__file__).parent
     for n in ("eth15m_shared_adapter.py","eth15m_exit_variants.py"):
         compile((payload/n).read_bytes(),n,"exec")
+    assert journal(base)["exists"] and journal(base)["wallet_initialized"],"original_paper_journal_unverified"
     if not flat():
         out("SHARED_ACTIVATION_DEFERRED",reason="original_or_variant_paper_position_open",lanes={i:journal(i) for i in (base,*ids)})
         raise SystemExit(4)
