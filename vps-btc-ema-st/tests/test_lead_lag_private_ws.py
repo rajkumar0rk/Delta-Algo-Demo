@@ -46,3 +46,18 @@ def test_account_and_product_rejected():
     with pytest.raises(StreamFault,match="wrong_product"):
         c.accept(dict(type="positions",action="create",symbol="BTCUSD",product_id=28,size=5),3)
     assert c.view()["execution_authority"] is False
+
+def test_unscoped_snapshot_never_implies_flat_and_logs_only_schema():
+    c=AccountShadow("123",{"BTCUSD":27,"ETHUSD":28})
+    c.connected=True;c.accept({"type":"key-auth","success":True},1)
+    c.accept(dict(type="orders",action="snapshot",success=True,result=[],meta={"seq_no":7}),2)
+    v=c.view()
+    assert v["order_snapshots"]==[] and v["connected"]
+    assert v["schemas"]["unscoped_orders_snapshot"]["symbol"]=="missing"
+    assert v["schemas"]["unscoped_orders_snapshot"]["result_count"]==0
+    assert not c.compare({}, {}, 0, (c.generation,c.version))["comparable"]
+def test_explicit_symbol_alias_snapshot():
+    c=AccountShadow("123",{"BTCUSD":27,"ETHUSD":28})
+    c.connected=True;c.accept({"type":"key-auth","success":True},1)
+    c.accept(dict(type="orders",action="snapshot",success=True,sy="ETHUSD",result=[],meta={"seq_no":7}),2)
+    assert c.view()["order_snapshots"]==["ETHUSD"]
