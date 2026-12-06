@@ -1,0 +1,143 @@
+name: Activate staged ETH paper lanes with bounded CPU pilot
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/activate-staged-eth15m-paper-variants.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps-migration
+  cancel-in-progress: false
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 9
+    env:
+      HOST: ${{ secrets.TARGET_VPS_HOST }}
+      USERNAME: ${{ secrets.TARGET_VPS_USER }}
+      KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      KNOWN: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - name: Activate paper-only runner and verify independent journals
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$KEY" > "$d/key"
+          printf '%s\n' "$KNOWN" > "$d/known"
+          ssh -i "$d/key" -o "UserKnownHostsFile=$d/known" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 "$USERNAME@$HOST" 'python3 -' <<'PY'
+          import os,time,json,subprocess,sqlite3,re,urllib.request,stat,tempfile
+          from pathlib import Path
+          h=Path.home();root=h/"delta-algo-demo";runtime=root/"shared/eth15m-exit-variants"
+          stage=h/"delta-migration-stage/149b55fde1ff1ddba8e8abfa2d41793e8c1e6aec"
+          unit="delta-algo-demo-eth15m-exit-variants.service"
+          writer="delta-algo-demo-lead-lag-subaccount1.service"
+          timer="delta-eth15m-variant-admission.timer"
+          ids=("ETH_futures_paper15m_3atr_2r","ETH_futures_paper15m_3atr_protect")
+          state=root/"shared/state/demo"
+          os.environ.setdefault("XDG_RUNTIME_DIR",f"/run/user/{os.getuid()}")
+          os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS","unix:path="+os.environ["XDG_RUNTIME_DIR"]+"/bus")
+          def out(tag,**d):print(tag,json.dumps(d),flush=True)
+          def ctl(*a):
+              p=subprocess.run(["systemctl","--user",*a],capture_output=True,text=True,timeout=45)
+              if p.returncode:raise RuntimeError("systemctl_"+a[0]+":"+a[-1])
+              return p.stdout.strip()
+          def prop(n,k):return ctl("show",n,"-p",k,"--value")
+          def active(n):return prop(n,"ActiveState")=="active"
+          def put(p,data):
+              fd,t=tempfile.mkstemp(prefix=".variant-",dir=p.parent)
+              try:
+                  with os.fdopen(fd,"w") as f:f.write(data);f.flush();os.fsync(f.fileno())
+                  os.chmod(t,0o600);os.replace(t,p)
+              finally:
+                  if os.path.exists(t):os.unlink(t)
+          def status(s,**d):put(runtime/"activation-status.json",json.dumps(dict(status=s,ids=ids,**d)))
+          def cpu():return list(map(int,Path("/proc/stat").read_text().splitlines()[0].split()[1:9]))
+          def resource():
+              a=cpu();time.sleep(3);b=cpu();d=[y-x for x,y in zip(a,b)];total=max(1,sum(d))
+              return dict(steal=round(100*d[7]/total,2),idle=round(100*d[3]/total,2),available_mib=int(re.search(r"^MemAvailable:\s+(\d+)",Path("/proc/meminfo").read_text(),re.M).group(1))//1024,load=round(os.getloadavg()[0],2))
+          def writer_health():
+              x=json.loads((root/"shared/lead-lag-subaccount1/health.json").read_text())
+              age=time.time()-float(x["at"])
+              return dict(age_s=round(age,2),demo=x.get("mode")=="demo",lanes={k:dict(status=v.get("status"),worker_alive=v.get("worker_alive")) for k,v in x.get("lanes",{}).items() if k in ("BTC","ETH")})
+          def journal(id):
+              p=state/id/"bot.sqlite3"
+              if not p.exists():return dict(exists=False,position=False,healthy=False)
+              try:
+                  with sqlite3.connect(p.as_uri()+"?mode=ro",uri=True,timeout=2) as c:
+                      def v(k):
+                          row=c.execute("SELECT value FROM kv WHERE key=?",(k,)).fetchone()
+                          return json.loads(row[0]) if row else None
+                      identity=v("exit_variant_identity") or {};hb=v("heartbeat") or {}
+                      age=time.time()-float(hb.get("now",0))
+                      return dict(exists=True,position=bool(v("paper_position")),identity_ok=identity.get("id")==id,age_s=round(age,2),status=hb.get("market_data_status"),error=hb.get("last_error_category"),healthy=identity.get("id")==id and hb.get("trading_enabled") is False and hb.get("market_data_status")=="healthy" and 0<=age<15)
+              except (sqlite3.Error,ValueError,TypeError,KeyError) as e:return dict(exists=True,position=None,healthy=False,error=type(e).__name__)
+          m=json.loads((stage/"migration-started.json").read_text());assert m["writer_demo_only"] and m["source_fenced"]
+          assert re.search(r"^TRADING_ENABLED=false$",(root/"shared/.env").read_text(),re.M)
+          expected=json.loads((stage/"source-inventory.json").read_text())["running_units"]
+          assert len(expected)==13 and all(active(n) for n in expected)
+          before={n:prop(n,"MainPID") for n in expected}
+          assert subprocess.run(["systemctl","is-active","--quiet","btc-market-data.service"]).returncode==0
+          inv=json.loads((runtime/"dashboard-inventory.json").read_text())
+          assert set(inv["ids"])==set(ids) and inv["order_writes"] is False
+          config=(h/".config/systemd/user"/unit).read_text()
+          assert "TRADING_ENABLED=false" in config and "MODE=demo" in config and "eth15m_exit_variants.py" in config
+          wh=writer_health();r=resource();out("PILOT_PREFLIGHT",resource=r,writer=wh)
+          if not active(unit):
+              # Explicit user request to try activation despite CPU hold:
+              # only a paper process, with severely bounded CPU and no changes
+              # to existing execution units. Refuse if writer heartbeat or
+              # available memory cannot support the trial.
+              assert r["available_mib"]>=250,"insufficient_memory_for_bounded_pilot"
+              assert wh["demo"] and 0<=wh["age_s"]<=15 and set(wh["lanes"])=={"BTC","ETH"} and all(v["worker_alive"] is True and v["status"]!="halted" for v in wh["lanes"].values()),"writer_not_safe_for_pilot"
+              # Runtime-only limits; normal admission guard remains unchanged.
+              # Lowest scheduling priority, cap at one tenth of a CPU core.
+              drop=Path(os.environ["XDG_RUNTIME_DIR"])/"systemd/user"/(unit+".d")
+              drop.mkdir(mode=0o700,parents=True,exist_ok=True)
+              f=drop/"zz-user-requested-bounded-paper-pilot.conf"
+              content="[Service]\nNice=19\nCPUWeight=1\nCPUQuota=10%\nRestart=no\n"
+              if f.exists():assert f.read_text()==content
+              else:put(f,content)
+              ctl("daemon-reload")
+              assert prop(unit,"CPUWeight")=="1"
+              status("starting_bounded_paper_pilot")
+              ctl("start","--no-block",unit)
+              out("PILOT_STARTED",cpu_quota_pct=10,nice=19,paper_only=True)
+          success=0;last={}
+          deadline=time.monotonic()+140
+          while time.monotonic()<deadline:
+              last={id:journal(id) for id in ids}
+              wh=writer_health()
+              good=active(unit) and all(v["healthy"] for v in last.values()) and wh["demo"] and 0<=wh["age_s"]<=15 and all(v["worker_alive"] is True for v in wh["lanes"].values())
+              out("PILOT_SAMPLE",lanes=last,writer=wh,service_active=active(unit),consecutive_healthy=success)
+              success=success+1 if good else 0
+              if success>=3:break
+              if not active(unit):break
+              time.sleep(5)
+          assert all(prop(n,"MainPID")==before[n] for n in expected),"retained_process_changed"
+          if success>=3:
+              status("active_bounded_pilot",cpu_quota_pct=10)
+              # Dashboard may time out under host contention. Its inventory
+              # is already registered; independently verify the paper DBs.
+              try:
+                  with urllib.request.urlopen("http://127.0.0.1:8765/api/dashboard",timeout=35) as f:d=json.load(f)
+                  by={x["id"]:x for x in d["lanes"]};out("PILOT_DASHBOARD",lanes={i:by[i]["state"] for i in ids})
+              except Exception as e:out("PILOT_DASHBOARD_UNVERIFIED",error=type(e).__name__)
+              out("PILOT_ACTIVATED",ids=ids,healthy_journals=True,retained_pids_unchanged=True)
+          else:
+              # Stop a failed trial only if both independent paper journals
+              # prove flat (or were never created). Never discard positions.
+              last={id:journal(id) for id in ids}
+              if active(unit) and all(v.get("position") is False for v in last.values()):
+                  ctl("stop",unit)
+                  status("staged_capacity_hold",reason="bounded_pilot_health_not_verified")
+              else:status("activation_health_unverified",reason="bounded_pilot_health_not_verified")
+              # Sanitized exception categories only; no secrets or payloads.
+              p=subprocess.run(["journalctl","--user","-u",unit,"--since","-10min","--no-pager","-n","80","-o","cat"],text=True,capture_output=True,timeout=20)
+              types=sorted(set(re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*(?:Error|Exception)):",p.stdout)))
+              out("PILOT_NOT_VERIFIED",lanes=last,service_active=active(unit),exception_types=types,unit_result=prop(unit,"Result"))
+              raise SystemExit(3)
+          PY
