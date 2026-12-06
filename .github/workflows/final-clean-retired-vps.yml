@@ -81,7 +81,17 @@ jobs:
               with archive.open("rb") as f:checksum=hashlib.file_digest(f,"sha256").hexdigest()=="8fdc6542defc98fefdebf0d2887e6f541f7e135c4012e9f7dd3875439ba0247e"
           status=dict(app_exists=app.exists(),app_symlink=app.is_symlink(),retired_marker_valid=marker,archive_exists=archive.exists(),archive_regular=regular(archive),archive_checksum_ok=checksum,archive_bytes=archive.stat().st_size if regular(archive) else None)
           print("SOURCE_ARCHIVE_PREFLIGHT",json.dumps(status),flush=True)
-          if app.exists() or app.is_symlink():raise SystemExit("SOURCE_APPLICATION_REAPPEARED")
+          def reupload_only(app):
+              if not app.exists() and not app.is_symlink():return True
+              if app.is_symlink() or not app.is_dir() or {p.name for p in app.iterdir()}!={"releases"}:return False
+              releases=app/"releases"
+              if releases.is_symlink() or not releases.is_dir():return False
+              if {p.name for p in releases.iterdir()}!={"c383522939b2dd988d6c39f158c710e9a4fa34c9"}:return False
+              for p in releases.rglob("*"):
+                  if p.is_symlink() or p.name in (".env","lane-env","state",".venv") or p.suffix in (".sqlite",".sqlite3",".db"):return False
+              return True
+          if not reupload_only(app):raise SystemExit("SOURCE_APPLICATION_CONTAINS_UNVERIFIED_FILES")
+          print("SOURCE_REUPLOAD_VERIFIED",json.dumps(dict(known_failed_release_only=app.exists())),flush=True)
           if not marker:raise SystemExit("SOURCE_RETIREMENT_MARKER_MISSING_OR_INVALID")
           if not regular(archive):raise SystemExit("SOURCE_ARCHIVE_MISSING_OR_NOT_REGULAR")
           if not checksum:raise SystemExit("SOURCE_ARCHIVE_CHECKSUM_MISMATCH")
@@ -108,7 +118,17 @@ jobs:
               if check and p.returncode:raise RuntimeError("command_failed:"+a[0]+":"+a[1])
               return p
           def ctl(*a,check=True):return run("systemctl","--user",*a,check=check).stdout.strip()
-          assert not (h/"delta-algo-demo").exists()
+          app=h/"delta-algo-demo"
+          def reupload_only(app):
+              if not app.exists() and not app.is_symlink():return True
+              if app.is_symlink() or not app.is_dir() or {p.name for p in app.iterdir()}!={"releases"}:return False
+              releases=app/"releases"
+              if releases.is_symlink() or not releases.is_dir():return False
+              if {p.name for p in releases.iterdir()}!={"c383522939b2dd988d6c39f158c710e9a4fa34c9"}:return False
+              for p in releases.rglob("*"):
+                  if p.is_symlink() or p.name in (".env","lane-env","state",".venv") or p.suffix in (".sqlite",".sqlite3",".db"):return False
+              return True
+          assert reupload_only(app),"source_application_contains_unverified_files"
           tomb=h/".delta-algo-demo-migrated.json"
           assert json.loads(tomb.read_text())["retired"] is True
           assert run("sudo","-n","true").returncode==0
@@ -121,6 +141,21 @@ jobs:
           archive=h/"delta-backup/shared-final.tar.gz"
           assert archive.is_file() and not archive.is_symlink()
           with archive.open("rb") as f:assert hashlib.file_digest(f,"sha256").hexdigest()=="8fdc6542defc98fefdebf0d2887e6f541f7e135c4012e9f7dd3875439ba0247e"
+          # The only permitted reappeared application is the exact code-only
+          # release uploaded by the failed legacy verification workflow.
+          # Recheck after archive transfer and immediately before removal.
+          assert reupload_only(app)
+          for proc in Path("/proc").iterdir():
+              if not proc.name.isdigit():continue
+              try:
+                  if proc.stat().st_uid!=os.getuid():continue
+                  cwd=os.readlink(proc/"cwd")
+                  cmd=(proc/"cmdline").read_bytes()
+                  assert not (cwd==str(app) or cwd.startswith(str(app)+"/") or (str(app)+"/").encode() in cmd),"source_app_process_alive"
+              except (FileNotFoundError,ProcessLookupError,PermissionError):pass
+          if app.exists():shutil.rmtree(app)
+          assert not app.exists() and not app.is_symlink()
+          out("OLD_REUPLOAD_REMOVED",known_failed_release_only=True)
           archive.unlink()
           # Remove other empty directories only; do not silently discard
           # unverified backups that might be unique.
