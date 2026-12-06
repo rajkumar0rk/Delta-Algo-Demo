@@ -1,0 +1,94 @@
+name: Audit final cold migration state
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/audit-final-cold-migration.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps-migration
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+      TARGET_VPS_HOST: ${{ secrets.TARGET_VPS_HOST }}
+      TARGET_VPS_USER: ${{ secrets.TARGET_VPS_USER }}
+      TARGET_VPS_SSH_KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      TARGET_VPS_KNOWN_HOSTS: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - name: Inspect cold backup metadata and target readiness without changing services
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" > "$d/sk"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$d/sh"
+          printf '%s\n' "$TARGET_VPS_SSH_KEY" > "$d/tk"
+          printf '%s\n' "$TARGET_VPS_KNOWN_HOSTS" > "$d/th"
+          opts=(-o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15)
+          src=("${opts[@]}" -i "$d/sk" -o "UserKnownHostsFile=$d/sh" -p "${VPS_PORT:-22}" "$VPS_USER@$VPS_HOST")
+          dst=("${opts[@]}" -i "$d/tk" -o "UserKnownHostsFile=$d/th" "$TARGET_VPS_USER@$TARGET_VPS_HOST")
+          ssh "${src[@]}" 'sha256sum /etc/machine-id' > "$d/source-id"
+          ssh "${dst[@]}" 'sha256sum /etc/machine-id' > "$d/target-id"
+          ! cmp -s "$d/source-id" "$d/target-id"
+          ssh "${src[@]}" 'python3 -' <<'PY'
+          import os,subprocess,tarfile,json,hashlib,re,collections
+          from pathlib import Path,PurePosixPath
+          h=Path.home()
+          os.environ.setdefault("XDG_RUNTIME_DIR",f"/run/user/{os.getuid()}")
+          os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS","unix:path="+os.environ["XDG_RUNTIME_DIR"]+"/bus")
+          running=subprocess.check_output(["systemctl","--user","list-units","--type=service","--state=running","--no-legend","delta-algo-demo*","delta-lead-lag-subaccount1-fill-audit*"],text=True)
+          assert not running.strip(),"source_services_running"
+          a=h/"delta-backup/shared-final.tar.gz"
+          assert a.is_file() and not a.is_symlink()
+          groups=collections.Counter(); suffixes=collections.Counter(); candidates=[]; db=0; unsafe=0
+          with tarfile.open(a,"r:gz") as t:
+              for m in t:
+                  p=PurePosixPath(m.name)
+                  assert not p.is_absolute() and ".." not in p.parts and p.parts[0]=="shared"
+                  assert not any(x=="lane-env" or x==".env" or x.startswith(".env.") or x.endswith(".env") for x in p.parts)
+                  if not m.isfile():
+                      if not m.isdir():unsafe+=1
+                      continue
+                  rel=PurePosixPath(*p.parts[1:])
+                  groups[rel.parts[0]]+=1
+                  suffixes[rel.suffix or "(none)"]+=1
+                  if rel.suffix in (".db",".sqlite",".sqlite3"):db+=1
+                  elif re.fullmatch(r"[A-Za-z0-9_./-]{1,220}",str(rel)) and not re.search(r"secret|token|credential|password|api.?key|ownership|private|auth",str(rel),re.I):
+                      if rel.suffix in (".json",".jsonl",".log",".csv",".txt") and len(candidates)<240:
+                          candidates.append({"path":str(rel),"bytes":m.size})
+          assert db==76
+          with a.open("rb") as f:digest=hashlib.file_digest(f,"sha256").hexdigest()
+          print("COLD_BACKUP_AUDIT",json.dumps(dict(source_stopped=True,databases=db,archive_bytes=a.stat().st_size,archive_sha256=digest,groups=groups,suffixes=suffixes,nonregular_members=unsafe,review_candidates=candidates)),flush=True)
+          PY
+          ssh "${dst[@]}" 'python3 -' <<'PY'
+          import os,subprocess,json,shutil,stat
+          from pathlib import Path
+          h=Path.home(); stage=h/"delta-migration-stage/149b55fde1ff1ddba8e8abfa2d41793e8c1e6aec"; app=stage/"delta-algo-demo"
+          os.environ.setdefault("XDG_RUNTIME_DIR",f"/run/user/{os.getuid()}")
+          os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS","unix:path="+os.environ["XDG_RUNTIME_DIR"]+"/bus")
+          assert not (h/"delta-algo-demo").exists()
+          assert json.loads((stage/"inactive-assembly.json").read_text())["latest_database_snapshot_restored"]
+          inv=json.loads((stage/"source-inventory.json").read_text())
+          running=subprocess.check_output(["systemctl","--user","list-units","--type=service","--state=running","--no-legend","delta-algo-demo*","delta-lead-lag-subaccount1-fill-audit*"],text=True)
+          assert not running.strip(),"destination_services_running"
+          config=h/"delta-migration-config"
+          configs={}
+          for n in (".env","multi_btc_a.env","multi_btc_b.env","ETH_futures_paper15m.env","ETH_options_1h.env"):
+              p=config/n
+              configs[n]=p.is_file() and not p.is_symlink() and p.stat().st_uid==os.getuid() and stat.S_IMODE(p.stat().st_mode)==0o600
+          mem={x.split(":")[0]:int(x.split()[1]) for x in Path("/proc/meminfo").read_text().splitlines() if x.startswith(("MemAvailable:","MemTotal:"))}
+          collector=subprocess.run(["systemctl","is-active","--quiet","btc-market-data.service"]).returncode==0
+          assert collector and all(configs.values())
+          print("TARGET_READINESS_AUDIT",json.dumps(dict(collector_active=collector,services_stopped=True,configs_present=configs,staged_units=inv["running_units"],unit_entries=len(inv["unit_entries"]),load=os.getloadavg(),cpus=os.cpu_count(),memory_mib={k:round(v/1024) for k,v in mem.items()},free_disk_mib=round(shutil.disk_usage(h).free/2**20))),flush=True)
+          PY
