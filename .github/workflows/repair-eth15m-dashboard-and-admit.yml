@@ -2,7 +2,7 @@ name: Repair ETH variants dashboard and guarded activation
 on:
   push:
     branches: [main]
-    paths: [.github/workflows/repair-eth15m-dashboard-and-admit.yml]
+    paths: [.github/workflows/repair-eth15m-dashboard-and-admit.yml, deploy/repair_eth15m_capacity_dashboard.py]
   workflow_dispatch:
 permissions:
   contents: read
