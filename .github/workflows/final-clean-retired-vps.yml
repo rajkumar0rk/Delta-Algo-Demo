@@ -67,9 +67,32 @@ jobs:
           # Verify and copy encrypted in transit via SSH; no artifact upload,
           # credential output, or Git commit of archive contents.
           expected=8fdc6542defc98fefdebf0d2887e6f541f7e135c4012e9f7dd3875439ba0247e
-          ssh "${src[@]}" 'set -eu; test ! -e "$HOME/delta-algo-demo"; test -f "$HOME/.delta-algo-demo-migrated.json"; test -f "$HOME/delta-backup/shared-final.tar.gz"; test ! -L "$HOME/delta-backup/shared-final.tar.gz"; cat "$HOME/delta-backup/shared-final.tar.gz"' > "$d/cold.tar.gz"
-          printf '%s  %s\n' "$expected" "$d/cold.tar.gz" | sha256sum -c --status
+          ssh "${src[@]}" 'python3 -' <<'PY'
+          import hashlib,json,os,stat
+          from pathlib import Path
+          h=Path.home();app=h/"delta-algo-demo";tomb=h/".delta-algo-demo-migrated.json";archive=h/"delta-backup/shared-final.tar.gz"
+          def regular(p):return p.is_file() and not p.is_symlink()
+          marker=False
+          if regular(tomb):
+              try:marker=json.loads(tomb.read_text()).get("retired") is True
+              except (OSError,ValueError):pass
+          checksum=False
+          if regular(archive):
+              with archive.open("rb") as f:checksum=hashlib.file_digest(f,"sha256").hexdigest()=="8fdc6542defc98fefdebf0d2887e6f541f7e135c4012e9f7dd3875439ba0247e"
+          status=dict(app_exists=app.exists(),app_symlink=app.is_symlink(),retired_marker_valid=marker,archive_exists=archive.exists(),archive_regular=regular(archive),archive_checksum_ok=checksum,archive_bytes=archive.stat().st_size if regular(archive) else None)
+          print("SOURCE_ARCHIVE_PREFLIGHT",json.dumps(status),flush=True)
+          if app.exists() or app.is_symlink():raise SystemExit("SOURCE_APPLICATION_REAPPEARED")
+          if not marker:raise SystemExit("SOURCE_RETIREMENT_MARKER_MISSING_OR_INVALID")
+          if not regular(archive):raise SystemExit("SOURCE_ARCHIVE_MISSING_OR_NOT_REGULAR")
+          if not checksum:raise SystemExit("SOURCE_ARCHIVE_CHECKSUM_MISMATCH")
+          PY
+          echo SOURCE_PREFLIGHT_PASSED
+          ssh "${src[@]}" 'set -eu; cat "$HOME/delta-backup/shared-final.tar.gz"' > "$d/cold.tar.gz"
+          if ! printf '%s  %s\n' "$expected" "$d/cold.tar.gz" | sha256sum -c --status;then
+              echo ARCHIVE_TRANSFER_CHECKSUM_MISMATCH;exit 5
+          fi
           gzip -t "$d/cold.tar.gz"
+          echo SOURCE_ARCHIVE_TRANSFER_VERIFIED
           ssh "${dst[@]}" 'set -eu; umask 077; base="$HOME/delta-migration-ledgers/retired-source-cold-archive"; mkdir -p "$base"; test ! -L "$base"; tmp="$(mktemp "$base/.incoming.XXXXXX")"; trap "rm -f \"$tmp\"" EXIT; cat > "$tmp"; printf "%s  %s\n" 8fdc6542defc98fefdebf0d2887e6f541f7e135c4012e9f7dd3875439ba0247e "$tmp" | sha256sum -c --status; gzip -t "$tmp"; chmod 600 "$tmp"; mv -f "$tmp" "$base/shared-final.tar.gz"; echo COLD_ARCHIVE_PRESERVED_ON_DESTINATION' < "$d/cold.tar.gz"
           rm -f "$d/cold.tar.gz"
           # This is strictly the previously retired old VPS.
