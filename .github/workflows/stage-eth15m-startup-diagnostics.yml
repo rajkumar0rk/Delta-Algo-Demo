@@ -1,0 +1,72 @@
+name: Stage ETH paper startup diagnostics and restore normal admission
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/stage-eth15m-startup-diagnostics.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps-migration
+  cancel-in-progress: false
+jobs:
+  repair:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      HOST: ${{ secrets.TARGET_VPS_HOST }}
+      USERNAME: ${{ secrets.TARGET_VPS_USER }}
+      KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      KNOWN: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test and stage only while the new paper lanes are flat and inactive
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python -m pip install -r vps-btc-ema-st/requirements.txt pytest
+          (cd vps-btc-ema-st && python -m pytest -q tests/test_eth15m_exit_variants.py)
+          python -m py_compile vps-btc-ema-st/eth15m_exit_variants.py
+          umask 077
+          d="$(mktemp -d)";trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$KEY" > "$d/key"
+          printf '%s\n' "$KNOWN" > "$d/known"
+          cp vps-btc-ema-st/eth15m_exit_variants.py "$d/"
+          cat > "$d/stage.py" <<'PY'
+          import os,json,subprocess,sqlite3,tempfile
+          from pathlib import Path
+          h=Path.home();root=h/"delta-algo-demo";runtime=root/"shared/eth15m-exit-variants"
+          os.environ.setdefault("XDG_RUNTIME_DIR",f"/run/user/{os.getuid()}")
+          os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS","unix:path="+os.environ["XDG_RUNTIME_DIR"]+"/bus")
+          unit="delta-algo-demo-eth15m-exit-variants.service"
+          def ctl(*a):
+              p=subprocess.run(["systemctl","--user",*a],capture_output=True,text=True,timeout=45)
+              if p.returncode:raise RuntimeError("systemctl_"+a[0]+":"+a[-1])
+              return p.stdout.strip()
+          assert ctl("show",unit,"-p","ActiveState","--value") in ("inactive","failed")
+          ids=("ETH_futures_paper15m_3atr_2r","ETH_futures_paper15m_3atr_protect")
+          for id in ids:
+              p=root/"shared/state/demo"/id/"bot.sqlite3"
+              if p.exists():
+                  with sqlite3.connect(p.as_uri()+"?mode=ro",uri=True,timeout=3) as c:
+                      for key in ("paper_position","paper_exit_pending"):
+                          r=c.execute("SELECT value FROM kv WHERE key=?",(key,)).fetchone()
+                          assert not r or not json.loads(r[0]),"open_paper_state"
+          src=(Path(__file__).parent/"eth15m_exit_variants.py").read_bytes()
+          dest=runtime/"eth15m_exit_variants.py"
+          assert dest.is_file() and not dest.is_symlink()
+          compile(src,str(dest),"exec")
+          fd,tmp=tempfile.mkstemp(dir=runtime,prefix=".eth15m-")
+          with os.fdopen(fd,"wb") as f:f.write(src);f.flush();os.fsync(f.fileno())
+          os.chmod(tmp,0o600);os.replace(tmp,dest)
+          drop=Path(os.environ["XDG_RUNTIME_DIR"])/"systemd/user"/(unit+".d")/"zz-user-requested-bounded-paper-pilot.conf"
+          if drop.exists():
+              assert drop.read_text()=="[Service]\nNice=19\nCPUWeight=1\nCPUQuota=10%\nRestart=no\n"
+              drop.unlink()
+          ctl("daemon-reload")
+          assert ctl("show",unit,"-p","ActiveState","--value") in ("inactive","failed")
+          assert ctl("is-enabled","delta-eth15m-variant-admission.timer")=="enabled"
+          print("STARTUP_FIX_STAGED",json.dumps(dict(ids=ids,active=False,normal_guard_restored=True,admission_timer_enabled=True)),flush=True)
+          PY
+          opts=(-i "$d/key" -o "UserKnownHostsFile=$d/known" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15)
+          tar -cf - -C "$d" stage.py eth15m_exit_variants.py | ssh "${opts[@]}" "$USERNAME@$HOST" 'set -eu; umask 077; tmp="$(mktemp -d)"; trap "rm -rf \"$tmp\"" EXIT; tar -xf - -C "$tmp"; python3 "$tmp/stage.py"'
