@@ -115,41 +115,47 @@ jobs:
                       d=json.loads(db.execute("SELECT payload FROM state WHERE id=1").fetchone()[0])
                   if d.get("position") or d.get("pending"):return False
               return True
+          def patch_source(source):
+              anchor='if (last is None and time.monotonic()-started>10) or (last is not None and time.time_ns()-last>5*NS):raise BadBook("book_silence")'
+              patched=source
+              if "quiet_gap_recorded" not in source:
+                  start="started=time.monotonic();last=None"
+                  assert patched.count(start)==1,"unexpected_connection_initializer"
+                  patched=patched.replace(start,start+";quiet_gap_recorded=False")
+                  old_snapshot='if msg.get("action")=="snapshot" and book.seq is not None:gap("new_snapshot")'
+                  assert patched.count(old_snapshot)==1,"unexpected_snapshot_logic"
+                  patched=patched.replace(old_snapshot,old_snapshot.replace('book.seq is not None','book.seq is not None and not quiet_gap_recorded'))
+                  assert patched.count("last=t;delay=1.")==1,"unexpected_book_success_logic"
+                  patched=patched.replace("last=t;delay=1.","last=t;delay=1.;quiet_gap_recorded=False")
+                  # Derive indentation from the actual pinned source line, not
+                  # from this YAML heredoc, whose indentation is stripped.
+                  hits=[line for line in patched.splitlines() if line.strip()==anchor]
+                  assert len(hits)==1,"unexpected_silence_logic"
+                  line=hits[0];indent=line[:len(line)-len(line.lstrip())]
+                  assert indent and not indent.strip() and "\t" not in indent
+                  statements=[
+                      'if last is None and time.monotonic()-started>10:raise BadBook("book_silence")',
+                      'if last is not None and time.time_ns()-last>5*NS:',
+                      '    if not quiet_gap_recorded:',
+                      '        gap("book_silence");quiet_gap_recorded=True',
+                      '        print("XAUT_QUIET_BOOK_PAUSED",flush=True)',
+                      '    if time.time_ns()-last>15*NS:raise BadBook("book_silence_reconnect")',
+                  ]
+                  patched=patched.replace(line,"\n".join(indent+x for x in statements),1)
+              # Isolated module name avoids overwriting an older optimized book.
+              old_import="from oi_book import DeltaBook,BadBook"
+              alternative="from optimized_oi_book import DeltaBook,BadBook"
+              if old_import in patched:
+                  patched=patched.replace(old_import,"from oi_book import BadBook\nfrom migration_indexed_oi_book import IndexedBook, BadBook as IndexedBadBook\nclass DeltaBook(IndexedBook):\n    def update(self,message):\n        try:return super().update(message)\n        except IndexedBadBook as exc:raise BadBook(str(exc)) from exc",1)
+              elif alternative in patched:
+                  patched=patched.replace(alternative,"from migration_indexed_oi_book import IndexedBook as DeltaBook,BadBook",1)
+              compile(patched,"xaut_patched","exec")
+              assert "book_timestamp(msg,t,processed)" in patched and "book.update(msg)" in patched
+              assert "quiet_gap_recorded" in patched and "15*NS" in patched and "5*NS" in patched
+              assert "migration_indexed_oi_book" in patched
+              return patched
           source=runner.read_text()
-          anchor='if (last is None and time.monotonic()-started>10) or (last is not None and time.time_ns()-last>5*NS):raise BadBook("book_silence")'
-          patched=source
-          if "quiet_gap_recorded" not in source:
-              assert source.count(anchor)==1,"unexpected_silence_logic"
-              # Keep all engine gaps and 5s freshness checks. Silence is
-              # recorded immediately and engines cleared; the socket remains
-              # connected for a limited interval so a thin book can recover
-              # without an unnecessary handshake. No synthetic price/fill.
-              start="started=time.monotonic();last=None"
-              assert patched.count(start)==1
-              patched=patched.replace(start,start+";quiet_gap_recorded=False")
-              old_snapshot='if msg.get("action")=="snapshot" and book.seq is not None:gap("new_snapshot")'
-              assert patched.count(old_snapshot)==1
-              patched=patched.replace(old_snapshot,old_snapshot.replace('book.seq is not None','book.seq is not None and not quiet_gap_recorded'))
-              assert patched.count("last=t;delay=1.")==1
-              patched=patched.replace("last=t;delay=1.","last=t;delay=1.;quiet_gap_recorded=False")
-              replacement='''if last is None and time.monotonic()-started>10:raise BadBook("book_silence")
-                        if last is not None and time.time_ns()-last>5*NS:
-                            if not quiet_gap_recorded:
-                                gap("book_silence");quiet_gap_recorded=True
-                                print("XAUT_QUIET_BOOK_PAUSED",flush=True)
-                            if time.time_ns()-last>15*NS:raise BadBook("book_silence_reconnect")'''
-              patched=patched.replace(anchor,replacement)
-          # IndexedBook is parity-tested; retain legacy BadBook type used by
-          # the timestamp checker and preserve all CRC/sequence validation.
-          old_import="from oi_book import DeltaBook,BadBook"
-          alternative="from optimized_oi_book import DeltaBook,BadBook"
-          if old_import in patched:
-              patched=patched.replace(old_import,"from oi_book import BadBook\nfrom optimized_oi_book import IndexedBook, BadBook as IndexedBadBook\nclass DeltaBook(IndexedBook):\n    def update(self,message):\n        try:return super().update(message)\n        except IndexedBadBook as exc:raise BadBook(str(exc)) from exc",1)
-          elif alternative in patched:
-              patched=patched.replace(alternative,"from optimized_oi_book import IndexedBook as DeltaBook,BadBook",1)
-          compile(patched,str(runner),"exec")
-          assert "book_timestamp(msg,t,processed)" in patched and "book.update(msg)" in patched
-          assert "quiet_gap_recorded" in patched and "15*NS" in patched and "5*NS" in patched
+          patched=patch_source(source)
           if patched==source:
               report("XAUT_ALREADY_PATCHED",dict(verified=True))
               raise SystemExit(0)
@@ -157,7 +163,7 @@ jobs:
           # A uniquely named runner lives next to the pinned code, avoiding
           # copies of environments/state. The old runner stays intact.
           newrunner=cwd/"xaut_l2_runner_migration_quiet_recovery.py"
-          bookfile=cwd/"optimized_oi_book.py"
+          bookfile=cwd/"migration_indexed_oi_book.py"
           bookbytes=Path(__file__).with_name("optimized_oi_book.py").read_bytes()
           if bookfile.exists():
               assert bookfile.read_bytes()==bookbytes,"existing_optimized_book_version_conflict"
@@ -165,7 +171,8 @@ jobs:
           if newrunner.exists():assert newrunner.read_text()==patched,"existing_xaut_patch_conflict"
           else:atomic(newrunner,patched.encode(),0o600)
           # Isolated module import only; main() is not executed.
-          env=dict(os.environ,TRADING_ENABLED="false",MODE="demo",PYTHONPATH=str(cwd))
+          oldpp=next((v.split("=",1)[1] for v in Path("/proc/"+oldpid+"/environ").read_bytes().decode().split(chr(0)) if v.startswith("PYTHONPATH=")),"")
+          env=dict(os.environ,TRADING_ENABLED="false",MODE="demo",PYTHONPATH=":".join(x for x in (str(cwd),oldpp) if x))
           subprocess.run([args[0],"-B","-c","import xaut_l2_runner_migration_quiet_recovery"],cwd=cwd,env=env,capture_output=True,check=True,timeout=35)
           args[1]=str(newrunner)
           assert all(safe(a) for a in args)
@@ -216,6 +223,26 @@ jobs:
           report("XAUT_PILOT",dict(samples=samples,load_1m=round(os.getloadavg()[0],2),collector_active=True,writer_active=active(writer)))
           PY
           python3 -m py_compile "$d/repair.py"
+          # Test the exact transformation against the current repository and
+          # the known pinned release before connecting to the destination.
+          git fetch --no-tags --depth=1 origin 506c8fd98b8242ab281fa17b289d64423e424bcc
+          git show 506c8fd98b8242ab281fa17b289d64423e424bcc:vps-btc-ema-st/xaut_l2_runner.py > "$d/pinned.py"
+          python3 - "$d/repair.py" "$d/pinned.py" vps-btc-ema-st/xaut_l2_runner.py <<'PY'
+          import ast,sys,re
+          from pathlib import Path
+          module=ast.parse(Path(sys.argv[1]).read_text())
+          node=next(n for n in module.body if isinstance(n,ast.FunctionDef) and n.name=="patch_source")
+          ns={}
+          exec(compile(ast.Module(body=[node],type_ignores=[]),"patch_unit","exec"),ns)
+          for path in sys.argv[2:]:
+              source=Path(path).read_text()
+              out=ns["patch_source"](source)
+              compile(out,path,"exec")
+              assert ns["patch_source"](out)==out
+              tree=ast.parse(out)
+              assert any(isinstance(n,ast.Constant) and n.value=="book_silence_reconnect" for n in ast.walk(tree))
+              print("XAUT_PATCH_COMPILE_AND_IDEMPOTENCE_PASSED",Path(path).name)
+          PY
           receiver='import sys,tarfile,tempfile,subprocess,os;from pathlib import Path;os.umask(0o077);d=tempfile.TemporaryDirectory(prefix="delta-xaut-");p=Path(d.name);t=tarfile.open(fileobj=sys.stdin.buffer,mode="r|");seen=set();exec("for m in t:\n assert m.isfile() and m.name in {\"repair.py\",\"optimized_oi_book.py\"} and m.name not in seen and m.size < 1048576\n seen.add(m.name); (p/m.name).write_bytes(t.extractfile(m).read())");assert len(seen)==2;sys.exit(subprocess.call([sys.executable,str(p/"repair.py")]))'
           encoded="$(printf '%s' "$receiver" | base64 -w0)"
           tar -C "$d" -cf - repair.py optimized_oi_book.py | ssh -i "$d/key" -o "UserKnownHostsFile=$d/known" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 "$USERNAME@$HOST" "python3 -c 'import base64;exec(base64.b64decode(\"$encoded\"))'"
