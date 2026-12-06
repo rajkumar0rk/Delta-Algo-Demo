@@ -79,7 +79,13 @@ jobs:
                   p.chmod(0o644)
           ctl("daemon-reload")
           for name in units:
-              assert "/dev/null/DELTA_MIGRATION_SOURCE_FENCED" in ctl("show",name,"-p","Conditions","--value"),"source_fence_not_effective"
+              p=udir/(name+".d")/"zzzz-migration-source-fence.conf"
+              assert str(p) in ctl("show",name,"-p","DropInPaths","--value").split(),"source_fence_dropin_not_loaded:"+name
+              effective=ctl("cat",name)
+              fence="ConditionPathExists=/dev/null/DELTA_MIGRATION_SOURCE_FENCED"
+              assert fence in effective and not Path("/dev/null/DELTA_MIGRATION_SOURCE_FENCED").exists(),"source_fence_not_effective:"+name
+              tail=effective.rsplit(fence,1)[1]
+              assert not any(l.strip()=="ConditionPathExists=" for l in tail.splitlines()),"source_fence_reset:"+name
           stopped()
           print(json.dumps(dict(source_fenced=True,units=units,paused=paused)),flush=True)
           PY
