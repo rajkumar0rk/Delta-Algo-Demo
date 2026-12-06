@@ -1,0 +1,227 @@
+name: Verify and promote restored migration runtime without starting services
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/promote-inactive-migration.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps-migration
+  cancel-in-progress: false
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+      TARGET_VPS_HOST: ${{ secrets.TARGET_VPS_HOST }}
+      TARGET_VPS_USER: ${{ secrets.TARGET_VPS_USER }}
+      TARGET_VPS_SSH_KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      TARGET_VPS_KNOWN_HOSTS: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - name: Compare exact retained units and non-sensitive settings; prepare local configuration
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" > "$d/sk"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$d/sh"
+          printf '%s\n' "$TARGET_VPS_SSH_KEY" > "$d/tk"
+          printf '%s\n' "$TARGET_VPS_KNOWN_HOSTS" > "$d/th"
+          opts=(-o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15)
+          src=("${opts[@]}" -i "$d/sk" -o "UserKnownHostsFile=$d/sh" -p "${VPS_PORT:-22}" "$VPS_USER@$VPS_HOST")
+          dst=("${opts[@]}" -i "$d/tk" -o "UserKnownHostsFile=$d/th" "$TARGET_VPS_USER@$TARGET_VPS_HOST")
+          ssh "${src[@]}" 'sha256sum /etc/machine-id' > "$d/source-id"
+          ssh "${dst[@]}" 'sha256sum /etc/machine-id' > "$d/target-id"
+          ! cmp -s "$d/source-id" "$d/target-id"
+          cat > "$d/target.py" <<'PY'
+          import json,os,stat,subprocess,hashlib,shutil,sys,re
+          from pathlib import Path
+          os.umask(0o077)
+          h=Path.home();root=h/"delta-algo-demo";stage=h/"delta-migration-stage/149b55fde1ff1ddba8e8abfa2d41793e8c1e6aec";app=stage/"delta-algo-demo";cfg=h/"delta-migration-config";udir=h/".config/systemd/user"
+          os.environ.setdefault("XDG_RUNTIME_DIR",f"/run/user/{os.getuid()}")
+          os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS","unix:path="+os.environ["XDG_RUNTIME_DIR"]+"/bus")
+          def ctl(*a,check=True):
+              return subprocess.run(["systemctl","--user",*a],text=True,capture_output=True,check=check,timeout=20).stdout.strip()
+          def idle():
+              assert not ctl("list-units","--type=service","--state=running","--no-legend","delta-algo-demo*","delta-lead-lag-subaccount1-fill-audit*"),"destination_services_running"
+              assert subprocess.run(["systemctl","is-active","--quiet","btc-market-data.service"]).returncode==0
+          def sha(p):
+              with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          def secure(p):
+              assert p.is_file() and not p.is_symlink() and p.stat().st_uid==os.getuid() and stat.S_IMODE(p.stat().st_mode)==0o600
+          idle()
+          assert not root.exists() and not root.is_symlink()
+          assert json.loads((stage/"cold-state-restored.json").read_text())["databases_unchanged"]==76
+          inv=json.loads((stage/"source-inventory.json").read_text())
+          m=json.load(sys.stdin)
+          assert m["source_stopped"] and m["home"]==str(h)
+          assert sorted(m["units"])==sorted(inv["running_units"]) and len(m["units"])==13
+          assert m["writer"]=="delta-algo-demo-lead-lag-subaccount1.service"
+          assert not m["unknown_global_settings"],"unclassified_source_settings"
+          print("CUTOVER_SOURCE_FENCE_PREFLIGHT",json.dumps(dict(source_stopped=True,source_enabled_unit_count=m["enabled_count"],retained_units=len(m["units"]),source_settings=len(m["settings"]))),flush=True)
+          ledger=json.loads((h/"delta-migration-ledgers/c191c0be80af51578886c63b7493c22aede28c64/backup-manifest.json").read_text())
+          for e in ledger["ledgers"]:
+              p=app/"shared"/e["path"]
+              assert p.is_file() and not p.is_symlink() and sha(p)==e["sha256"]
+          def envmap(p):
+              out={}
+              for line in p.read_text().splitlines():
+                  line=line.strip()
+                  if not line or line.startswith("#"):continue
+                  if line.startswith("export "):line=line[7:]
+                  if "=" not in line:raise RuntimeError("invalid_env_syntax")
+                  k,v=line.split("=",1);k=k.strip();v=v.strip()
+                  assert re.fullmatch("[A-Za-z_][A-Za-z0-9_]*",k) and k not in out
+                  out[k]=v
+              return out
+          for n in (".env","multi_btc_a.env","multi_btc_b.env","ETH_futures_paper15m.env","ETH_options_1h.env"):secure(cfg/n)
+          local=envmap(cfg/".env")
+          assert local.get("MODE","demo").strip("'"+chr(34)).lower()=="demo"
+          assert local.get("DELTA_DEMO_API_KEY") and local.get("DELTA_DEMO_API_SECRET")
+          assert not any(k.startswith("DELTA_LIVE") for k in local)
+          assert m["settings"].get("MODE","demo")=="demo"
+          assert m["settings"].get("TRADING_ENABLED","false").lower() in ("false","0","no")
+          # Use destination-local credentials only. Restore explicitly typed nonsecret
+          # configuration values from source; never replace local credential values.
+          merged=dict(local);merged.update(m["settings"])
+          merged["MODE"]="demo"
+          assert merged.get("TRADING_ENABLED","false").lower() in ("false","0","no")
+          shared=app/"shared"; lane=shared/"lane-env"
+          assert shared.is_dir() and not shared.is_symlink() and lane.is_dir() and not lane.is_symlink()
+          for n in ("ETH_futures_paper15m.env","ETH_options_1h.env"):
+              secure(lane/n);assert sha(lane/n)==sha(cfg/n)
+              assert envmap(lane/n)["TRADING_ENABLED"]=="false"
+          env=shared/".env"
+          data="".join(k+"="+v+"\n" for k,v in merged.items())
+          assert not env.is_symlink()
+          if env.exists():assert env.read_text()==data,"existing_global_config_conflict"
+          else:
+              with env.open("x") as f:f.write(data)
+              env.chmod(0o600)
+          for n in ("multi_btc_a.env","multi_btc_b.env"):
+              p=lane/n
+              assert not p.is_symlink()
+              if p.exists():assert sha(p)==sha(cfg/n)
+              else:shutil.copyfile(cfg/n,p);p.chmod(0o600)
+              secure(p)
+          for rel in m["env_links"]:
+              dst=app/rel
+              assert dst.parent.resolve().is_relative_to(app.resolve())
+              assert dst.name==".env" and dst.parent.is_dir()
+              link=str(root/"shared/.env")
+              if dst.is_symlink():assert os.readlink(dst)==link
+              else:
+                  assert not dst.exists()
+                  dst.symlink_to(link)
+          # Only install the retained units, their templates and the exact
+          # effective drop-ins found on the stopped source; never enable them.
+          files=m["unit_files"]
+          stageunits=stage/".config/systemd/user"
+          udir.mkdir(parents=True,exist_ok=True)
+          for rel in files:
+              p=Path(rel);assert not p.is_absolute() and ".." not in p.parts
+              src=stageunits/p;dst=udir/p
+              assert src.exists() or src.is_symlink()
+              assert not dst.exists() and not dst.is_symlink(),"target_unit_conflict"
+              assert dst.parent.resolve().is_relative_to(udir.resolve())
+          installed=[];promoted=False
+          try:
+              app.rename(root);promoted=True
+              current=(root/"current").resolve()
+              assert current==root/"releases"/inv["current_release"] and current.is_dir()
+              for rel,digest in files.items():
+                  src=stageunits/rel
+                  assert src.is_file() and sha(src)==digest,"staged_unit_drift"
+                  dst=udir/rel;dst.parent.mkdir(parents=True,exist_ok=True)
+                  shutil.copyfile(src,dst);dst.chmod(0o644);installed.append(dst)
+              ctl("daemon-reload")
+              for name in m["units"]:
+                  assert ctl("show",name,"-p","LoadState","--value")=="loaded","unit_load_failure"
+                  work=ctl("show",name,"-p","WorkingDirectory","--value").lstrip("-")
+                  if work:assert Path(work).is_dir() and Path(work).resolve().is_relative_to(root.resolve()),"working_directory_missing"
+                  command=ctl("show",name,"-p","ExecStart","--value")
+                  paths=re.findall(r"path=([^ ;}]+)",command)
+                  assert paths and all(Path(p).exists() for p in paths),"executable_missing"
+                  assert ("--enable-demo-orders" in command)==(name==m["writer"]),"unexpected_writer_command"
+                  for e in re.findall(r"(/[^\s()]+\.env)",ctl("show",name,"-p","EnvironmentFiles","--value")):assert Path(e).is_file(),"environment_file_missing"
+              for s in inv["releases"]:
+                  v=root/"releases"/s/"vps-btc-ema-st/.venv/bin/python"
+                  if v.exists():
+                      p=subprocess.run([str(v),"-I","-c","import requests,dotenv; import sys; assert sys.prefix!=sys.base_prefix"],capture_output=True,timeout=20)
+                      assert p.returncode==0,"interpreter_import_failure"
+              assert (root/"shared/lead-lag-subaccount1/ownership.json").is_file(),"writer_ownership_missing"
+              assert len(json.loads((root/"shared/retired-strategies/retired.json").read_text())["ids"])==15
+              idle()
+              result=dict(promoted=True,installed_units=len(m["units"]),unit_files=len(files),databases=76,local_config_installed=True,source_stopped=True,source_fenced=False,enabled_services=0,target_services_started=False,collector_active=True)
+              (stage/"promotion-ready.json").write_text(json.dumps(result))
+              print("INACTIVE_PROMOTION_READY",json.dumps(result),flush=True)
+          except BaseException:
+              for p in reversed(installed):
+                  if p.exists():p.unlink()
+              ctl("daemon-reload",check=False)
+              if promoted and root.exists() and not app.exists():root.rename(app)
+              raise
+          PY
+          receiver="$(base64 -w0 "$d/target.py")"
+          ssh "${src[@]}" 'python3 -' <<'PY' | ssh "${dst[@]}" "python3 -c 'import base64;exec(base64.b64decode(\"$receiver\"))'"
+          import os,sys,json,re,subprocess,hashlib
+          from pathlib import Path
+          h=Path.home();root=h/"delta-algo-demo";udir=h/".config/systemd/user"
+          os.environ.setdefault("XDG_RUNTIME_DIR",f"/run/user/{os.getuid()}")
+          os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS","unix:path="+os.environ["XDG_RUNTIME_DIR"]+"/bus")
+          def ctl(*a):
+              return subprocess.run(["systemctl","--user",*a],text=True,capture_output=True,check=True,timeout=20).stdout.strip()
+          assert not ctl("list-units","--type=service","--state=running","--no-legend","delta-algo-demo*","delta-lead-lag-subaccount1-fill-audit*"),"source_services_running"
+          units=["delta-algo-demo-btc-grouped-l2.service","delta-algo-demo-btc-lead-lag.service","delta-algo-demo-dashboard.service","delta-algo-demo-eth-lead-lag.service","delta-algo-demo-lead-lag-subaccount1.service","delta-algo-demo-market-data.service","delta-algo-demo-paper-execution-ledger.service","delta-algo-demo-resilient-market-data.service","delta-algo-demo-runtime-observer.service","delta-algo-demo-shared-l2.service","delta-algo-demo-xaut-l2.service","delta-algo-demo@ETH_futures_paper15m.service","delta-algo-demo@ETH_options_1h.service"]
+          writer="delta-algo-demo-lead-lag-subaccount1.service"
+          files={};links=set()
+          global_env=root/"shared/.env"
+          assert global_env.is_file() and not global_env.is_symlink()
+          for name in units:
+              assert ctl("show",name,"-p","LoadState","--value")=="loaded"
+              command=ctl("show",name,"-p","ExecStart","--value")
+              assert ("--enable-demo-orders" in command)==(name==writer)
+              for f in (ctl("show",name,"-p","FragmentPath","--value"),*ctl("show",name,"-p","DropInPaths","--value").split()):
+                  p=Path(f);assert p.is_file() and p.is_relative_to(udir),"unexpected_unit_source"
+                  with p.open("rb") as b:files[str(p.relative_to(udir))]=hashlib.file_digest(b,"sha256").hexdigest()
+              wd=ctl("show",name,"-p","WorkingDirectory","--value").lstrip("-")
+              if wd:
+                  w=Path(wd).resolve();assert w.is_relative_to(root)
+                  p=w/".env"
+                  if p.exists():
+                      assert p.resolve()==global_env.resolve() or (p.is_file() and p.read_bytes()==global_env.read_bytes()),"nonstandard_private_env"
+                      links.add(str(p.relative_to(root)))
+          # Config fields are selected by name and strict type; API credentials,
+          # account identifiers, arbitrary strings and secrets are never exported.
+          nums=set("PORTFOLIO_BUDGET_USD MARGIN_PER_TRADE_USD LEVERAGE MAX_MARK_STALENESS_SECONDS POLL_SECONDS DASHBOARD_PORT OPTION_PREMIUM_BUDGET_USD OPTION_MIN_DTE_HOURS OPTION_MAX_DTE_DAYS OPTION_MAX_SPREAD_PCT OPTION_TAKER_FEE_RATE OPTION_PREMIUM_FEE_CAP_PCT PRELIQ_BTC_BUFFER_POINTS PRELIQ_BTC_REFERENCE_PRICE ETH_PRELIQ_BUFFER_USD PORTFOLIO_RISK_SHOCK_PCT DAILY_LOSS_LIMIT_USD MAX_TRADES_PER_DAY MIN_LIQUIDATION_BUFFER_PCT".split())
+          flags=set("TRADING_ENABLED FUTURES_PAPER_ENABLED PRELIQ_STOP_ENABLED PORTFOLIO_MARGIN_CONFIRMED ISOLATED_MARGIN_CONFIRMED HALT_AFTER_LIQUIDATION DEDICATED_SUBACCOUNT_CONFIRMED SHARED_ACCOUNT_1H_DEMO_ACK".split())
+          enums={"MODE":{"demo"},"MARGIN_MODE":{"portfolio","isolated"},"DASHBOARD_HOST":{"127.0.0.1","localhost","::1"},"ASSET":{"BTC","ETH"},"MARKET":{"futures","options"},"FUTURES_STRATEGY_PROFILE":{"legacy_15m","ema20_st_1h_100_50"},"OPTIONS_TIMEFRAME":{"15m","1h"}}
+          private={"DELTA_DEMO_API_KEY","DELTA_DEMO_API_SECRET","EXPECTED_DELTA_ACCOUNT_ID","MAIN_MANUAL_DELTA_ACCOUNT_ID","LIVE_TRADING_ACK"}
+          settings={};unknown=set()
+          for line in global_env.read_text().splitlines():
+              line=line.strip()
+              if not line or line.startswith("#"):continue
+              if line.startswith("export "):line=line[7:]
+              assert "=" in line
+              k,v=line.split("=",1);k=k.strip();v=v.strip().strip("'"+chr(34))
+              if k in private or k.startswith("DELTA_LIVE_"):continue
+              if k in nums:
+                  assert re.fullmatch(r"[-+]?[0-9]+(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?",v)
+              elif k in flags:assert v.lower() in ("true","false","1","0","yes","no")
+              elif k in enums:assert v in enums[k]
+              else:unknown.add(k if re.fullmatch("[A-Z_][A-Z0-9_]{0,80}",k) else "unclassified");continue
+              assert k not in settings
+              settings[k]=v
+          enabled=[l for l in ctl("list-unit-files","--no-legend","delta-algo-demo*","delta-lead-lag-subaccount1-fill-audit*").splitlines() if len(l.split())>1 and l.split()[1] in ("enabled","enabled-runtime")]
+          if unknown:
+              print("SOURCE_SETTINGS_REVIEW_REQUIRED "+json.dumps(sorted(unknown)),file=sys.stderr)
+          print(json.dumps(dict(source_stopped=True,home=str(h),units=units,writer=writer,unit_files=files,env_links=sorted(links),settings=settings,unknown_global_settings=sorted(unknown),enabled_count=len(enabled))),flush=True)
+          PY
