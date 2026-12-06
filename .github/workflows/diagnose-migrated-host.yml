@@ -65,4 +65,19 @@ jobs:
                   d=json.load(r)
               print("DASHBOARD",json.dumps(dict(available=True,lanes=[dict(id=x["id"],state=x.get("state")) for x in d["lanes"]])),flush=True)
           except Exception as e:print("DASHBOARD",json.dumps(dict(available=False,error=type(e).__name__)),flush=True)
+          # XAUT read-only evidence: exact gap categories, current journal
+          # freshness and queue pressure. Never print raw exchange payloads.
+          import sqlite3,collections,re
+          for id in ("XAUT-OI-EXPANSION-R6-FROZEN","XAUT-FLOW-REVERSAL-R19-FROZEN"):
+              p=h/"delta-algo-demo/shared/state/demo"/id/"version_c.sqlite3"
+              try:
+                  with sqlite3.connect("file:"+str(p)+"?mode=ro",uri=True,timeout=3) as db:
+                      row=db.execute("SELECT payload FROM heartbeat WHERE id=1").fetchone()
+                  x=json.loads(row[0])
+                  keys=("market_data_status","book_verified","gaps","max_local_queue_ms","max_exchange_book_age_ms","oi_age_s","sample_count","signal_ready")
+                  print("XAUT_HEARTBEAT",json.dumps(dict(id=id,heartbeat_age_s=round(time.time()-x["now"],2),last_book_age_s=round(time.time()-x["last_trade_at"],2) if x.get("last_trade_at") else None,**{k:x.get(k) for k in keys})),flush=True)
+              except Exception as e:print("XAUT_HEARTBEAT_ERROR",id,type(e).__name__,flush=True)
+          rc,logs=call("journalctl","--user","-u","delta-algo-demo-xaut-l2.service","--since","-15min","--no-pager","-o","cat","-n","500")
+          categories=("stale_local_queue","book_silence","stale_exchange","timestamp","sequence","checksum","receive_clock_reversed","WebSocketTimeoutException","WebSocketConnectionClosedException","403","429","database is locked","MemoryError","TimeoutError")
+          print("XAUT_GAP_COUNTS",json.dumps(dict(total=logs.count("XAUT_FEED_GAP"),categories={k:logs.count(k) for k in categories if k in logs})),flush=True)
           PY
