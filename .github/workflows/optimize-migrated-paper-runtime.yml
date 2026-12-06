@@ -1,0 +1,194 @@
+name: Optimize migrated paper runtime without changing strategy rules
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/optimize-migrated-paper-runtime.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps-migration
+  cancel-in-progress: false
+jobs:
+  optimize:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      HOST: ${{ secrets.TARGET_VPS_HOST }}
+      USERNAME: ${{ secrets.TARGET_VPS_USER }}
+      KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      KNOWN: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test exact book and position-presence fast paths
+        run: |
+          python -m pip install -r vps-btc-ema-st/requirements.txt
+          cd vps-btc-ema-st
+          MODE=demo TRADING_ENABLED=false DELTA_DEMO_API_KEY='' DELTA_DEMO_API_SECRET='' python -m pytest -q tests/test_optimized_oi_book.py tests/test_shared_l2_relay.py tests/test_lead_lag_cpu_fastpath.py
+      - name: Inspect pinned paper processes and apply compatible, reversible fast paths
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$KEY" > "$d/key"
+          printf '%s\n' "$KNOWN" > "$d/known"
+          cp vps-btc-ema-st/{lead_lag_cpu_fastpath,optimized_oi_book}.py "$d/"
+          cat > "$d/optimize.py" <<'PY'
+          import os,sys,json,subprocess,shutil,sqlite3,time,stat,urllib.request,re
+          from pathlib import Path
+          os.umask(0o077)
+          h=Path.home();root=h/"delta-algo-demo";stage=h/"delta-migration-stage/149b55fde1ff1ddba8e8abfa2d41793e8c1e6aec";udir=h/".config/systemd/user"
+          os.environ.setdefault("XDG_RUNTIME_DIR",f"/run/user/{os.getuid()}")
+          os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS","unix:path="+os.environ["XDG_RUNTIME_DIR"]+"/bus")
+          sys.path.insert(0,str(Path(__file__).parent))
+          from lead_lag_cpu_fastpath import patch_runner
+          def ctl(*a,check=True):
+              r=subprocess.run(["systemctl","--user",*a],capture_output=True,text=True,timeout=40)
+              if check and r.returncode:raise RuntimeError("systemctl_"+a[0]+":"+str(a[-1]))
+              return r.stdout.strip()
+          def report(tag,d):print(tag,json.dumps(d),flush=True)
+          def active(n):return ctl("show",n,"-p","ActiveState","--value")=="active"
+          def pid(n):return ctl("show",n,"-p","MainPID","--value")
+          def http(port,path="/health"):
+              with urllib.request.urlopen("http://127.0.0.1:"+str(port)+path,timeout=8) as r:return json.load(r)
+          def verify_collector():
+              assert subprocess.run(["systemctl","is-active","--quiet","btc-market-data.service"]).returncode==0,"collector_not_active"
+          assert json.loads((stage/"promotion-ready.json").read_text())["promoted"]
+          assert subprocess.check_output(["loginctl","show-user",str(os.getuid()),"-p","Linger","--value"],text=True).strip()=="yes"
+          writer="delta-algo-demo-lead-lag-subaccount1.service"
+          assert not active(writer) and pid(writer)=="0","writer_already_running_no_feed_restart"
+          verify_collector()
+          globalenv=root/"shared/.env"
+          assert re.search(r"^TRADING_ENABLED=false$",globalenv.read_text(),re.M)
+          def flat(db):
+              with sqlite3.connect(db.resolve().as_uri()+"?mode=ro",uri=True,timeout=5) as c:
+                  c.execute("PRAGMA query_only=ON")
+                  rows=c.execute("SELECT state FROM lanes").fetchall()
+                  return len(rows)==2 and all(json.loads(r[0]).get("position") is None for r in rows)
+          def all_paper_flat():
+              try:
+                  d=http(8765,"/api/dashboard")
+                  lanes=d["lanes"]
+                  return len(lanes)==16 and all(not any(l.get(k) for k in ("position","pending","exit_pending")) for l in lanes)
+              except Exception:return False
+          def safe(x):return bool(x) and not any(c.isspace() or c in "'\";\\%$" for c in x)
+          def wait_health(n,port,relay):
+              end=time.monotonic()+65
+              while time.monotonic()<end:
+                  try:
+                      assert not active(writer),"unexpected_writer_start"
+                      verify_collector()
+                      d=http(port)
+                      if relay:
+                          ok=d.get("connected") and all(v.get("book_verified") for v in d["symbols"].values())
+                      else:
+                          ok=d.get("paper_only") is True and d.get("trading_enabled") is False and d["connected"].get("delta") and d["connected"].get("binance_book") and d["loop_age_s"]<=2
+                      if active(n) and ok:return True
+                  except (OSError,ValueError,KeyError,TypeError):pass
+                  time.sleep(3)
+              return False
+          def sample(label):
+              def ticks():return [int(x) for x in Path("/proc/stat").read_text().splitlines()[0].split()[1:9]]
+              names=["delta-algo-demo-btc-lead-lag.service","delta-algo-demo-eth-lead-lag.service","delta-algo-demo-shared-l2.service"]
+              def cpus():
+                  d={}
+                  for n in names:
+                      v=ctl("show",n,"-p","CPUUsageNSec","--value")
+                      d[n]=int(v) if v.isdigit() else 0
+                  return d
+              before=cpus();a=ticks();t=time.monotonic();time.sleep(8);b=ticks();elapsed=time.monotonic()-t;after=cpus()
+              d=[y-x for x,y in zip(a,b)];total=max(1,sum(d))
+              mem=int(next(l.split()[1] for l in Path("/proc/meminfo").read_text().splitlines() if l.startswith("MemAvailable:")))/1024
+              result=dict(phase=label,load=round(os.getloadavg()[0],2),steal_pct=round(100*d[7]/total,2),idle_pct=round(100*d[3]/total,2),available_mib=round(mem,1),services={n:round(max(0,after[n]-before[n])/1e9/elapsed*100,2) for n in names},collector_active=True)
+              report("CPU_SAMPLE",result);return result
+          before=sample("before")
+          results=[]
+          for unit,port,relay in (("delta-algo-demo-btc-lead-lag.service",8774,False),("delta-algo-demo-eth-lead-lag.service",8775,False),("delta-algo-demo-shared-l2.service",8776,True)):
+              if not active(unit):
+                  results.append(dict(unit=unit,result="inactive_not_modified"));continue
+              oldpid=pid(unit)
+              args=Path("/proc/"+oldpid+"/cmdline").read_bytes().decode().rstrip(chr(0)).split(chr(0))
+              assert len(args)>=2 and all(safe(a) for a in args),"unexpected_service_command"
+              runner=Path(args[1]).resolve();old=runner.parent
+              assert old.is_relative_to(root) and runner.is_file()
+              assert Path(ctl("show",unit,"-p","WorkingDirectory","--value")).resolve()==old
+              source=runner.read_text()
+              try:
+                  if relay:
+                      assert runner.name=="shared_l2_relay.py"
+                      patched=source
+                      if "from oi_book import DeltaBook,BadBook" in patched:
+                          patched=patched.replace("from oi_book import DeltaBook,BadBook","from oi_book import BadBook\nfrom optimized_oi_book import IndexedBook, BadBook as IndexedBadBook\nclass DeltaBook(IndexedBook):\n    def update(self,message):\n        try:return super().update(message)\n        except IndexedBadBook as exc:raise BadBook(str(exc)) from exc",1)
+                      if "class DeltaBook(IndexedBook)" not in patched:
+                          results.append(dict(unit=unit,result="unknown_book_implementation"));continue
+                      # Preserve every message, CRC check, gap check, timeout and
+                      # queue policy; avoid a task allocation per timed receive/send.
+                      patched=patched.replace("try:event=await asyncio.wait_for(ws.receive(),1)","try:\n                            async with asyncio.timeout(1):event=await ws.receive()")
+                      patched=patched.replace("                await asyncio.wait_for(ws.send_json(msg),1)","                async with asyncio.timeout(1):await ws.send_json(msg)")
+                      is_flat=all_paper_flat
+                  else:
+                      assert runner.name in ("lead_lag_service.py","eth_lead_lag_service.py","lead_lag_continuity_service.py","eth_lead_lag_continuity_service.py")
+                      patched=patch_runner(source)
+                      state=Path(args[args.index("--state-dir")+1]);db=state/"lead_lag.sqlite3"
+                      assert db.resolve().is_relative_to(root.resolve())
+                      is_flat=lambda:flat(db)
+                  compile(patched,str(runner),"exec")
+              except (ValueError,SyntaxError,AssertionError) as exc:
+                  results.append(dict(unit=unit,result="pinned_source_incompatible",category=type(exc).__name__));continue
+              if patched==source:
+                  results.append(dict(unit=unit,result="already_optimized"));continue
+              if not is_flat():
+                  results.append(dict(unit=unit,result="deferred_nonflat_paper_journal"));continue
+              dest=root/"shared/migration-cpu-fastpath"/sys.argv[1]/unit
+              dest.mkdir(parents=True,mode=0o700,exist_ok=True)
+              assert dest.resolve().is_relative_to(root.resolve()) and not dest.is_symlink()
+              for p in old.iterdir():
+                  q=dest/p.name
+                  if p.is_file() and p.suffix in (".py",".js",".css",".html") and not q.exists():shutil.copy2(p,q)
+                  elif p.is_dir() and p.name!="__pycache__" and not q.exists():q.symlink_to(p.resolve(),target_is_directory=True)
+              for name in ("optimized_oi_book.py","lead_lag_cpu_fastpath.py"):
+                  shutil.copy2(Path(__file__).parent/name,dest/name)
+              new=dest/runner.name;new.write_text(patched)
+              oldpp=next((l.split("=",1)[1] for l in Path("/proc/"+oldpid+"/environ").read_bytes().decode().split(chr(0)) if l.startswith("PYTHONPATH=")),"")
+              pp=":".join(x for x in (str(dest),str(old),oldpp) if x)
+              args[1]=str(new)
+              assert all(safe(x) for x in args) and safe(pp)
+              p=subprocess.run([args[0],"-c","import "+new.stem],cwd=dest,env=dict(os.environ,PYTHONPATH=pp,TRADING_ENABLED="false"),capture_output=True,timeout=25)
+              if p.returncode:
+                  results.append(dict(unit=unit,result="import_check_failed"));continue
+              drop=udir/(unit+".d")/"zzzzzzzzzzzzzzzzzzzz-migration-cpu.conf"
+              drop.parent.mkdir(parents=True,exist_ok=True);assert not drop.is_symlink()
+              prior=drop.read_text() if drop.exists() else None
+              if not is_flat() or active(writer):
+                  results.append(dict(unit=unit,result="exposure_changed"));continue
+              ctl("stop",unit)
+              try:
+                  if not is_flat() or active(writer):
+                      ctl("start",unit);results.append(dict(unit=unit,result="exposure_changed_before_restart"));continue
+                  drop.write_text("[Service]\nWorkingDirectory="+str(dest)+"\nEnvironment=PYTHONPATH="+pp+"\nExecStart=\nExecStart="+" ".join(args)+"\n");drop.chmod(0o644)
+                  ctl("daemon-reload")
+                  assert str(new) in ctl("show",unit,"-p","ExecStart","--value"),"override_not_effective"
+                  ctl("start",unit)
+                  if not wait_health(unit,port,relay):raise RuntimeError("optimized_health_unverified")
+                  results.append(dict(unit=unit,result="optimized_and_healthy",strategy_rules_unchanged=True))
+              except Exception as exc:
+                  # Keep old code and journal; never touch the order writer.
+                  if active(writer):raise
+                  ctl("stop",unit,check=False)
+                  if prior is None:drop.unlink(missing_ok=True)
+                  else:drop.write_text(prior)
+                  ctl("daemon-reload");ctl("start",unit)
+                  results.append(dict(unit=unit,result="rolled_back",category=type(exc).__name__))
+              report("OPTIMIZATION_PROGRESS",results[-1])
+          verify_collector();assert not active(writer)
+          after=sample("after")
+          report("CPU_OPTIMIZATION_RESULT",dict(results=results,before=before,after=after,writer_started=False,collector_active=True,source_backup_untouched=True,activation_safe=after["load"]<4 and after["steal_pct"]<20 and after["available_mib"]>=128))
+          PY
+          receiver='import sys,tarfile,tempfile,subprocess,os; from pathlib import Path; os.umask(0o077); d=tempfile.TemporaryDirectory(prefix="delta-cpu-"); p=Path(d.name); t=tarfile.open(fileobj=sys.stdin.buffer,mode="r|"); expected={"optimize.py","lead_lag_cpu_fastpath.py","optimized_oi_book.py"}; seen=set(); exec("for m in t:\n assert m.isfile() and m.name in expected and m.name not in seen and m.size < 1048576\n seen.add(m.name); (p/m.name).write_bytes(t.extractfile(m).read())"); assert seen==expected; sys.exit(subprocess.call([sys.executable,str(p/"optimize.py"),sys.argv[1]]))'
+          encoded="$(printf '%s' "$receiver" | base64 -w0)"
+          tar -C "$d" -cf - optimize.py lead_lag_cpu_fastpath.py optimized_oi_book.py | ssh -i "$d/key" -o "UserKnownHostsFile=$d/known" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 "$USERNAME@$HOST" "python3 -c 'import base64;exec(base64.b64decode(\"$encoded\"))' '$GITHUB_SHA'"
