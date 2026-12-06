@@ -229,9 +229,10 @@ jobs:
           started=[]
           for name in order:
               if not active(name):
+                  resources()
                   ctl("start",name);started.append(name)
-              wait_for(lambda:active(name),"service_not_active:"+name,20)
-              time.sleep(5)
+                  wait_for(lambda:active(name),"service_not_active:"+name,20)
+                  time.sleep(5)
               assert active(name),"service_exited:"+name
               assert not active(writer),"writer_started_indirectly"
               assert not (active_units()-units),"unexpected_active_units"
@@ -254,7 +255,21 @@ jobs:
               except Exception:pass
               raise
           resources()
-          report("PAPER_RUNTIME_READY",dict(active_services=len(order),active_paper_strategies=6,paused_strategies=8,writer_started=False))
+          paper_result=dict(active_services=len(order),active_paper_strategies=6,paused_strategies=8,writer_started=False)
+          (stage/"paper-runtime-ready.json").write_text(json.dumps(paper_result))
+          report("PAPER_RUNTIME_READY",paper_result)
+          # E2.1.Micro exposes two vCPUs but only a fractional guaranteed
+          # entitlement. Do not arm the order writer on an overloaded host.
+          def ticks():return [int(x) for x in Path("/proc/stat").read_text().splitlines()[0].split()[1:9]]
+          samples=[]
+          for _ in range(3):
+              a=ticks();time.sleep(10);b=ticks();d=[y-x for x,y in zip(a,b)];total=max(1,sum(d))
+              samples.append(dict(steal_pct=round(100*d[7]/total,2),idle_pct=round(100*d[3]/total,2),load_1m=round(os.getloadavg()[0],2)))
+          report("WRITER_CPU_CAPACITY",samples)
+          if any(x["steal_pct"]>=20 or x["idle_pct"]<15 or x["load_1m"]>=4 for x in samples):
+              report("DEMO_WRITER_HELD",dict(reason="insufficient_sustained_host_cpu_capacity",paper_services_running=len(order),real_money=False))
+              raise RuntimeError("insufficient_sustained_host_cpu_capacity")
+          assert paper_ready(),"paper_readiness_changed_before_demo_activation"
           # Reconcile all three locally provisioned Demo accounts immediately
           # before enabling the already approved dedicated Demo writer.
           venv=root/"current/vps-btc-ema-st/.venv/bin/python"
