@@ -31,7 +31,7 @@ def exit_decision(p,mark,tick,profile):
     if profile==FIXED and d*(mark-p["target"])>=0:return "take_profit"
     if profile==PROTECT:
         if not p["protected"] and d*(mark-p["target"])>=0:
-            p["protected"]=True
+            p["protected"]=True;p["trail_active"]=True
             floor=quantize_stop(p["entry"]+d*1.75*p["risk"],tick,"sell" if d==1 else "buy")
             if d*(floor-p["stop"])>0:p["stop"]=floor
         if p["protected"]:
@@ -70,7 +70,7 @@ class Lane:
         # displayed executable size is insufficient. Retry with a fresh quote.
         size=q["bid_size"] if d==1 else q["ask_size"]
         if size<p["contracts"]:
-            p["pending_exit"]=reason;self.db.set("paper_position",p);return
+            p["pending_exit"]=reason;self.db.set("paper_position",p);self.db.set("paper_exit_pending",True);return
         held=(now-p["entry_time"])/60
         eligible=reason!="liquidation_proxy" and held<=30
         fee=0. if eligible or reason=="liquidation_proxy" else p["qty"]*fill*FEE
@@ -81,7 +81,7 @@ class Lane:
         total=p["entry_fee_gst_usd"]+fee+penalty
         trade=dict(symbol="ETHUSD",asset="ETH",market="futures_paper",strategy_profile=self.profile,side=p["side"],contracts=p["contracts"],qty=p["qty"],entry_price=p["entry"],exit_price=fill,entry_time_utc=utc(p["entry_time"]),closed_at_utc=utc(now),gross_pnl_usd=gross,net_pnl_usd=net,commissions_usd=total/1.18,gst_usd=total*.18/1.18,assumed_scalper_offer=eligible,reason=reason,margin_usd=p["margin_usd"],liq_proxy=p["liq_proxy"],preliq_stop=p["preliq_stop"],underlying_exit_mark=mark,execution_quote=dict(q),trigger_stop=p["stop"],target=p["target"],protected=p["protected"],trail_active_at_exit=p["protected"],signal_bar_ts=p["signal_bar_ts"],market_data_source="india_production_public",funding_included=False)
         self.db.paper_transition(new,None,dict(kind="futures_paper_exit",reason=reason,net_pnl_usd=net,mark=mark,fill=fill),trade=trade,stats=stats(self.db.paper_trades()+[trade]))
-        self.wallet=new;self.p=None
+        self.wallet=new;self.p=None;self.db.set("paper_exit_pending",False)
     def observe(self,last,mark,q,now):
         if self.p is None:return
         if q["timestamp"]<self.p["entry_time"]:return
@@ -177,7 +177,9 @@ def main():
                 if not 0<=now-q["timestamp"]<=4 or not 0<=now-q["book_timestamp"]<=7:latest=None
                 elif frame and frame[0]==closed:
                     for lane in lanes:lane.on_bar(*frame,last,mark,q,now)
-            for lane in lanes:lane.heartbeat(latest,time.time(),None if latest else "PAPER_QUOTE_UNAVAILABLE")
+            for lane in lanes:
+                reason="PAPER_QUOTE_UNAVAILABLE" if not latest else "PAPER_EXIT_DEPTH_INSUFFICIENT" if lane.p and lane.p.get("pending_exit") else "CANDLE_NOT_CURRENT" if lane.bar is None or lane.bar<closed else None
+                lane.heartbeat(latest,time.time(),reason)
             # No per-lane poll or websocket. Stops evaluated on each distinct
             # queued fresh mark; heartbeats are coalesced every 3 seconds.
             wake.wait(1);wake.clear()
