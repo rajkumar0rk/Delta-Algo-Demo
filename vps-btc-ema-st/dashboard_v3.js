@@ -46,7 +46,7 @@ function v3Theme(mode){
 }
 function v3AlertBanner(){
  const dst=v3Get("v3-overview-alert");dst.replaceChildren();
- const flagged=model.lanes.filter(s=>s.state!=="healthy");
+ const flagged=model.lanes.filter(s=>s.state!=="healthy"&&!(s.state==="paused"&&!s.position&&!s.pending&&!s.exit_pending&&!s.halted));
  const msg=v3Tag(dst,"div",null,"v3-inline-alert"+(flagged.length?"":" ok"));
  const summary=v3Tag(msg,"div");
  v3Tag(summary,"strong",flagged.length?flagged.length+" strategy alert(s) require review":"All strategy bots reporting healthy");
