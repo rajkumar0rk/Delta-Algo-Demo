@@ -1,0 +1,70 @@
+name: Diagnose subaccount completed trade history
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/diagnose-subaccount-fill-history.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps-migration
+  cancel-in-progress: false
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      HOST: ${{ secrets.TARGET_VPS_HOST }}
+      USERNAME: ${{ secrets.TARGET_VPS_USER }}
+      KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      KNOWN: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - name: Inspect audit timer and trade history
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$KEY" > "$d/key"
+          printf '%s\n' "$KNOWN" > "$d/known"
+          ssh -i "$d/key" -o "UserKnownHostsFile=$d/known" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 "$USERNAME@$HOST" 'python3 -' <<'PY'
+          import os,time,json,subprocess,re,urllib.request,urllib.error,sqlite3
+          from pathlib import Path
+          from collections import Counter
+          root=Path.home()/"delta-algo-demo"
+          state=root/"shared/lead-lag-subaccount1"
+          os.environ.setdefault("XDG_RUNTIME_DIR",f"/run/user/{os.getuid()}")
+          os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS","unix:path="+os.environ["XDG_RUNTIME_DIR"]+"/bus")
+          def out(tag,**v):print(tag,json.dumps(v),flush=True)
+          def run(*a):return subprocess.run(a,capture_output=True,text=True,timeout=30).stdout
+          def read(p):
+              try:return json.loads(p.read_text())
+              except (OSError,ValueError):return {}
+          audit="delta-lead-lag-subaccount1-fill-audit.service"
+          for unit in (audit,audit.replace(".service",".timer"),"delta-algo-demo-dashboard.service","delta-algo-demo-lead-lag-subaccount1.service"):
+              props=run("systemctl","--user","show",unit,"-p","LoadState","-p","ActiveState","-p","SubState","-p","Result","-p","ExecMainStatus","-p","MainPID","-p","UnitFileState","-p","LastTriggerUSec","-p","NextElapseUSecMonotonic","-p","WorkingDirectory")
+              d=dict(x.split("=",1) for x in props.splitlines() if "=" in x)
+              wd=Path(d.pop("WorkingDirectory","") or "/nonexistent")
+              out("AUDIT_UNIT",unit=unit,**d,working_dir_exists=wd.is_dir(),audit_module_exists=(wd/"lead_lag_fill_audit.py").is_file())
+          a=read(state/"fill-audit.json")
+          out("AUDIT_SNAPSHOT",exists=bool(a),age_s=round(time.time()-a.get("checked_at",0),1) if a else None,identity_verified=a.get("identity_verified"),schema=a.get("schema"),lanes={k:{x:v.get(x) for x in ("status","error_type","error_code","coverage_complete","closed_trades","fill_count","unverified_orders","missing_fill_orders","unattributed_fill_count")} for k,v in a.get("lanes",{}).items()})
+          h=read(state/"health.json")
+          out("WRITER_HEALTH",age_s=round(time.time()-h.get("at",0),1) if h else None,lanes={k:v.get("status") for k,v in h.get("lanes",{}).items()})
+          logs=run("journalctl","--user","-u",audit,"--since","-24h","--no-pager","-n","180","-o","cat")
+          out("AUDIT_LOG_CATEGORIES",failures=Counter(re.findall(r"LEAD_LAG_FILL_AUDIT_FAILED ([A-Za-z_]+)",logs)),exceptions=Counter(re.findall(r'"error_type": "([A-Za-z_]+)"',logs)),error_codes=Counter(re.findall(r'"error_code": "([a-z_]+)"',logs)),checked=logs.count('"status": "checked"'),unavailable=logs.count('"status": "unavailable"'),timeout=logs.lower().count("timed out"),missing_path=logs.count("No such file or directory"))
+          for asset in ("BTC","ETH"):
+              p=state/(asset+".sqlite3")
+              if p.exists():
+                  with sqlite3.connect(p.resolve().as_uri()+"?mode=ro",uri=True,timeout=3) as db:
+                      counts=db.execute("SELECT status,count(*) FROM intents GROUP BY status").fetchall()
+                      out("JOURNAL_COUNTS",asset=asset,counts=counts)
+              for ep in ("v3/trades?kind=round_trips&","v3/performance?"):
+                  try:
+                      with urllib.request.urlopen("http://127.0.0.1:8765/api/dashboard/"+ep+"lane="+asset+"-LEAD-LAG-L1-SUB1",timeout=15) as response:
+                          x=json.load(response);out("HISTORY_ENDPOINT",asset=asset,endpoint=ep,status=response.status,total=x.get("total"))
+                  except urllib.error.HTTPError as e:
+                      out("HISTORY_ENDPOINT",asset=asset,endpoint=ep,status=e.code)
+                  except Exception as e:out("HISTORY_ENDPOINT",asset=asset,endpoint=ep,error_type=type(e).__name__)
+          out("DIAG_COMPLETE",read_only=True,service_changes=False)
+          PY
