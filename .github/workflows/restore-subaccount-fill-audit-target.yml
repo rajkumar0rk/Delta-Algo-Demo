@@ -1,0 +1,104 @@
+name: Restore read-only subaccount fill audit on migrated VPS
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/restore-subaccount-fill-audit-target.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps-migration
+  cancel-in-progress: false
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      HOST: ${{ secrets.TARGET_VPS_HOST }}
+      USERNAME: ${{ secrets.TARGET_VPS_USER }}
+      KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      KNOWN: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - name: Restore missing read-only auditor and verify both histories
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$KEY" > "$d/key"
+          printf '%s\n' "$KNOWN" > "$d/known"
+          ssh -i "$d/key" -o "UserKnownHostsFile=$d/known" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 "$USERNAME@$HOST" 'python3 -' <<'PY'
+          import os,time,json,subprocess,fcntl,urllib.request,urllib.error,re
+          from pathlib import Path
+          root=Path.home()/"delta-algo-demo";state=root/"shared/lead-lag-subaccount1"
+          os.umask(0o077)
+          os.environ.setdefault("XDG_RUNTIME_DIR",f"/run/user/{os.getuid()}")
+          os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS","unix:path="+os.environ["XDG_RUNTIME_DIR"]+"/bus")
+          lock=open(root/"shared/.subaccount1_dashboard_deploy.lock","a");fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+          def out(tag,**v):print(tag,json.dumps(v),flush=True)
+          def ctl(*args,check=True,timeout=30):
+              p=subprocess.run(["systemctl","--user",*args],capture_output=True,text=True,timeout=timeout)
+              if check and p.returncode:raise RuntimeError("systemctl_"+args[0])
+              return p.stdout.strip()
+          def pids():
+              return {n:ctl("show",n,"-p","MainPID","--value") for n in (l.split()[0] for l in ctl("list-units","--type=service","--state=running","--no-legend","--plain","delta-algo-demo*").splitlines())}
+          def read(p):
+              try:return json.loads(p.read_text())
+              except (OSError,ValueError):return {}
+          writer="delta-algo-demo-lead-lag-subaccount1.service";dash="delta-algo-demo-dashboard.service"
+          service="delta-lead-lag-subaccount1-fill-audit.service";timer=service.replace(".service",".timer")
+          before=pids()
+          assert writer in before and dash in before
+          assert ctl("show",writer,"-p","ActiveState","--value")=="active"
+          # Restore only the confirmed missing audit units, never overwrite
+          # an unrelated or already installed auditor.
+          states={n:ctl("show",n,"-p","LoadState","--value") for n in (service,timer)}
+          assert all(x=="not-found" for x in states.values()),"audit_units_no_longer_missing"
+          src=Path(ctl("show",writer,"-p","WorkingDirectory","--value")).resolve()
+          py=root/"current/vps-btc-ema-st/.venv/bin/python"
+          assert src.is_relative_to(root.resolve()) and (src/"lead_lag_fill_audit.py").is_file() and py.is_file()
+          for p in (src,py,root):assert not any(c.isspace() or c in '"%$;' for c in str(p))
+          # Import and verify GET-only enforcement locally without API calls.
+          subprocess.run([str(py),"-c","from lead_lag_fill_audit import AuditSession; s=AuditSession();\ntry:s.request('POST','https://invalid.invalid')\nexcept RuntimeError as e:assert str(e)=='audit_get_only'\nelse:raise AssertionError('audit must be GET-only')"],cwd=src,check=True,timeout=30)
+          units=Path.home()/".config/systemd/user";units.mkdir(mode=0o700,parents=True,exist_ok=True)
+          svc=["[Unit]","Description=Read-only Delta Demo Lead-Lag fill audit","[Service]","Type=oneshot","WorkingDirectory="+str(src),"ExecStart="+str(py)+" "+str(src/"lead_lag_fill_audit.py")+" --root "+str(root),"UMask=0077","TimeoutStartSec=180","NoNewPrivileges=true","Nice=10"]
+          tim=["[Unit]","Description=Refresh independent Demo fill evidence","[Timer]","OnBootSec=1min","OnUnitInactiveSec=60s","AccuracySec=5s","Unit="+service,"[Install]","WantedBy=timers.target"]
+          for name,lines in ((service,svc),(timer,tim)):
+              dest=units/name
+              assert not dest.exists() and not dest.is_symlink(),"unexpected_existing_audit_unit"
+              tmp=dest.with_suffix(".tmp");tmp.write_text("\n".join(lines)+"\n");tmp.replace(dest)
+          ctl("daemon-reload")
+          assert all(ctl("show",n,"-p","LoadState","--value")=="loaded" for n in (service,timer))
+          start=time.time()
+          ctl("enable","--now",timer)
+          ctl("start","--no-block",service)
+          out("AUDIT_RESTORED",timer_active=ctl("is-active",timer)=="active",timer_enabled=ctl("is-enabled",timer)=="enabled",get_only=True,writer_restarted=False)
+          deadline=time.monotonic()+365
+          verified=False
+          def inspect():
+              a=read(state/"fill-audit.json")
+              lanes={k:{x:v.get(x) for x in ("status","error_type","error_code","coverage_complete","closed_trades","fill_count","unverified_orders","missing_fill_orders","unattributed_fill_count")} for k,v in a.get("lanes",{}).items()}
+              fresh=a.get("checked_at",0)>=start and 0<=time.time()-a.get("checked_at",0)<=180 and a.get("identity_verified") is True
+              return a,lanes,fresh
+          def http(asset,ep):
+              try:
+                  with urllib.request.urlopen("http://127.0.0.1:8765/api/dashboard/"+ep+"lane="+asset+"-LEAD-LAG-L1-SUB1",timeout=12) as r:
+                      x=json.load(r);return dict(status=r.status,total=x.get("total"),attribution=x.get("attribution"))
+              except urllib.error.HTTPError as e:return dict(status=e.code)
+              except Exception as e:return dict(error_type=type(e).__name__)
+          while time.monotonic()<deadline:
+              a,lanes,fresh=inspect()
+              current=ctl("show",service,"-p","ActiveState","--value")
+              out("AUDIT_REFRESH",fresh=fresh,service_state=current,age_s=round(time.time()-a.get("checked_at",0),1) if a else None,lanes=lanes)
+              if fresh and set(lanes)=={"BTC","ETH"} and all(x["status"]=="checked" and x["coverage_complete"] is True for x in lanes.values()):
+                  checks={asset:{kind:http(asset,ep) for kind,ep in (("trades","v3/trades?kind=round_trips&"),("performance","v3/performance?"))} for asset in ("BTC","ETH")}
+                  out("AUDIT_HISTORY_ENDPOINTS",checks=checks)
+                  if all(x["status"]==200 and x["attribution"]=="verified_strategy_order_ids" for v in checks.values() for x in v.values() if "status" in x) and all(x.get("status")==200 for v in checks.values() for x in v.values()):
+                      verified=True;break
+              time.sleep(10)
+          after=pids();unchanged=all(after.get(n)==p for n,p in before.items())
+          out("AUDIT_REPAIR_RESULT",history_verified=verified,timer_active=ctl("is-active",timer)=="active",timer_enabled=ctl("is-enabled",timer)=="enabled",all_existing_service_pids_unchanged=unchanged)
+          assert unchanged,"existing_service_pid_changed"
+          assert verified,"auditor_restored_but_current_exchange_history_unverified"
+          PY
