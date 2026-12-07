@@ -1,0 +1,154 @@
+name: Reset Subaccount 1 reporting epoch
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/reset-subaccount1-reporting.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps-migration
+  cancel-in-progress: false
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      HOST: ${{ secrets.TARGET_VPS_HOST }}
+      USERNAME: ${{ secrets.TARGET_VPS_USER }}
+      KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      KNOWN: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify reporting filter and historical preservation
+        run: |
+          PYTHONPATH=deploy python - <<'PY'
+          from subaccount_reporting_epoch import project,stamp
+          before="2026-12-06T00:00:00+00:00";after="2026-12-07T00:00:00+00:00"
+          a=dict(status="checked",coverage_complete=True,position_contracts=5,round_trips=[dict(closed_at_utc=before,net_pnl_usd=-4,commissions_usd=1,gst_usd=.18),dict(closed_at_utc=after,net_pnl_usd=7,commissions_usd=2,gst_usd=.36)],fills=[dict(created_at=before,attribution="OPEN_LONG"),dict(created_at=after,attribution="CLOSE_LONG")],orders=[dict(at=before),dict(at=after)])
+          r=dict(lanes=[dict(audit=a)])
+          z=project(r,dict(schema=1,start_epoch=stamp(after)))
+          x=z["lanes"][0]["audit"]
+          assert x["closed_trades"]==1 and x["net_before_funding_usd"]==7 and x["fill_count"]==1 and x["order_intents"]==1 and x["position_contracts"]==5
+          assert len(a["round_trips"])==2
+          z=project(r,dict(schema=1,start_epoch=stamp(after)+1))["lanes"][0]["audit"]
+          assert z["closed_trades"]==0 and z["net_before_funding_usd"]==0 and z["commissions_usd"]==0 and z["fill_count"]==0
+          print("REPORTING_EPOCH_TEST_PASSED")
+          PY
+      - name: Stage dashboard-only reset and verify all Subaccount 1 views
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$KEY" > "$d/key"
+          printf '%s\n' "$KNOWN" > "$d/known"
+          opts=(-i "$d/key" -o "UserKnownHostsFile=$d/known" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15)
+          ssh "${opts[@]}" "$USERNAME@$HOST" "umask 077; mkdir -p ~/delta-algo-demo/shared/subaccount-reporting/$GITHUB_SHA"
+          scp "${opts[@]}" deploy/subaccount_reporting_epoch.py "$USERNAME@$HOST:delta-algo-demo/shared/subaccount-reporting/$GITHUB_SHA/"
+          ssh "${opts[@]}" "$USERNAME@$HOST" "python3 - '$GITHUB_SHA'" <<'PY'
+          import os,time,json,subprocess,fcntl,urllib.request,sys,re,shutil
+          from pathlib import Path
+          from datetime import datetime,timezone
+          os.umask(0o077)
+          root=Path.home()/"delta-algo-demo";state=root/"shared/lead-lag-subaccount1"
+          os.environ.setdefault("XDG_RUNTIME_DIR",f"/run/user/{os.getuid()}")
+          os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS","unix:path="+os.environ["XDG_RUNTIME_DIR"]+"/bus")
+          lock=open(root/"shared/.subaccount1_dashboard_deploy.lock","a");fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+          def out(tag,**v):print(tag,json.dumps(v),flush=True)
+          def ctl(*args,check=True,timeout=40):
+              p=subprocess.run(["systemctl","--user",*args],capture_output=True,text=True,timeout=timeout)
+              if check and p.returncode:raise RuntimeError("systemctl_"+args[0])
+              return p.stdout.strip()
+          def pids():
+              return {n:ctl("show",n,"-p","MainPID","--value") for n in (l.split()[0] for l in ctl("list-units","--type=service","--state=running","--no-legend","--plain","delta-algo-demo*").splitlines())}
+          def http(ep):
+              with urllib.request.urlopen("http://127.0.0.1:8765"+ep,timeout=15) as r:return json.load(r)
+          def atomic(p,data):
+              tmp=p.with_suffix(".tmp");tmp.write_text(data);tmp.replace(p)
+          dash="delta-algo-demo-dashboard.service";writer="delta-algo-demo-lead-lag-subaccount1.service"
+          before=pids();assert dash in before and writer in before
+          old=Path(ctl("show",dash,"-p","WorkingDirectory","--value")).resolve()
+          py=root/"current/vps-btc-ema-st/.venv/bin/python"
+          assert re.fullmatch(r"[0-9a-f]{40}",sys.argv[1])
+          stage=root/"shared/subaccount-reporting"/sys.argv[1]
+          assert old.is_relative_to(root.resolve()) and (old/"dashboard_subaccount1_integrated.py").is_file() and (old/"dashboard_v2.py").is_file() and py.is_file()
+          assert (stage/"subaccount_reporting_epoch.py").is_file()
+          ids={"BTC-LEAD-LAG-L1-SUB1","ETH-LEAD-LAG-L1-SUB1"}
+          original=http("/api/dashboard");all_ids={x["id"] for x in original["lanes"]}
+          assert ids<=all_ids
+          a=json.loads((state/"fill-audit.json").read_text())
+          assert a.get("identity_verified") is True and 0<=time.time()-a["checked_at"]<=180
+          assert all(a["lanes"][x].get("coverage_complete") is True for x in ("BTC","ETH"))
+          for p in old.iterdir():
+              dest=stage/p.name
+              if dest.exists() or dest.is_symlink():continue
+              if p.is_file() and p.suffix in (".py",".js",".css",".html"):shutil.copy2(p,dest)
+              elif p.is_dir() and p.name!="__pycache__":dest.symlink_to(p.resolve(),target_is_directory=True)
+          integrated=stage/"dashboard_subaccount1_integrated.py"
+          s=integrated.read_text()
+          hook="\nimport sys as _report_sys\nfrom subaccount_reporting_epoch import install as _install_reporting_epoch\n_install_reporting_epoch(_report_sys.modules[__name__])\n"
+          assert hook not in s
+          integrated.write_text(s+hook)
+          # Apply same epoch to the dedicated raw-report API, leaving the file itself untouched.
+          backend=stage/"dashboard_v2.py"
+          s=backend.read_text()
+          needle='from dashboard_subaccount1 import snapshot as subaccount1_snapshot'
+          if needle in s:
+              s=s.replace(needle,'from dashboard_subaccount1_integrated import snapshot as subaccount1_snapshot',1)
+              backend.write_text(s)
+          pid=before[dash]
+          env=dict(x.split("=",1) for x in Path("/proc/"+pid+"/environ").read_bytes().decode().split(chr(0)) if "=" in x)
+          pp=":".join(x for x in (str(stage),str(old),env.get("PYTHONPATH")) if x)
+          denv={k:v for k,v in env.items() if k.startswith("DELTA_") and ("DASHBOARD" in k or k=="DELTA_FUTURES_ONLY" or "STATE_ROOT" in k)}
+          denv["PYTHONPATH"]=pp
+          subprocess.run([str(py),"-c","import dashboard_v2"],cwd=stage,env=dict(os.environ,**denv),check=True,timeout=90)
+          units=Path.home()/".config/systemd/user";drop=units/(dash+".d")/"zzzzzzzzzzzzzzzzzz-reporting-epoch.conf";drop.parent.mkdir(parents=True,exist_ok=True)
+          marker=state/"reporting-epoch.json"
+          # Workflow retries cannot reset the epoch a second time.
+          previous=marker.read_text() if marker.exists() else None
+          previous_drop=drop.read_text() if drop.exists() else None
+          if previous:
+              prior=json.loads(previous)
+              if prior.get("request_sha")==sys.argv[1]:epoch=prior["start_epoch"]
+              else:raise RuntimeError("reporting_epoch_already_exists")
+          else:epoch=time.time()
+          started=datetime.fromtimestamp(epoch,timezone.utc).isoformat()
+          atomic(marker,json.dumps(dict(schema=1,start_epoch=epoch,request_sha=sys.argv[1],start_utc=started)))
+          try:
+              atomic(drop,"[Service]\nWorkingDirectory="+str(stage)+"\nEnvironment=PYTHONPATH="+pp+"\n")
+              ctl("daemon-reload");ctl("restart",dash)
+              deadline=time.monotonic()+150
+              verified=False
+              while time.monotonic()<deadline:
+                  try:
+                      d=http("/api/dashboard");assert {x["id"] for x in d["lanes"]}==all_ids
+                      for lid in sorted(ids):
+                          lane=next(x for x in d["lanes"] if x["id"]==lid)
+                          trades=http("/api/dashboard/v3/trades?kind=round_trips&lane="+lid)
+                          perf=http("/api/dashboard/v3/performance?lane="+lid)
+                          fills=http("/api/dashboard/history?kind=fills&lane="+lid)
+                          # Legitimate newly closed trades during deployment are allowed.
+                          assert lane["completed_trades"]==trades["total"]==perf["summary"]["trades"]
+                          assert lane["trades_count"]==fills["total"]
+                          assert abs(lane["closed_net_usd"]-perf["summary"]["net_pnl_usd"])<.0001
+                          for x in trades["rows"]:assert datetime.fromisoformat(x["closed_at_utc"].replace("Z","+00:00")).timestamp()>=epoch
+                          out("RESET_LANE_VERIFIED",lane=lid,completed_trades=trades["total"],fills=fills["total"],net=perf["summary"]["net_pnl_usd"],reporting_start_utc=started)
+                      verified=True;break
+                  except Exception as e:out("RESET_VERIFY_RETRY",error_type=type(e).__name__);time.sleep(4)
+              assert verified,"reporting_reset_verification_failed"
+          except Exception:
+              if previous is None:marker.unlink(missing_ok=True)
+              else:atomic(marker,previous)
+              if previous_drop is None:drop.unlink(missing_ok=True)
+              else:atomic(drop,previous_drop)
+              ctl("daemon-reload");ctl("restart",dash);raise
+          after=pids()
+          unchanged=all(after.get(n)==p for n,p in before.items() if n!=dash)
+          assert unchanged,"trading_pid_changed"
+          out("RESET_COMPLETE",reporting_start_utc=started,existing_trading_processes_unchanged=unchanged,original_history_retained=True,dashboard_only_restart=True)
+          PY
