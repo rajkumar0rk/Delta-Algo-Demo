@@ -1,0 +1,142 @@
+name: Recover subaccount fill mappings and verify history
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/recover-subaccount-fill-mappings.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps-migration
+  cancel-in-progress: false
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      HOST: ${{ secrets.TARGET_VPS_HOST }}
+      USERNAME: ${{ secrets.TARGET_VPS_USER }}
+      KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      KNOWN: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test exact ownership and history pagination
+        run: |
+          python -m pip install -r vps-btc-ema-st/requirements.txt
+          PYTHONPATH="$PWD/deploy:$PWD/vps-btc-ema-st" python - <<'PY'
+          import sqlite3,json
+          import subaccount_fill_audit_recovery as m
+          class Fake:
+              def request(self,method,path,**kw):
+                  assert method=="GET" and path=="/v2/orders/history"
+                  assert kw["auth"] and kw["envelope"]
+                  return {"result":[{"id":11,"client_order_id":"cid","product_id":27,"side":"buy","size":5,"unfilled_size":0,"state":"closed"}],"meta":{}}
+              def order_by_client_id(self,cid):raise AssertionError("unexpected individual lookup")
+          db=sqlite3.connect(":memory:");db.row_factory=sqlite3.Row
+          db.execute("CREATE TABLE intents(cid,action,payload,status,created)")
+          db.execute("CREATE TABLE lane_state(k,v)")
+          db.execute("INSERT INTO intents VALUES(?,?,?,?,?)",("cid","OPEN_LONG",json.dumps(dict(client_order_id="cid",product_id=27,side="buy",size=5)),"reconciled",1700000000.))
+          cache={}
+          o,e,t,u=m.order_evidence(Fake(),db,cache,"BTC",27)
+          assert o=={"11":"OPEN_LONG"} and e=={"11":5} and u==0
+          try:m.verified(dict(id=11,client_order_id="wrong",product_id=27,side="buy",size=5,unfilled_size=0,state="closed"),"cid",27,dict(side="buy",size=5),"OPEN_LONG")
+          except ValueError:pass
+          else:raise AssertionError("identity validation failed")
+          print("EXACT_MAPPING_TEST_PASSED")
+          PY
+          cd vps-btc-ema-st
+          MODE=demo TRADING_ENABLED=false DELTA_DEMO_API_KEY='' DELTA_DEMO_API_SECRET='' python -m pytest -q tests/test_lead_lag_fill_audit.py tests/test_dashboard_subaccount1_integrated.py
+      - name: Deploy read-only audit overlay and verify both completed histories
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$KEY" > "$d/key"
+          printf '%s\n' "$KNOWN" > "$d/known"
+          opts=(-i "$d/key" -o "UserKnownHostsFile=$d/known" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15)
+          ssh "${opts[@]}" "$USERNAME@$HOST" "umask 077; mkdir -p ~/delta-algo-demo/shared/fill-audit-recovery/$GITHUB_SHA"
+          scp "${opts[@]}" deploy/subaccount_fill_audit_recovery.py "$USERNAME@$HOST:delta-algo-demo/shared/fill-audit-recovery/$GITHUB_SHA/"
+          ssh "${opts[@]}" "$USERNAME@$HOST" "python3 - '$GITHUB_SHA'" <<'PY'
+          import os,time,json,subprocess,fcntl,urllib.request,urllib.error,sys,re
+          from pathlib import Path
+          os.umask(0o077)
+          root=Path.home()/"delta-algo-demo";state=root/"shared/lead-lag-subaccount1"
+          os.environ.setdefault("XDG_RUNTIME_DIR",f"/run/user/{os.getuid()}")
+          os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS","unix:path="+os.environ["XDG_RUNTIME_DIR"]+"/bus")
+          lock=open(root/"shared/.subaccount1_dashboard_deploy.lock","a");fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+          def out(tag,**v):print(tag,json.dumps(v),flush=True)
+          def ctl(*args,check=True,timeout=30):
+              p=subprocess.run(["systemctl","--user",*args],capture_output=True,text=True,timeout=timeout)
+              if check and p.returncode:raise RuntimeError("systemctl_"+args[0])
+              return p.stdout.strip()
+          def pids():
+              return {n:ctl("show",n,"-p","MainPID","--value") for n in (l.split()[0] for l in ctl("list-units","--type=service","--state=running","--no-legend","--plain","delta-algo-demo*").splitlines())}
+          def read(p):
+              try:return json.loads(p.read_text())
+              except (OSError,ValueError):return {}
+          writer="delta-algo-demo-lead-lag-subaccount1.service";dash="delta-algo-demo-dashboard.service"
+          service="delta-lead-lag-subaccount1-fill-audit.service";timer=service.replace(".service",".timer")
+          before=pids();assert writer in before and dash in before
+          assert re.fullmatch(r"[0-9a-f]{40}",sys.argv[1])
+          src=Path(ctl("show",writer,"-p","WorkingDirectory","--value")).resolve()
+          py=root/"current/vps-btc-ema-st/.venv/bin/python"
+          overlay=root/"shared/fill-audit-recovery"/sys.argv[1]/"subaccount_fill_audit_recovery.py"
+          assert src.is_relative_to(root.resolve()) and (src/"lead_lag_fill_audit.py").is_file() and py.is_file() and overlay.is_file()
+          for p in (src,py,overlay,root):assert not any(c.isspace() or c in '"%$;' for c in str(p))
+          subprocess.run([str(py),"-m","py_compile",str(overlay)],check=True,timeout=30)
+          subprocess.run([str(py),"-c","import subaccount_fill_audit_recovery"],cwd=overlay.parent,env=dict(os.environ,PYTHONPATH=str(src)),check=True,timeout=30)
+          # Stop only the audit timer; never interrupt a running fill audit.
+          ctl("stop",timer)
+          deadline=time.monotonic()+190
+          while ctl("show",service,"-p","ActiveState","--value") in ("active","activating","deactivating"):
+              if time.monotonic()>=deadline:
+                  ctl("start",timer);raise RuntimeError("audit_did_not_finish")
+              time.sleep(2)
+          unit=Path.home()/".config/systemd/user"/(service+".d")
+          unit.mkdir(parents=True,exist_ok=True)
+          drop=unit/"zzzz-fill-mapping-recovery.conf";old=drop.read_text() if drop.exists() else None
+          try:
+              tmp=drop.with_suffix(".tmp")
+              tmp.write_text("[Service]\nEnvironment=PYTHONPATH="+str(src)+"\nExecStart=\nExecStart="+str(py)+" "+str(overlay)+" --root "+str(root)+"\n")
+              tmp.replace(drop)
+              ctl("daemon-reload");ctl("reset-failed",service,check=False)
+              ctl("enable","--now",timer);ctl("start","--no-block",service)
+          except Exception:
+              if old is None:drop.unlink(missing_ok=True)
+              else:drop.write_text(old)
+              ctl("daemon-reload");ctl("start",timer);raise
+          out("AUDIT_OVERLAY_ACTIVE",timer_active=ctl("is-active",timer)=="active",get_only=True)
+          start=time.time();deadline=time.monotonic()+380;verified=False
+          def http(asset,ep):
+              try:
+                  with urllib.request.urlopen("http://127.0.0.1:8765/api/dashboard/"+ep+"lane="+asset+"-LEAD-LAG-L1-SUB1",timeout=12) as r:
+                      x=json.load(r);return dict(status=r.status,total=x.get("total"),attribution=x.get("attribution"))
+              except urllib.error.HTTPError as e:return dict(status=e.code)
+              except Exception as e:return dict(error_type=type(e).__name__)
+          while time.monotonic()<deadline:
+              a=read(state/"fill-audit.json")
+              lanes={k:{x:v.get(x) for x in ("status","error_type","error_code","coverage_complete","closed_trades","fill_count","unverified_orders","missing_fill_orders","unattributed_fill_count")} for k,v in a.get("lanes",{}).items()}
+              fresh=a.get("checked_at",0)>=start-5 and 0<=time.time()-a.get("checked_at",0)<=180 and a.get("identity_verified") is True
+              out("MAPPING_AUDIT_STATUS",fresh=fresh,lanes=lanes)
+              if fresh:
+                  checks={asset:{kind:http(asset,ep) for kind,ep in (("trades","v3/trades?kind=round_trips&"),("performance","v3/performance?"))} for asset in ("BTC","ETH")}
+                  out("MAPPING_HISTORY_ENDPOINTS",checks=checks)
+                  if all(x.get("status")==200 and x.get("attribution")=="verified_strategy_order_ids" for v in checks.values() for x in v.values()) and set(lanes)=={"BTC","ETH"} and all(l.get("coverage_complete") is True for l in lanes.values()):
+                      verified=True;break
+              time.sleep(15)
+          logs=subprocess.run(["journalctl","--user","-u",service,"--since","-12min","--no-pager","-n","120","-o","cat"],capture_output=True,text=True,timeout=30).stdout
+          for line in logs.splitlines():
+              if line.startswith("AUDIT_MAPPING_RECOVERY "):
+                  try:out("MAPPING_RECOVERY_EVIDENCE",**json.loads(line.split(" ",1)[1]))
+                  except ValueError:pass
+              elif re.fullmatch(r"AUDIT_RECOVERY_FAILED [A-Za-z0-9_:]+",line):print(line,flush=True)
+          after=pids();unchanged=all(after.get(n)==p for n,p in before.items())
+          out("MAPPING_REPAIR_RESULT",history_verified=verified,timer_active=ctl("is-active",timer)=="active",all_existing_service_pids_unchanged=unchanged,last_complete_cache_exists=(state/"last-complete-fill-audit.json").exists())
+          assert unchanged,"existing_service_pid_changed"
+          assert verified,"complete_history_not_verified"
+          PY
