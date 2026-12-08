@@ -43,11 +43,11 @@ def source(path, now):
             and h.get("symbol")==SYMBOL and h.get("paper") is True
             and h.get("market_data_source")=="india_production_public_l2",
             "source_identity")
-    fresh=(h.get("book_verified") is True and h.get("signal_ready") is True
+    book_fresh=(h.get("book_verified") is True
            and h.get("market_data_status")=="healthy"
            and 0<=now-float(h["now"])<=MAX_HEARTBEAT_AGE
            and 0<=now-float(h["last_trade_at"])<=MAX_HEARTBEAT_AGE)
-    return dict(fresh=fresh,gaps=int(h["gaps"]),at=float(h["now"]),
+    return dict(fresh=book_fresh and h.get("signal_ready") is True,book_fresh=book_fresh,gaps=int(h["gaps"]),at=float(h["now"]),
                 last_trade_at=float(h["last_trade_at"]),signal=s.get("last_signal"))
 
 def valid_signal(feed, cursor, now):
@@ -101,6 +101,7 @@ class Store:
                 else:
                     require(active is None,"unexpected_owned_entry")
                     self.s["active"]=proof
+                    self.s["gap"]=True if proof["at"]<time.time()-MAX_SIGNAL_AGE else self.s["gap"]
             self.db.execute("UPDATE orders SET proof=? WHERE cid=?",
                             (json.dumps(proof),p["client_order_id"]))
             self.s["pending"]=None;self._save()
@@ -127,7 +128,7 @@ def proof(api,pid,pending,current):
 
 def close_reason(active, gap, feed, now):
     if now>=active["at"]+HOLD:return "timeout"
-    if gap and feed and feed["fresh"]:return "gap_recovery"
+    if gap and feed and feed["book_fresh"]:return "gap_recovery"
     return None
 
 class Writer:
@@ -152,14 +153,16 @@ class Writer:
         try:self.feed=source(self.source_path,now)
         except (OSError,sqlite3.Error,ValueError,TypeError,KeyError,IndexError,SafetyError):self.feed=None
         f=self.feed
-        if s["active"] and (not f or not f["fresh"] or
+        if s["active"] and (not f or not f["book_fresh"] or
                              self.last_gap_count is not None and f["gaps"]!=self.last_gap_count):
             if not s["gap"]:s["gap"]=True;st.save()
         if f:self.last_gap_count=f["gaps"]
         if s["pending"]:
-            size,_=self.account()
+            size,orders=self.account()
+            require(all(o.get("client_order_id")==s["pending"]["payload"]["client_order_id"] for o in orders),"foreign_open_order")
             result=proof(self.api,self.pid,s["pending"],size)
             if result is None:return "reconciling"
+            if orders:return "reconciling"
             st.reconcile(result);return "reconciled"
         if s["active"]:
             a=s["active"];why=close_reason(a,s["gap"],f,now)
