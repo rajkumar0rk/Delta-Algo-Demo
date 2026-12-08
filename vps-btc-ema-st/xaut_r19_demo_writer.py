@@ -101,7 +101,6 @@ class Store:
                 else:
                     require(active is None,"unexpected_owned_entry")
                     self.s["active"]=proof
-                    self.s["gap"]=True if proof["at"]<time.time()-MAX_SIGNAL_AGE else self.s["gap"]
             self.db.execute("UPDATE orders SET proof=? WHERE cid=?",
                             (json.dumps(proof),p["client_order_id"]))
             self.s["pending"]=None;self._save()
@@ -153,7 +152,7 @@ class Writer:
         try:self.feed=source(self.source_path,now)
         except (OSError,sqlite3.Error,ValueError,TypeError,KeyError,IndexError,SafetyError):self.feed=None
         f=self.feed
-        if s["active"] and (not f or not f["book_fresh"] or
+        if (s["active"] or s["pending"]) and (not f or not f["book_fresh"] or
                              self.last_gap_count is not None and f["gaps"]!=self.last_gap_count):
             if not s["gap"]:s["gap"]=True;st.save()
         if f:self.last_gap_count=f["gaps"]
@@ -177,7 +176,7 @@ class Writer:
         if not sig:return "ready" if f and f["fresh"] else "warming"
         at,side=sig;s["cursor"]=at;st.save()
         if at<s["cool"]:return "cooldown"
-        s["cool"]=at+COOL;st.save()
+        s["cool"]=at+COOL;s["gap"]=False;st.save()
         size,orders=self.account()
         require(size==0 and not orders,"foreign_exposure")
         require(float(self.api.get_leverage(self.pid)["leverage"])==1,"leverage_changed")
@@ -219,7 +218,7 @@ def main():
         size,orders=writer.account();require(size==0 and not orders,"startup_foreign_exposure")
         if float(api.get_leverage(pid)["leverage"])!=1:api.set_leverage(pid,1)
     require(float(api.get_leverage(pid)["leverage"])==1,"leverage_not_verified")
-    if store.s["active"]:
+    if store.s["active"] or store.s["pending"]:
         # A process restart breaks continuity; reconcile and exit on recovery.
         store.s["gap"]=True;store.save()
     stopped=False
