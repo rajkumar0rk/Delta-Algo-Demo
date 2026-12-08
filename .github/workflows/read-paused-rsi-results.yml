@@ -1,0 +1,63 @@
+name: Read eight paused RSI paper strategy results
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/read-paused-rsi-results.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps-migration
+  cancel-in-progress: false
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      HOST: ${{ secrets.TARGET_VPS_HOST }}
+      USERNAME: ${{ secrets.TARGET_VPS_USER }}
+      KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      KNOWN: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - name: Read preserved RSI ledgers without restarting services
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$KEY" > "$d/key"
+          printf '%s\n' "$KNOWN" > "$d/known"
+          ssh -i "$d/key" -o "UserKnownHostsFile=$d/known" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 "$USERNAME@$HOST" 'python3 -' <<'PY'
+          import json,sqlite3,os,subprocess,math,time
+          from pathlib import Path
+          from datetime import datetime,timezone
+          root=Path.home()/"delta-algo-demo"
+          os.environ.setdefault("XDG_RUNTIME_DIR",f"/run/user/{os.getuid()}")
+          os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS","unix:path="+os.environ["XDG_RUNTIME_DIR"]+"/bus")
+          ids=("BTC_rsi14_version_c_points","btc_rsi14_fixed_trailing","btc_rsi14_chandelier","btc_rsi14_swing_chandelier_d","eth_rsi14_fixed_trailing","eth_rsi14_chandelier","eth_rsi14_continuation","eth_rsi14_swing_chandelier_d")
+          for id in ids:
+              p=root/"shared/state/demo"/id/"version_c.sqlite3"
+              unit="delta-algo-demo-rsi14-version-c.service" if id==ids[0] else "delta-algo-demo-"+id+".service"
+              status=subprocess.run(["systemctl","--user","is-active",unit],capture_output=True,text=True,timeout=10).stdout.strip()
+              if not p.is_file():
+                  print("RSI_MISSING",id,flush=True);continue
+              try:
+                  with sqlite3.connect(p.resolve().as_uri()+"?mode=ro",uri=True,timeout=5) as db:
+                      db.execute("PRAGMA query_only=ON")
+                      s=json.loads(db.execute("SELECT payload FROM state WHERE id=1").fetchone()[0])
+                      h=json.loads(db.execute("SELECT payload FROM heartbeat WHERE id=1").fetchone()[0])
+                      a=s["paper_account"]
+                      rows=[json.loads(x[0]) for x in db.execute("SELECT payload FROM events WHERE kind='trade_closed' ORDER BY id")]
+                  assert h.get("trading_enabled") is False
+                  valid=[x for x in rows if isinstance(x.get("net_pnl_usd"),(int,float)) and math.isfinite(x["net_pnl_usd"])]
+                  nets=[x["net_pnl_usd"] for x in valid]
+                  win=sum(n>0 for n in nets);loss=sum(n<0 for n in nets)
+                  gp=sum(n for n in nets if n>0);gl=-sum(n for n in nets if n<0)
+                  from collections import Counter
+                  result=dict(lane=id,service_state=status,closed_trades=a.get("trades"),realized_net=a.get("realized_net_usd"),wallet=a.get("wallet_usd"),drawdown_usd=a.get("max_realized_drawdown_usd"),event_trades=len(rows),usd_events=len(valid),wins=win,losses=loss,breakeven=len(nets)-win-loss,win_rate=round(100*win/len(nets),2) if nets else None,pf=round(gp/gl,3) if gl else None,event_net=round(sum(nets),6),fees=round(sum(x.get("entry_fee_gst_usd",0)+x.get("exit_fee_gst_usd",0) for x in valid),6),reasons=Counter(x.get("reason","unknown") for x in valid),open_position=bool(s.get("position")),first_close=valid[0].get("exit_at") if valid else None,last_close=valid[-1].get("exit_at") if valid else None,last_heartbeat_utc=datetime.fromtimestamp(h["now"],timezone.utc).isoformat(),paper_only=True,ledger_matches=a.get("trades")==len(nets) and abs(a.get("realized_net_usd",0)-sum(nets))<.0001)
+                  print("RSI_RESULT",json.dumps(result,allow_nan=False),flush=True)
+              except Exception as e:
+                  print("RSI_READ_FAILED",id,type(e).__name__,flush=True)
+          print("RSI_READ_COMPLETE read_only=true no_services_changed=true",flush=True)
+          PY
