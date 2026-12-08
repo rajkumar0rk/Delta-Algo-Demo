@@ -61,7 +61,23 @@ jobs:
           state="$root/shared/xaut-r19-subaccount1"
           mkdir -p "$state" "$HOME/.config/systemd/user"
           exec 9>"$state/deploy.lock"; flock -n 9
-          export PYTHONPATH="$app:$app/.lead-lag-deps:$release"
+          # Reuse the running writer's dependency search path without logging its environment.
+          inherited="$("$py" - <<'PY'
+          import subprocess
+          from pathlib import Path
+          unit="delta-algo-demo-lead-lag-subaccount1.service"
+          pid=int(subprocess.check_output(["systemctl","--user","show",unit,"-p","MainPID","--value"],text=True))
+          if pid>0:
+              env=dict(x.split(b"=",1) for x in Path(f"/proc/{pid}/environ").read_bytes().split(bytes([0])) if b"=" in x)
+              print(env.get(b"PYTHONPATH",b"").decode())
+          PY
+          )"
+          export PYTHONPATH="$release:$app:$app/.lead-lag-deps:$inherited"
+          if ! "$py" -c 'import websocket' >/dev/null 2>&1; then
+            "$py" -m pip install --disable-pip-version-check --no-deps --target "$release/deps" 'websocket-client>=1.8,<2'
+            export PYTHONPATH="$release/deps:$PYTHONPATH"
+          fi
+          "$py" -c 'import xaut_r19_demo_writer; print("XAUT_R19_RUNTIME_IMPORT_VERIFIED")'
           "$py" -m py_compile "$release/xaut_r19_demo_writer.py"
           # Never replace a running writer or interrupt a pending/owned order.
           if systemctl --user is-active --quiet "$unit"; then
