@@ -1,0 +1,74 @@
+name: Deploy XAUT R19 Subaccount 1 dashboard
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/deploy-xaut-r19-dashboard.yml, vps-btc-ema-st/dashboard_xaut_r19_subaccount1.py, deploy/activate_xaut_r19_dashboard.py]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps-migration
+  cancel-in-progress: false
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -m pip install fastapi
+          python -m py_compile deploy/activate_xaut_r19_dashboard.py
+          cd vps-btc-ema-st
+          python - <<'PY'
+          import tempfile,sqlite3,json,time
+          from pathlib import Path
+          from dashboard_xaut_r19_subaccount1 import *
+          with tempfile.TemporaryDirectory() as tmp:
+              root=Path(tmp);d=directory(root);d.mkdir(parents=True)
+              now=time.time()
+              with sqlite3.connect(d/"XAUT.sqlite3") as db:
+                  db.executescript("CREATE TABLE state(id INTEGER,data TEXT); CREATE TABLE orders(cid TEXT,created REAL,payload TEXT,proof TEXT); CREATE TABLE trades(id INTEGER PRIMARY KEY,entry TEXT,exit TEXT,reason TEXT);")
+                  db.execute("INSERT INTO state VALUES(1,?)",(json.dumps(dict(active=None,pending=None)),))
+                  a=dict(size=1,side=1,price=4000,commission=.001,at=now-100)
+                  b=dict(size=1,side=-1,price=4010,commission=.001,at=now)
+                  for i in range(3):db.execute("INSERT INTO trades(entry,exit,reason) VALUES(?,?,?)",(json.dumps(a),json.dumps(b),"timeout"))
+              h=dict(at=now,mode="demo",account="Subaccount 1",symbol="XAUTUSD",profile=PROFILE,leverage=1,contracts=1,order_writing_enabled=True,status="ready",signal_ready=True)
+              (d/"health.json").write_text(json.dumps(h))
+              lane=lane_model(root,True,now)
+              assert lane["paper"] is False and lane["completed_trades"]==3 and lane["state"]=="healthy"
+              assert abs(trade((json.dumps(a),json.dumps(b),"timeout"))["net_pnl_usd"]-.00764)<1e-10
+              page=history(root,limit=1,offset=1)
+              assert page["total"]==3 and len(page["rows"])==1 and page["more"]
+              assert len(history(root,limit=1,offset=3)["rows"])==0
+              assert lane_model(root,False,now)["state"]=="offline"
+              assert lane_model(root,True,now+20)["state"]=="health_unverified"
+              assert history(root,kind="fills")["total"]==0
+              print("XAUT_DASHBOARD_TESTS_PASSED")
+          PY
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      HOST: ${{ secrets.TARGET_VPS_HOST }}
+      USERNAME: ${{ secrets.TARGET_VPS_USER }}
+      KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      KNOWN: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install read-only dashboard overlay
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$KEY" > "$d/key"
+          printf '%s\n' "$KNOWN" > "$d/known"
+          opts=(-i "$d/key" -o "UserKnownHostsFile=$d/known" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15)
+          host="$USERNAME@$HOST"
+          ssh "${opts[@]}" "$host" "umask 077; mkdir -p \$HOME/delta-algo-demo/releases/$GITHUB_SHA/xaut-dashboard"
+          scp "${opts[@]}" vps-btc-ema-st/dashboard_xaut_r19_subaccount1.py deploy/activate_xaut_r19_dashboard.py "$host:delta-algo-demo/releases/$GITHUB_SHA/xaut-dashboard/"
+          ssh "${opts[@]}" "$host" "\$HOME/delta-algo-demo/current/vps-btc-ema-st/.venv/bin/python \$HOME/delta-algo-demo/releases/$GITHUB_SHA/xaut-dashboard/activate_xaut_r19_dashboard.py '$GITHUB_SHA'"
