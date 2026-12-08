@@ -78,26 +78,31 @@ class Bot:
         self._verified_account_id=None
 
     def verify_dedicated_account(self):
-        """Verify account binding for 1h demo exchange orders (shared or dedicated).
+        """Verify account binding for dedicated demo writers or the existing 1h shared writer.
 
         On the current Portfolio Margin account, this is a *netted instrument*
         position, NOT a strategy-isolated one. Existing manual positions/orders
         for this same product are refused by the normal entry/start checks.
         """
-        if not (self.cfg.trading and self.strategy_profile=="ema20_st_1h_100_50"):
+        if not (self.cfg.trading and (self.strategy_profile=="ema20_st_1h_100_50" or getattr(self.cfg,"dedicated_subaccount_confirmed",False))):
             return
         dedicated=bool(getattr(self.cfg,"dedicated_subaccount_confirmed",False))
         shared=bool(getattr(self.cfg,"shared_account_1h_demo_ack",False))
         expected=str(getattr(self.cfg,"expected_exchange_account_id",""))
         manual=str(getattr(self.cfg,"manual_main_account_id",""))
         if dedicated:
-            if shared or not expected or not manual or expected==manual:
+            if not expected.isdigit() or not manual.isdigit() or int(expected)<=0 or int(manual)<=0:
+                raise RuntimeError("Dedicated Delta subaccount ownership not configured")
+            expected,manual=str(int(expected)),str(int(manual))
+            if shared or expected==manual:
                 raise RuntimeError("Dedicated Delta subaccount ownership not configured")
         else:
             if not shared or getattr(self.cfg,"margin_mode","")!="portfolio":
                 raise RuntimeError("Shared 1h Demo requires explicit Portfolio Margin acknowledgement")
         account=self.delta.account_identity()
         actual=str(account["user_id"])
+        if not actual.isdigit() or int(actual)<=0:raise RuntimeError("Invalid authenticated account identity")
+        actual=str(int(actual))
         if dedicated and (actual!=expected or actual==manual):
             raise RuntimeError("Authenticated Delta account ID differs from expected bot-only subaccount")
         if not dedicated and expected and actual!=expected:
@@ -1299,7 +1304,7 @@ class Bot:
         lock=open(self.cfg.state_dir/"runner.lock","w")
         try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:raise RuntimeError("Another bot runner already holds lock")
-        if self.cfg.trading and self.strategy_profile=="ema20_st_1h_100_50":
+        if self.cfg.trading and (self.strategy_profile=="ema20_st_1h_100_50" or getattr(self.cfg,"dedicated_subaccount_confirmed",False)):
             # Account-id verification is read-only, and runs BEFORE any orders.
             # Never allow a bot with another account's credentials to reuse
             # an old journal or to claim this product/account in parallel.
