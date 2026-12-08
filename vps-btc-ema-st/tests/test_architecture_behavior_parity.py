@@ -12,7 +12,8 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import lead_lag,eth_lead_lag
 from paper_execution_ledger import Quote
 from shared_l2_relay import Relay
-from oi_book import DeltaBook,BadBook
+from oi_book import DeltaBook
+from optimized_oi_book import BadBook
 import zlib
 
 def journal(l):
@@ -90,7 +91,7 @@ def test_legacy_vs_optimized_complete_journal(tmp_path,monkeypatch,mod,price,sid
 
 @pytest.mark.parametrize("symbol,bid,ask",[("BTCUSD","59999","60000"),("ETHUSD","1999","2000")])
 def test_direct_and_relay_book_parity(symbol,bid,ask):
-    r=Relay();r.connected=True
+    r=Relay();r.connected_symbols.add(symbol)
     direct=DeltaBook(symbol);local=DeltaBook(symbol)
     stamp=1796083200000000
     snap=dict(type="ob_updates",sy=symbol,action="snapshot",seq=100,a=[[ask,"10"]],b=[[bid,"15"]],ts=stamp)

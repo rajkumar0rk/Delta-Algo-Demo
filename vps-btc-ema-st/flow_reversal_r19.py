@@ -35,7 +35,10 @@ class Engine:
         self.rows=collections.deque(maxlen=261);self.events=[];self.last=self.sample=None;self.signed=0.;self.quote=None;self.gaps=0;self.trade_count=0;self.evaluations=0
     def event(self,kind,**kw):self.events.append(dict(kind=kind,**kw))
     def gap(self,t,reason):
-        self.state["pending"]=None
+        # A feed gap invalidates entry signals, not an already requested protective exit.
+        pending=self.state["pending"]
+        if not self.state["position"] or (pending and pending[2]=="entry"):
+            self.state["pending"]=None
         if self.state["position"]:self.state["position"]["gap"]=True
         self.rows.clear();self.last=self.sample=None;self.signed=0.;self.quote=None;self.gaps+=1
         self.event("market_data_gap",reason=reason)
