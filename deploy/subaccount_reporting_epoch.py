@@ -38,11 +38,11 @@ def project(report,marker):
 
 def install(module):
     original=module.snapshot
-    def snapshot(root,active,now=None):
-        r=original(root,active,now)
+    def snapshot(root,service_active,now=None):
+        r=original(root,service_active,now)
         p=Path(root)/"shared/lead-lag-subaccount1/reporting-epoch.json"
         try:m=json.loads(p.read_text())
         except FileNotFoundError:return r
         return project(r,m)
     module.snapshot=snapshot
-    module.NOTE+=" Reporting starts at the configured reset time; earlier fills retained for reconciliation. Trades closing after reset include their full round-trip P&L."
+    if hasattr(module,"NOTE"):module.NOTE+=" Reporting starts at the configured reset time; earlier fills retained for reconciliation. Trades closing after reset include their full round-trip P&L."
