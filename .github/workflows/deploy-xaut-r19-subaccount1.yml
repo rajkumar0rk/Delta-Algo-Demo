@@ -1,0 +1,124 @@
+name: Deploy XAUT R19 Subaccount 1 Demo writer
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/deploy-xaut-r19-subaccount1.yml, vps-btc-ema-st/xaut_r19_demo_writer.py, vps-btc-ema-st/tests/test_xaut_r19_demo_writer.py]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps-migration
+  cancel-in-progress: false
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -m pip install -r vps-btc-ema-st/requirements.txt websocket-client
+          cd vps-btc-ema-st
+          python -m py_compile xaut_r19_demo_writer.py
+          MODE=demo TRADING_ENABLED=false DELTA_DEMO_API_KEY='' DELTA_DEMO_API_SECRET='' python -m pytest -q tests/test_xaut_r19_demo_writer.py
+  deploy:
+    needs: tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      HOST: ${{ secrets.TARGET_VPS_HOST }}
+      USERNAME: ${{ secrets.TARGET_VPS_USER }}
+      KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      KNOWN: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dedicated writer without restarting existing trading services
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$KEY" > "$d/key"
+          printf '%s\n' "$KNOWN" > "$d/known"
+          opts=(-i "$d/key" -o "UserKnownHostsFile=$d/known" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15)
+          host="$USERNAME@$HOST"
+          ssh "${opts[@]}" "$host" "umask 077; mkdir -p \$HOME/delta-algo-demo/releases/$GITHUB_SHA/xaut-r19"
+          scp "${opts[@]}" vps-btc-ema-st/xaut_r19_demo_writer.py "$host:delta-algo-demo/releases/$GITHUB_SHA/xaut-r19/"
+          ssh "${opts[@]}" "$host" "bash -s -- '$GITHUB_SHA'" <<'REMOTE'
+          set -Eeuo pipefail
+          umask 077
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          root="$HOME/delta-algo-demo"
+          app="$(systemctl --user show delta-algo-demo-lead-lag-subaccount1.service -p WorkingDirectory --value)"
+          test -d "$app"
+          test -f "$app/lead_lag_demo_orders.py"
+          py="$root/current/vps-btc-ema-st/.venv/bin/python"
+          release="$root/releases/$1/xaut-r19"
+          unit="delta-algo-demo-xaut-r19-subaccount1.service"
+          state="$root/shared/xaut-r19-subaccount1"
+          mkdir -p "$state" "$HOME/.config/systemd/user"
+          exec 9>"$state/deploy.lock"; flock -n 9
+          export PYTHONPATH="$app:$app/.lead-lag-deps:$release"
+          "$py" -m py_compile "$release/xaut_r19_demo_writer.py"
+          # Never replace a running writer or interrupt a pending/owned order.
+          if systemctl --user is-active --quiet "$unit"; then
+            echo "XAUT_R19_ALREADY_RUNNING no restart performed"
+            exit 0
+          fi
+          test ! -e "$HOME/.config/systemd/user/$unit"
+          "$py" - <<'PY'
+          import time
+          from pathlib import Path
+          from xaut_r19_demo_writer import source
+          root=Path.home()/"delta-algo-demo"
+          f=source(root/"shared/state/demo/XAUT-FLOW-REVERSAL-R19-FROZEN/version_c.sqlite3",time.time())
+          assert f["book_fresh"],"existing R19 book is not verified/fresh"
+          print("XAUT_SHARED_SOURCE_VERIFIED",flush=True)
+          PY
+          cat > "$HOME/.config/systemd/user/$unit" <<EOF
+          [Unit]
+          Description=Delta Demo Subaccount 1 XAUT R19 order writer
+          After=network-online.target
+          [Service]
+          Type=simple
+          WorkingDirectory=$release
+          ExecStart=$py $release/xaut_r19_demo_writer.py --root $root --enable-demo-orders
+          Environment=MODE=demo
+          Environment=TRADING_ENABLED=true
+          Environment=PYTHONPATH=$PYTHONPATH
+          UMask=0077
+          NoNewPrivileges=true
+          Restart=on-failure
+          RestartSec=15
+          [Install]
+          WantedBy=default.target
+          EOF
+          systemctl --user daemon-reload
+          started="$(date +%s)"
+          systemctl --user start "$unit"
+          for i in $(seq 1 30); do
+            if "$py" - "$state/health.json" "$started" <<'PY'
+          import json,sys,time
+          try:
+              h=json.load(open(sys.argv[1]))
+              assert h["at"]>=float(sys.argv[2]) and 0<=time.time()-h["at"]<6
+              assert h["mode"]=="demo" and h["symbol"]=="XAUTUSD" and h["leverage"]==1 and h["contracts"]==1
+              assert h["order_writing_enabled"] is True and h["status"]!="blocked"
+              print("XAUT_R19_WRITER_HEALTH",json.dumps(h),flush=True)
+          except (OSError,ValueError,KeyError,AssertionError):sys.exit(1)
+          PY
+            then
+              systemctl --user is-active --quiet "$unit"
+              systemctl --user enable "$unit"
+              echo XAUT_R19_DEMO_WRITER_VERIFIED
+              exit 0
+            fi
+            sleep 2
+          done
+          systemctl --user show "$unit" -p ActiveState -p SubState -p Result -p ExecMainStatus
+          echo XAUT_R19_WRITER_HEALTH_UNVERIFIED
+          exit 1
+          REMOTE
