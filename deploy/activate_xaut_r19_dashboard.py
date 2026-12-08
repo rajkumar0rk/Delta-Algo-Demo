@@ -1,5 +1,5 @@
 """Deploy only dashboard overlay; keep every trading process unchanged."""
-import json, os, shutil, subprocess, sys, time, urllib.request, fcntl
+import json, os, shutil, subprocess, sys, time, urllib.request, fcntl, re
 from pathlib import Path
 root=Path.home()/"delta-algo-demo"
 sha=sys.argv[1]
@@ -51,18 +51,26 @@ env=dict(x.split("=",1) for x in Path("/proc/"+pid+"/environ").read_bytes().deco
 pp=":".join(x for x in (str(stage),str(old),env.get("PYTHONPATH")) if x)
 denv={k:v for k,v in env.items() if k.startswith("DELTA_") and ("DASHBOARD" in k or k=="DELTA_FUTURES_ONLY" or "STATE_ROOT" in k)}
 denv["PYTHONPATH"]=pp
-subprocess.run([str(py),"-c","import dashboard_v2 as d; import dashboard_xaut_r19_subaccount1 as x; assert callable(d._dashboard); assert any(r.path=='/api/dashboard/v3/trades' for r in d.app.routes)"],cwd=stage,env=dict(os.environ,**denv),check=True,timeout=90)
+subprocess.run([str(py),"-c","import dashboard_v2 as d; import dashboard_xaut_r19_subaccount1 as x; assert x.ID in {l[\"id\"] for l in d._dashboard()[\"lanes\"]}; assert any(r.path=='/api/dashboard/v3/trades' for r in d.app.routes)"],cwd=stage,env=dict(os.environ,**denv),check=True,timeout=90)
 drop=Path.home()/".config/systemd/user"/(dash+".d")/"zzzzzzzzzzzzzzzzzzzzzz-xaut-r19-dashboard.conf"
 drop.parent.mkdir(parents=True,exist_ok=True)
+existing=[p.name for p in drop.parent.glob("*.conf") if p!=drop]
+if existing and drop.name<=max(existing):
+    drop=drop.parent/(max(existing)+".zz-xaut-r19.conf")
 prior=drop.read_text() if drop.exists() else None
-drop.write_text("[Service]\nWorkingDirectory="+str(stage)+"\nEnvironment=PYTHONPATH="+pp+"\n")
+assert all(re.fullmatch(r"[A-Za-z0-9_./:-]+",str(x)) for x in (stage,py,pp))
+launch=str(py)+" -m uvicorn dashboard_v2:app --app-dir "+str(stage)+" --host 127.0.0.1 --port 8765 --workers 1 --no-access-log --no-proxy-headers"
 try:
-    ctl("daemon-reload");ctl("restart",dash)
+    drop.write_text("[Service]\nWorkingDirectory="+str(stage)+"\nEnvironment=PYTHONPATH="+pp+"\nExecStart=\nExecStart="+launch+"\n")
+    ctl("daemon-reload")
+    assert Path(ctl("show",dash,"-p","WorkingDirectory","--value")).resolve()==stage.resolve(),"dashboard_workdir_override_not_effective"
+    assert str(stage) in ctl("show",dash,"-p","ExecStart","--value"),"dashboard_execstart_override_not_effective"
+    ctl("restart",dash)
     deadline=time.monotonic()+150
     while time.monotonic()<deadline:
         try:
             d=get("/api/dashboard");by={l["id"]:l for l in d["lanes"]}
-            assert set(by)==ids|{ident},"lane_set_changed"
+            assert set(by)==ids|{ident},"lane_set_changed missing="+str(sorted((ids|{ident})-set(by)))+" extra="+str(sorted(set(by)-(ids|{ident})))
             l=by[ident]
             assert l["account"]=="Subaccount 1" and l["paper"] is False and l["order_writes"] is True and l["config"]["LEVERAGE"]==1 and l["config"]["FIXED_LOTS"]==1
             assert l["service_state"]=="active"
