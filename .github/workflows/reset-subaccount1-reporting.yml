@@ -89,18 +89,15 @@ jobs:
               if dest.exists() or dest.is_symlink():continue
               if p.is_file() and p.suffix in (".py",".js",".css",".html"):shutil.copy2(p,dest)
               elif p.is_dir() and p.name!="__pycache__":dest.symlink_to(p.resolve(),target_is_directory=True)
+          # Filter at the shared reader, before either dashboard import binds snapshot.
+          reader=stage/"dashboard_subaccount1.py"
+          src=reader.read_text()
+          hook="\nimport sys as _report_sys\nfrom subaccount_reporting_epoch import install as _install_reporting_epoch\n_install_reporting_epoch(_report_sys.modules[__name__])\n"
+          if hook not in src:reader.write_text(src+hook)
+          # Avoid double projection if upgrading a previously staged integrated overlay.
           integrated=stage/"dashboard_subaccount1_integrated.py"
           s=integrated.read_text()
-          hook="\nimport sys as _report_sys\nfrom subaccount_reporting_epoch import install as _install_reporting_epoch\n_install_reporting_epoch(_report_sys.modules[__name__])\n"
-          assert hook not in s
-          integrated.write_text(s+hook)
-          # Apply same epoch to the dedicated raw-report API, leaving the file itself untouched.
-          backend=stage/"dashboard_v2.py"
-          s=backend.read_text()
-          needle='from dashboard_subaccount1 import snapshot as subaccount1_snapshot'
-          if needle in s:
-              s=s.replace(needle,'from dashboard_subaccount1_integrated import snapshot as subaccount1_snapshot',1)
-              backend.write_text(s)
+          if hook in s:integrated.write_text(s.replace(hook,""))
           pid=before[dash]
           env=dict(x.split("=",1) for x in Path("/proc/"+pid+"/environ").read_bytes().decode().split(chr(0)) if "=" in x)
           pp=":".join(x for x in (str(stage),str(old),env.get("PYTHONPATH")) if x)
@@ -115,7 +112,7 @@ jobs:
           if previous:
               prior=json.loads(previous)
               if prior.get("request_sha")==sys.argv[1]:epoch=prior["start_epoch"]
-              else:raise RuntimeError("reporting_epoch_already_exists")
+              else:epoch=time.time() # A new explicit reset commit starts a new reporting epoch.
           else:epoch=time.time()
           started=datetime.fromtimestamp(epoch,timezone.utc).isoformat()
           atomic(marker,json.dumps(dict(schema=1,start_epoch=epoch,request_sha=sys.argv[1],start_utc=started)))
@@ -126,20 +123,22 @@ jobs:
               verified=False
               while time.monotonic()<deadline:
                   try:
-                      d=http("/api/dashboard");assert {x["id"] for x in d["lanes"]}==all_ids
+                      d=http("/api/dashboard");assert {x["id"] for x in d["lanes"]}==all_ids,"lane_set_changed"
+                      raw=http("/api/dashboard/subaccount1")
+                      assert raw.get("reporting_start_utc")==started,"shared_reader_epoch_not_active"
                       for lid in sorted(ids):
                           lane=next(x for x in d["lanes"] if x["id"]==lid)
                           trades=http("/api/dashboard/v3/trades?kind=round_trips&lane="+lid)
                           perf=http("/api/dashboard/v3/performance?lane="+lid)
                           fills=http("/api/dashboard/history?kind=fills&lane="+lid)
                           # Legitimate newly closed trades during deployment are allowed.
-                          assert lane["completed_trades"]==trades["total"]==perf["summary"]["trades"]
-                          assert lane["trades_count"]==fills["total"]
-                          assert abs(lane["closed_net_usd"]-perf["summary"]["net_pnl_usd"])<.0001
+                          assert lane["completed_trades"]==trades["total"]==perf["summary"]["trades"],"completed_counts_mismatch"
+                          assert lane["trades_count"]==fills["total"],"fill_counts_mismatch"
+                          assert abs(lane["closed_net_usd"]-perf["summary"]["net_pnl_usd"])<.0001,"net_pnl_mismatch"
                           for x in trades["rows"]:assert datetime.fromisoformat(x["closed_at_utc"].replace("Z","+00:00")).timestamp()>=epoch
                           out("RESET_LANE_VERIFIED",lane=lid,completed_trades=trades["total"],fills=fills["total"],net=perf["summary"]["net_pnl_usd"],reporting_start_utc=started)
                       verified=True;break
-                  except Exception as e:out("RESET_VERIFY_RETRY",error_type=type(e).__name__);time.sleep(4)
+                  except Exception as e:out("RESET_VERIFY_RETRY",error_type=type(e).__name__,check=str(e) if isinstance(e,AssertionError) else None);time.sleep(4)
               assert verified,"reporting_reset_verification_failed"
           except Exception:
               if previous is None:marker.unlink(missing_ok=True)
