@@ -25,7 +25,7 @@ jobs:
           python-version: '3.12'
       - name: Verify reporting filter and historical preservation
         run: |
-          PYTHONPATH=deploy python - <<'PY'
+          PYTHONPATH=deploy:vps-btc-ema-st python - <<'PY'
           from subaccount_reporting_epoch import project,stamp
           before="2026-12-06T00:00:00+00:00";after="2026-12-07T00:00:00+00:00"
           a=dict(status="checked",coverage_complete=True,position_contracts=5,round_trips=[dict(closed_at_utc=before,net_pnl_usd=-4,commissions_usd=1,gst_usd=.18),dict(closed_at_utc=after,net_pnl_usd=7,commissions_usd=2,gst_usd=.36)],fills=[dict(created_at=before,attribution="OPEN_LONG"),dict(created_at=after,attribution="CLOSE_LONG")],orders=[dict(at=before),dict(at=after)])
@@ -36,6 +36,24 @@ jobs:
           assert len(a["round_trips"])==2
           z=project(r,dict(schema=1,start_epoch=stamp(after)+1))["lanes"][0]["audit"]
           assert z["closed_trades"]==0 and z["net_before_funding_usd"]==0 and z["commissions_usd"]==0 and z["fill_count"]==0
+          # Test the real reader module, which has no NOTE constant.
+          import dashboard_subaccount1 as reader
+          from subaccount_reporting_epoch import install
+          from tempfile import TemporaryDirectory
+          from pathlib import Path
+          import json
+          with TemporaryDirectory() as tmp:
+              root=Path(tmp);state=root/"shared/lead-lag-subaccount1";state.mkdir(parents=True)
+              now=stamp(after)+2
+              audit=dict(schema=1,mode="demo",identity_verified=True,checked_at=now,lanes={"BTC":a,"ETH":a})
+              (state/"fill-audit.json").write_text(json.dumps(audit))
+              (state/"reporting-epoch.json").write_text(json.dumps(dict(schema=1,start_epoch=now-1)))
+              install(reader)
+              report=reader.snapshot(root,service_active=True,now=now)
+              assert report["audit_fresh"] and report.get("reporting_start_utc")
+              for lane in report["lanes"]:
+                  assert lane["audit"]["closed_trades"]==0 and lane["audit"]["net_before_funding_usd"]==0 and lane["audit"]["position_contracts"]==5
+              assert len(json.loads((state/"fill-audit.json").read_text())["lanes"]["BTC"]["round_trips"])==2
           print("REPORTING_EPOCH_TEST_PASSED")
           PY
       - name: Stage dashboard-only reset and verify all Subaccount 1 views
@@ -103,7 +121,7 @@ jobs:
           pp=":".join(x for x in (str(stage),str(old),env.get("PYTHONPATH")) if x)
           denv={k:v for k,v in env.items() if k.startswith("DELTA_") and ("DASHBOARD" in k or k=="DELTA_FUTURES_ONLY" or "STATE_ROOT" in k)}
           denv["PYTHONPATH"]=pp
-          subprocess.run([str(py),"-c","import dashboard_v2"],cwd=stage,env=dict(os.environ,**denv),check=True,timeout=90)
+          subprocess.run([str(py),"-c","import dashboard_v2 as d, dashboard_subaccount1 as r, dashboard_subaccount1_integrated as i; assert r.snapshot is i.snapshot; assert r.snapshot is d.subaccount1_snapshot; assert r.snapshot.__module__ == 'subaccount_reporting_epoch'"],cwd=stage,env=dict(os.environ,**denv),check=True,timeout=90)
           units=Path.home()/".config/systemd/user";drop=units/(dash+".d")/"zzzzzzzzzzzzzzzzzz-reporting-epoch.conf";drop.parent.mkdir(parents=True,exist_ok=True)
           marker=state/"reporting-epoch.json"
           # Workflow retries cannot reset the epoch a second time.
