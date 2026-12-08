@@ -126,6 +126,8 @@ jobs:
           marker=state/"reporting-epoch.json"
           # Workflow retries cannot reset the epoch a second time.
           previous=marker.read_text() if marker.exists() else None
+          existing=[p.name for p in drop.parent.glob("*.conf") if p!=drop]
+          if existing and drop.name<=max(existing):drop=drop.parent/(max(existing)+".zz-reporting-epoch.conf")
           previous_drop=drop.read_text() if drop.exists() else None
           if previous:
               prior=json.loads(previous)
@@ -135,8 +137,15 @@ jobs:
           started=datetime.fromtimestamp(epoch,timezone.utc).isoformat()
           atomic(marker,json.dumps(dict(schema=1,start_epoch=epoch,request_sha=sys.argv[1],start_utc=started)))
           try:
-              atomic(drop,"[Service]\nWorkingDirectory="+str(stage)+"\nEnvironment=PYTHONPATH="+pp+"\n")
-              ctl("daemon-reload");ctl("restart",dash)
+              # Pin the documented local-only dashboard launcher to the staged app.
+              # The writer and collector units are not modified.
+              assert all(re.fullmatch(r"[A-Za-z0-9_./:-]+",str(x)) for x in (stage,py,pp))
+              launch=str(py)+" -m uvicorn dashboard_v2:app --app-dir "+str(stage)+" --host 127.0.0.1 --port 8765 --workers 1 --no-access-log --no-proxy-headers"
+              atomic(drop,"[Service]\nWorkingDirectory="+str(stage)+"\nEnvironment=PYTHONPATH="+pp+"\nExecStart=\nExecStart="+launch+"\n")
+              ctl("daemon-reload")
+              assert Path(ctl("show",dash,"-p","WorkingDirectory","--value")).resolve()==stage.resolve(),"dashboard_workdir_override_not_effective"
+              assert str(stage) in ctl("show",dash,"-p","ExecStart","--value"),"dashboard_execstart_override_not_effective"
+              ctl("restart",dash)
               deadline=time.monotonic()+150
               verified=False
               while time.monotonic()<deadline:
