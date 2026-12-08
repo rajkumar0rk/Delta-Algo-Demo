@@ -1,0 +1,92 @@
+name: XAUT R19 Subaccount 1 Demo readiness (read only)
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/preflight-xaut-r19-subaccount1.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps-migration
+  cancel-in-progress: false
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      HOST: ${{ secrets.TARGET_VPS_HOST }}
+      USERNAME: ${{ secrets.TARGET_VPS_USER }}
+      KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      KNOWN: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - name: Verify XAUT Demo product and Subaccount 1 without writes
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$KEY" > "$d/key"
+          printf '%s\n' "$KNOWN" > "$d/known"
+          ssh -i "$d/key" -o "UserKnownHostsFile=$d/known" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 "$USERNAME@$HOST" 'bash -s' <<'REMOTE'
+          set -Eeuo pipefail
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          root="$HOME/delta-algo-demo"
+          app="$(systemctl --user show delta-algo-demo-lead-lag-subaccount1.service -p WorkingDirectory --value)"
+          test -n "$app"
+          test -d "$app"
+          cd "$app"
+          "$root/current/vps-btc-ema-st/.venv/bin/python" - <<'PY'
+          import json, math, os, sys
+          from pathlib import Path
+          from lead_lag_demo_orders import private_credentials, verify_account, DEMO, DemoSession
+          from public_market import validate_futures_quote
+          root=Path.home()/"delta-algo-demo"
+          stage="credentials"
+          a=b=None
+          class ReadOnlyDemo(DemoSession):
+              def request(self, method, url, *args, **kwargs):
+                  if method.upper() != "GET":
+                      raise RuntimeError("read_only")
+                  return super().request(method, url, *args, **kwargs)
+          def readonly(api):
+              api.session.close()
+              api.session=ReadOnlyDemo()
+          try:
+              a,uid=private_credentials(root/"shared/lane-env/multi_btc_a.env")
+              b,uid2=private_credentials(root/"shared/lane-env/multi_btc_b.env")
+              readonly(a);readonly(b)
+              stage="account_identity"
+              if str(b.account_identity()["user_id"])!=uid2:raise ValueError("other_account_mismatch")
+              manifest=json.loads((root/"shared/lead-lag-subaccount1/ownership.json").read_text())
+              verify_account(a,uid,str(manifest["main_uid"]),uid2)
+              print("XAUT_R19_ACCOUNT_VERIFIED demo_only=true isolated=true",flush=True)
+              stage="demo_product"
+              p=a.product("XAUTUSD")
+              if not isinstance(p,dict):raise ValueError("invalid_product")
+              report=dict(symbol=p.get("symbol"),operational=p.get("trading_status")=="operational",contract_value=float(p["contract_value"]),tick_size=float(p["tick_size"]),perpetual=p.get("contract_type")=="perpetual_futures",quanto=p.get("is_quanto"))
+              print("XAUT_R19_PRODUCT",json.dumps(report),flush=True)
+              if report["symbol"]!="XAUTUSD" or not report["operational"] or report["contract_value"]!=.001 or report["tick_size"]!=.01 or not report["perpetual"] or report["quanto"] is not False:raise ValueError("contract_mismatch")
+              pid=int(p["id"])
+              stage="exposure"
+              pos=a.position(pid)
+              positions=pos if isinstance(pos,list) else [pos]
+              flat=all(float(x["size"])==0 for x in positions)
+              no_orders=not a.open_orders(pid)
+              stage="leverage"
+              lev=float(a.get_leverage(pid)["leverage"])
+              print("XAUT_R19_EXPOSURE",json.dumps(dict(flat=flat,no_open_orders=no_orders,leverage=lev,leverage_change_required=lev!=1)),flush=True)
+              stage="quote"
+              _,_,q=validate_futures_quote(a.ticker("XAUTUSD"),"XAUTUSD",max_age=5,max_spread_pct=.30)
+              print("XAUT_R19_QUOTE",json.dumps(dict(quote_valid=True,depth_one_lot=min(q["bid_size"],q["ask_size"])>=1,spread_pct=q["spread_pct"])),flush=True)
+              if not flat or not no_orders:raise ValueError("existing_exposure")
+              print("XAUT_R19_PREFLIGHT_COMPLETE orders_enabled=false leverage_unchanged=true",flush=True)
+          except Exception as exc:
+              print("XAUT_R19_PREFLIGHT_BLOCKED",stage,type(exc).__name__,flush=True)
+              sys.exit(1)
+          finally:
+              for api in (a,b):
+                  if api is not None:api.session.close()
+          PY
+          REMOTE
