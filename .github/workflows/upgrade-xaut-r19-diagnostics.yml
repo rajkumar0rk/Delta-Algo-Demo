@@ -53,7 +53,7 @@ jobs:
   deploy:
     needs: test
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 12
     env:
       HOST: ${{ secrets.TARGET_VPS_HOST }}
       USERNAME: ${{ secrets.TARGET_VPS_USER }}
@@ -75,3 +75,6 @@ jobs:
           ssh "${opts[@]}" "$host" "umask 077; mkdir -p \$HOME/delta-algo-demo/releases/$GITHUB_SHA/xaut-diagnostics"
           scp "${opts[@]}" vps-btc-ema-st/xaut_r19_demo_writer.py deploy/upgrade_xaut_r19_diagnostics.py "$host:delta-algo-demo/releases/$GITHUB_SHA/xaut-diagnostics/"
           ssh "${opts[@]}" "$host" "\$HOME/delta-algo-demo/current/vps-btc-ema-st/.venv/bin/python \$HOME/delta-algo-demo/releases/$GITHUB_SHA/xaut-diagnostics/upgrade_xaut_r19_diagnostics.py '$GITHUB_SHA'"
+          ssh "${opts[@]}" "$host" "umask 077; mkdir -p \$HOME/delta-algo-demo/releases/$GITHUB_SHA/xaut-dashboard"
+          scp "${opts[@]}" vps-btc-ema-st/dashboard_xaut_r19_subaccount1.py deploy/activate_xaut_r19_dashboard.py "$host:delta-algo-demo/releases/$GITHUB_SHA/xaut-dashboard/"
+          ssh "${opts[@]}" "$host" "\$HOME/delta-algo-demo/current/vps-btc-ema-st/.venv/bin/python \$HOME/delta-algo-demo/releases/$GITHUB_SHA/xaut-dashboard/activate_xaut_r19_dashboard.py '$GITHUB_SHA'"
