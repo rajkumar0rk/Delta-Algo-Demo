@@ -1,6 +1,11 @@
 //! Allocation-free signal kernels and explicit order-intent lifecycle.
 //! Shadow/test only: no network client, credentials or exchange order submission.
 #![forbid(unsafe_code)]
+pub mod book;
+pub mod durable;
+pub mod signing;
+pub mod indicators;
+pub mod retest;
 pub const NS: u64 = 1_000_000_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Asset { Btc, Eth, Xaut }
