@@ -1,0 +1,26 @@
+name: Rust engine migration - shadow validation
+on:
+  push:
+    branches: [rust-engine-migration]
+    paths: ['rust-engine/**', '.github/workflows/rust-engine-ci.yml']
+  pull_request:
+    paths: ['rust-engine/**', '.github/workflows/rust-engine-ci.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  shadow:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust build and unit tests
+        working-directory: rust-engine
+        run: |
+          rustc --version
+          cargo test
+          cargo build --release
+      - name: Deterministic Python parity
+        run: python3 rust-engine/parity.py rust-engine/target/release/delta-rust-engine
+      - name: In-memory latency benchmark
+        run: rust-engine/target/release/delta-rust-engine bench

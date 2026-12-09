@@ -1,0 +1,44 @@
+use delta_rust_engine::{lead_lag,r19,r6,Action,Asset,Quote,Sample,Oi};
+use std::{hint::black_box,io::{self,BufRead},time::Instant};
+fn quote(v:&[f64])->Quote{Quote{at:v[0],observed:v[1],bid:v[2],ask:v[3],bid_size:v[4],ask_size:v[5]}}
+fn main(){
+    match std::env::args().nth(1).as_deref(){
+        Some("parity")=>{
+            for line in io::stdin().lock().lines(){
+                let line=line.expect("stdin");
+                let mut fields=line.split_whitespace();
+                let kind=fields.next().expect("kind");
+                let v:Vec<f64>=fields.map(|x|x.parse().expect("number")).collect();
+                match kind{
+                    "BTC"|"ETH"=>println!("{}",lead_lag(if kind=="BTC"{Asset::Btc}else{Asset::Eth},v[0] as i8,quote(&v[2..8]),quote(&v[8..14]),v[1]).name()),
+                    "R19"=>{
+                        let rows:Vec<_>=v[2..].chunks_exact(3).map(|r|Sample{at:r[0] as u64,mid:r[1],signed:r[2]}).collect();
+                        let f=r19(&rows,v[0],v[1]);println!("{} {}",u8::from(f.ready),f.side);
+                    },
+                    "R6"=>{
+                        let n=v[1] as usize;let end=2+3*n;
+                        let rows:Vec<_>=v[2..end].chunks_exact(3).map(|r|Sample{at:r[0] as u64,mid:r[1],signed:r[2]}).collect();
+                        let oi:Vec<_>=v[end..].chunks_exact(2).map(|r|Oi{at:r[0] as u64,value:r[1]}).collect();
+                        println!("{}",r6(&rows,&oi,v[0] as u64));
+                    },
+                    _=>panic!("unknown fixture")
+                }
+            }
+        },
+        Some("bench")=>{
+            let q=Quote{at:99.,observed:99.1,bid:80000.,ask:80001.,bid_size:5.,ask_size:5.};
+            let b=Quote{bid:80101.,ask:80102.,..q};
+            let n=2_000_000;
+            let start=Instant::now();let mut count=0;
+            for _ in 0..n {count+=u64::from(black_box(lead_lag(Asset::Btc,0,black_box(b),black_box(q),black_box(100.)))==Action::OpenLong);}
+            println!("lead_lag_mean_ns={:.2} iterations={} checksum={}",start.elapsed().as_nanos() as f64/n as f64,n,count);
+            let mut rows=[Sample::default();261];
+            for (i,r) in rows.iter_mut().enumerate(){*r=Sample{at:(i as u64+1)*15_000_000_000,mid:100.+i as f64*0.001,signed:if i%2==0{10.}else{-1.}};}
+            let n=100_000;let start=Instant::now();let mut ready=0;
+            for _ in 0..n{ready+=u64::from(black_box(r19(black_box(&rows),100.25,100.26)).ready);}
+            println!("r19_mean_ns={:.2} iterations={} checksum={}",start.elapsed().as_nanos() as f64/n as f64,n,ready);
+            println!("SCOPE=in-memory kernels only; excludes feeds, signing, persistence, networking and exchange fills");
+        },
+        _=>{eprintln!("Shadow-only engine. Commands: parity | bench");std::process::exit(2);}
+    }
+}
