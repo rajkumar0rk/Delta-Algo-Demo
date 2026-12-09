@@ -51,6 +51,7 @@ def source(path, now):
     book_fresh=(h.get("book_verified") is True
            and h.get("market_data_status")=="healthy"
            and 0<=now-float(h["now"])<=MAX_HEARTBEAT_AGE
+           and h.get("last_trade_at") is not None
            and 0<=now-float(h["last_trade_at"])<=MAX_HEARTBEAT_AGE)
     sample_count=int((h.get("flow_metrics") or {}).get("sample_count",h.get("sample_count",0)))
     last_gap=None
@@ -60,11 +61,11 @@ def source(path, now):
         reason=next((x for x in categories if x.lower() in raw.lower()),"other_public_feed_gap")
         last_gap=dict(id=gap[0],at=gap[1],reason=reason.replace(" ","_").lower())
     hb_age=now-float(h["now"])
-    trade_age=now-float(h["last_trade_at"])
-    reason=("heartbeat_stale" if not 0<=hb_age<=MAX_HEARTBEAT_AGE else "book_stale" if not 0<=trade_age<=MAX_HEARTBEAT_AGE else "book_unverified" if not book_fresh else "insufficient_samples" if sample_count<REQUIRED_SAMPLES else "sample_window_invalid" if h.get("signal_ready") is not True else "signal_ready")
+    trade_age=now-float(h["last_trade_at"]) if h.get("last_trade_at") is not None else None
+    reason=("heartbeat_stale" if not 0<=hb_age<=MAX_HEARTBEAT_AGE else "book_stale" if trade_age is None or not 0<=trade_age<=MAX_HEARTBEAT_AGE else "book_unverified" if not book_fresh else "insufficient_samples" if sample_count<REQUIRED_SAMPLES else "sample_window_invalid" if h.get("signal_ready") is not True else "signal_ready")
     return dict(fresh=book_fresh and h.get("signal_ready") is True,book_fresh=book_fresh,gaps=int(h["gaps"]),at=float(h["now"]),
-                last_trade_at=float(h["last_trade_at"]),signal=s.get("last_signal"),reason=reason,
-                samples=sample_count,required_samples=REQUIRED_SAMPLES,heartbeat_age_s=round(hb_age,3),book_age_s=round(trade_age,3),last_gap=last_gap)
+                last_trade_at=float(h["last_trade_at"]) if h.get("last_trade_at") is not None else 0.,signal=s.get("last_signal"),reason=reason,
+                samples=sample_count,required_samples=REQUIRED_SAMPLES,heartbeat_age_s=round(hb_age,3),book_age_s=round(trade_age,3) if trade_age is not None else None,last_gap=last_gap)
 
 def valid_signal(feed, cursor, now):
     if not feed or not feed["fresh"] or not isinstance(feed.get("signal"),dict):return None
