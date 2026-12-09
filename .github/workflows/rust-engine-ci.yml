@@ -22,5 +22,7 @@ jobs:
           cargo build --release
       - name: Deterministic Python parity
         run: python3 rust-engine/parity.py rust-engine/target/release/delta-rust-engine
+      - name: Execution and native bracket parity
+        run: python3 rust-engine/execution_parity.py rust-engine/target/release/delta-rust-engine
       - name: In-memory latency benchmark
         run: rust-engine/target/release/delta-rust-engine bench
