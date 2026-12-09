@@ -1,0 +1,47 @@
+name: Guarded native Rust XAUT Demo cutover
+on:
+  workflow_dispatch:
+    inputs:
+      activate_demo:
+        description: 'Activate only XAUT R19 Demo writer after all tests and shadow checks'
+        type: boolean
+        default: false
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps-migration
+  cancel-in-progress: false
+jobs:
+  cutover:
+    if: github.ref_name == 'rust-engine-migration' && inputs.activate_demo
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    env:
+      HOST: ${{ secrets.TARGET_VPS_HOST }}
+      USERNAME: ${{ secrets.TARGET_VPS_USER }}
+      KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      KNOWN: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test exact release
+        working-directory: rust-engine
+        run: |
+          cargo test
+          cargo build --release
+          python3 parity.py target/release/delta-rust-engine
+          python3 -m py_compile tools/cutover_xaut.py
+      - name: Verify shadow and activate only when safe
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$KEY" > "$d/key"
+          printf '%s\n' "$KNOWN" > "$d/known"
+          opts=(-i "$d/key" -o "UserKnownHostsFile=$d/known" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15)
+          host="$USERNAME@$HOST"
+          ssh "${opts[@]}" "$host" "umask 077; mkdir -p \$HOME/delta-algo-demo/releases/$GITHUB_SHA/rust-shadow"
+          scp "${opts[@]}" rust-engine/target/release/delta-rust-engine rust-engine/tools/cutover_xaut.py rust-engine/tools/auth_reference.py "$host:delta-algo-demo/releases/$GITHUB_SHA/rust-shadow/"
+          ssh "${opts[@]}" "$host" "set -eu; umask 077; cd \$HOME/delta-algo-demo/releases/$GITHUB_SHA/rust-shadow; chmod 700 delta-rust-engine; timeout 25s \$HOME/delta-algo-demo/current/vps-btc-ema-st/.venv/bin/python auth_reference.py; timeout 120s ./delta-rust-engine demo-read-preflight \$HOME/delta-algo-demo; timeout 120s ./delta-rust-engine xaut-shadow \$HOME/delta-algo-demo; python3 cutover_xaut.py '$GITHUB_SHA' --activate-xaut-demo"

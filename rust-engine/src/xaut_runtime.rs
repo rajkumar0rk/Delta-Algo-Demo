@@ -16,6 +16,9 @@ fn sql<T>(r:rusqlite::Result<T>)->R<T>{r.map_err(|_|"journal_io".into())}
 fn parse(s:&str)->R<Value>{serde_json::from_str(s).map_err(|_|"journal_schema".into())}
 fn n(v:&Value)->R<f64>{number(v).ok_or("invalid_number".into())}
 fn u(v:&Value)->R<u64>{let x=n(v)?;need(x>=0.&&x.fract()==0.&&x<9e15,"invalid_integer")?;Ok(x as u64)}
+fn opaque_id(v:&Value)->Option<String>{
+    v.as_u64().map(|n|n.to_string()).or_else(||v.as_str().filter(|s|!s.is_empty()&&s.len()<=128&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')).map(str::to_owned))
+}
 fn signed(v:&Value)->R<i64>{let x=n(v)?;need(x.fract()==0.&&x.abs()<9e15,"invalid_integer")?;Ok(x as i64)}
 fn side(v:&Value)->R<i64>{match v.as_str(){Some("buy")=>Ok(1),Some("sell")=>Ok(-1),_=>Err("invalid_side".into())}}
 fn lock(p:&Path)->R<File>{let f=OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(p).map_err(|_|"lock_open")?;f.try_lock_exclusive().map_err(|_|"owner_lock_busy")?;Ok(f)}
@@ -130,7 +133,7 @@ fn fill_proof(api:&DemoReader,pid:u64,pending:&Value,current:i64)->R<Option<Valu
     let count=1-unfilled;let d=side(&p["side"])?;
     let before=if p["reduce_only"]==true{-d}else{0};
     if current!=before+d*count as i64{return Ok(None);}
-    let oid=id(&o["id"]).ok_or("order_id_missing")?;
+    let oid=opaque_id(&o["id"]).ok_or("order_id_missing")?;
     let start=n(&pending["created"])?-10.;
     need(start>0.,"invalid_fill_start")?;
     let mut cursor=String::new();let mut seen=std::collections::HashSet::new();let mut fills=std::collections::BTreeMap::<String,Value>::new();
@@ -141,8 +144,8 @@ fn fill_proof(api:&DemoReader,pid:u64,pending:&Value,current:i64)->R<Option<Valu
         let rows=data["result"].as_array().ok_or("fill_schema")?;
         for r in rows{
             need(u(&r["product_id"])?==pid,"fill_product")?;
-            if id(&r["order_id"]).as_deref()!=Some(oid.as_str()){continue;}
-            let fid=id(&r["id"]).ok_or("fill_id")?;
+            if opaque_id(&r["order_id"]).as_deref()!=Some(oid.as_str()){continue;}
+            let fid=opaque_id(&r["id"]).ok_or("fill_id")?;
             let ts=chrono::DateTime::parse_from_rfc3339(r["created_at"].as_str().ok_or("fill_time")?).map_err(|_|"fill_time")?;
             if ts.timestamp_micros() as f64/1e6<start{continue;}
             let size=u(&r["size"])?;let price=n(&r["price"])?;let commission=n(&r["commission"])?;
@@ -253,7 +256,10 @@ pub fn run(root:&Path)->R<()>{
         let result=if identity.elapsed()>=Duration::from_secs(60){
             match r.api.identity(){Ok(v) if v==uid=>{identity=Instant::now();r.step(f.as_ref(),t)},_=>Err("identity_unverified".into())}
         }else{r.step(f.as_ref(),t)};
-        let (status,reason,error)=match result{Ok(s)=>(s,if matches!(s,"ready"|"warming"|"degraded"){f.as_ref().map(|x|x.reason).unwrap_or("source_unavailable").to_owned()}else{s.to_owned()},None),Err(e)=>("blocked",e.clone(),Some(e))};
+        // A journal I/O failure is process-fatal, not a transient opportunity
+        // to submit another intent from a possibly divergent in-memory state.
+        if let Err(e)=&result{if matches!(e.as_str(),"journal_io"|"state_missing"|"pending_order_missing"){return Err(e.clone());}}
+        let (status,reason,error)=match result{Ok(s)=>(s,if matches!(s,"ready"|"warming"|"degraded"){f.as_ref().map(|x|x.reason).unwrap_or("source_unavailable").to_owned()}else{s.to_owned()},None),Err(e)=>(if e.starts_with("HTTP_")||e.starts_with("post_")||matches!(e.as_str(),"timeout"|"transport_error"|"api_rejected"){"api_error"}else{"blocked"},e.clone(),Some(e))};
         let key=format!("{status}:{reason}");let changed=key!=previous;
         if changed{
             r.j.diagnostic("status_transition",&reason,json!({"status":status,"previous_duration_s":now()-since,"sample_count":f.as_ref().map(|x|x.samples),"required_samples":261,"gaps":f.as_ref().map(|x|x.gaps)}))?;
@@ -266,7 +272,7 @@ pub fn run(root:&Path)->R<()>{
             let temp=dir.join("health.rust.tmp");std::fs::write(&temp,h.to_string()).map_err(|_|"health_write")?;std::fs::rename(temp,dir.join("health.json")).map_err(|_|"health_replace")?;
             last_report=Instant::now();
         }
-        std::thread::sleep(Duration::from_millis(if !r.j.s["active"].is_null()||!r.j.s["pending"].is_null()||matches!(status,"blocked"|"degraded"){2000}else{250}));
+        std::thread::sleep(Duration::from_millis(if !r.j.s["active"].is_null()||!r.j.s["pending"].is_null()||matches!(status,"blocked"|"degraded"|"api_error"){2000}else{250}));
     }
     Ok(())
 }
