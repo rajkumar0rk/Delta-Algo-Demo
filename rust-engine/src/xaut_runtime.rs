@@ -93,11 +93,22 @@ impl Journal{
         sql(tx.commit())?;self.s=next;Ok(())
     }
 }
+fn verify_position_product(p:&Value,pid:u64,size:i64,margined:Option<&Value>)->R<()>{
+    if let Some(product)=p.get("product_id"){return need(u(product).ok()==Some(pid),"position_product");}
+    if size==0{return Ok(());}
+    let rows=margined.and_then(Value::as_array).ok_or("margined_position_schema")?;
+    let matches:Vec<_>=rows.iter().filter(|r|u(&r["product_id"]).ok()==Some(pid)).collect();
+    need(matches.len()==1,"margined_position_identity")?;
+    let a=number(&p["entry_price"]).ok_or("position_entry_price")?;
+    let c=number(&matches[0]["entry_price"]).ok_or("margined_entry_price")?;
+    need(a>0.&&c>0.&&(a-c).abs()<=1e-8*a.max(c)&&signed(&matches[0]["size"])?==size,"margined_position_mismatch")
+}
 fn account(api:&DemoReader,pid:u64)->R<(i64,Vec<Value>)>{
     let p=api.get("/v2/positions",&format!("?product_id={pid}"),false)?;
     let p=if let Some(rows)=p.as_array(){if rows.is_empty(){json!({"size":0})}else{need(rows.len()==1,"position_schema")?;rows[0].clone()}}else{p};
     let size=signed(&p["size"]).map_err(|_|"position_size_missing_or_invalid")?;need(size.abs()<=1,"foreign_position_size")?;
-    if size!=0{need(u(&p["product_id"])?==pid,"position_product")?;}
+    let margined=if size!=0&&p.get("product_id").is_none(){Some(api.get("/v2/positions/margined","",false)?)}else{None};
+    verify_position_product(&p,pid,size,margined.as_ref())?;
     let o=api.get("/v2/orders",&format!("?product_ids={pid}&states=open%2Cpending"),false)?;
     let rows=o.as_array().ok_or("orders_schema")?;
     for r in rows{need(u(&r["product_id"])?==pid,"order_product")?;}
@@ -232,8 +243,9 @@ pub fn shadow(root:&Path)->R<()>{
     let _=wallet(&api)?;
     let end=parse(&sql(db.query_row("SELECT data FROM state WHERE id=1",[],|r|r.get::<_,String>(0)))?)?;
     let stable=s==end;
+    let pending_proof=if stable&&!s["pending"].is_null()&&orders.is_empty(){fill_proof(&api,pid,&s["pending"],size)?.is_some()}else{false};
     let inventory_match=stable&&s["pending"].is_null()&&size==s["active"]["side"].as_i64().unwrap_or(0)&&orders.is_empty();
-    println!("{}",json!({"event":"rust_xaut_shadow","book_healthy":f.book,"signal_ready":f.ready,"samples":f.samples,"gaps":f.gaps,"reason":f.reason,"owned_position":!s["active"].is_null(),"pending":!s["pending"].is_null(),"preserved_trades":trades,"inventory_match":inventory_match,"stable_snapshot":stable,"leverage_verified":true,"orders_enabled":false}));
+    println!("{}",json!({"event":"rust_xaut_shadow","book_healthy":f.book,"signal_ready":f.ready,"samples":f.samples,"gaps":f.gaps,"reason":f.reason,"owned_position":!s["active"].is_null(),"pending":!s["pending"].is_null(),"preserved_trades":trades,"inventory_match":inventory_match,"original_pending_proof_verified":pending_proof,"stable_snapshot":stable,"leverage_verified":true,"orders_enabled":false}));
     Ok(())
 }
 pub fn run(root:&Path)->R<()>{
@@ -284,6 +296,15 @@ pub fn run(root:&Path)->R<()>{
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn scoped_position_without_product_requires_independent_match(){
+        let p=json!({"size":-1,"entry_price":"3700.10"});
+        let m=json!([{"product_id":7,"size":-1,"entry_price":"3700.1"}]);
+        assert!(verify_position_product(&p,7,-1,Some(&m)).is_ok());
+        assert!(verify_position_product(&p,7,-1,None).is_err());
+        assert!(verify_position_product(&p,8,-1,Some(&m)).is_err());
+        assert!(verify_position_product(&p,7,1,Some(&m)).is_err());
+        assert!(verify_position_product(&json!({"product_id":8,"size":-1}),7,-1,Some(&m)).is_err());
+    }
     #[test]fn missing_ticker_fields_are_specific_and_fail_closed(){
         let mut q=json!({"symbol":"XAUTUSD","close":3700.,"mark_price":3700.,"timestamp":100.,"quotes":{"best_bid":3700.,"best_ask":3700.1,"bid_size":1.,"ask_size":1.}});
         assert!(quote_fields(&q,true,100.).is_ok());q["quotes"]["ask_size"]=Value::Null;assert_eq!(quote_fields(&q,true,100.).unwrap_err(),"ticker_ask_depth_unavailable");q["close"]=Value::Null;assert_eq!(quote_fields(&q,false,100.).unwrap_err(),"ticker_close_missing_or_invalid");
