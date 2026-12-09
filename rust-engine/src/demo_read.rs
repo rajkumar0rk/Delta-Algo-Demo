@@ -3,7 +3,7 @@
 use crate::signing::{signature,DEMO_HOST};
 use reqwest::blocking::Client;
 use serde_json::{Value,json};
-use std::{path::Path,time::{Duration,SystemTime,UNIX_EPOCH}};
+use std::{io::Read as IoRead,path::Path,time::{Duration,SystemTime,UNIX_EPOCH}};
 use std::os::unix::fs::{MetadataExt,PermissionsExt};
 struct Credentials{key:String,secret:String,uid:String}
 fn credentials(path:&Path)->Result<Credentials,&'static str>{
@@ -31,7 +31,9 @@ fn number(v:&Value)->Option<f64>{v.as_f64().or_else(||v.as_str()?.parse().ok()).
 impl DemoReader{
     fn open(path:&Path)->Result<Self,String>{
         let creds=credentials(path).map_err(str::to_owned)?;
-        let http=Client::builder().redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(12)).pool_idle_timeout(Duration::from_secs(60)).no_proxy().build().map_err(|_|"http_client")?;
+        let mut headers=reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::ACCEPT,reqwest::header::HeaderValue::from_static("application/json"));
+        let http=Client::builder().default_headers(headers).user_agent("delta-rust-engine/0.1.0").redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(12)).pool_idle_timeout(Duration::from_secs(60)).no_proxy().build().map_err(|_|"http_client")?;
         Ok(Self{http,creds})
     }
     fn read(&self,route:Read)->Result<Value,String>{
@@ -48,7 +50,14 @@ impl DemoReader{
                         if v["success"]!=Value::Bool(true){return Err("api_rejected".into());}
                         return v.get("result").cloned().ok_or("missing_result".into());
                     }
-                    if ![429,500,502,503,504].contains(&status)||attempt==2{return Err(format!("HTTP_{status}"));}
+                    if ![429,500,502,503,504].contains(&status)||attempt==2{
+                        let is_json=r.headers().get(reqwest::header::CONTENT_TYPE).and_then(|x|x.to_str().ok()).is_some_and(|x|x.contains("json"));
+                        let mut body=Vec::new();
+                        let _=r.take(65536).read_to_end(&mut body);
+                        let category=classify_error(status,is_json,&body);
+                        println!("{}",json!({"event":"demo_read_rejected","endpoint":path,"http_status":status,"category":category,"attempt":attempt+1,"orders_enabled":false}));
+                        return Err(format!("HTTP_{status}:{path}:{category}"));
+                    }
                 }
                 Err(e)=>{if !e.is_timeout()||attempt==2{return Err(if e.is_timeout(){"timeout"}else{"transport_error"}.into());}}
             }
@@ -75,9 +84,28 @@ pub fn preflight(root:&Path)->Result<(),String>{
     let main=id(&owner["main_uid"]).ok_or("main_identity")?;
     let a=DemoReader::open(&root.join("shared/lane-env/multi_btc_a.env"))?;
     let b=DemoReader::open(&root.join("shared/lane-env/multi_btc_b.env"))?;
-    let u1=a.identity()?;let u2=b.identity()?;
+    let u1=a.identity().map_err(|e|format!("subaccount1:{e}"))?;let u2=b.identity().map_err(|e|format!("subaccount2:{e}"))?;
     if u1==u2||main==u1||main==u2{return Err("account_isolation_unverified".into());}
-    let (p,o)=a.exposure()?;
+    let (p,o)=a.exposure().map_err(|e|format!("subaccount1_exposure:{e}"))?;
     println!("{}",json!({"event":"rust_demo_read_preflight","subaccount1_verified":true,"subaccount2_verified":true,"distinct_from_recorded_main":true,"margin_mode":"isolated","subaccount1_nonzero_positions":p,"subaccount1_open_orders":o,"orders_enabled":false}));
     Ok(())
 }
+
+fn classify_error(status:u16,is_json:bool,body:&[u8])->&'static str{
+    // Never emit raw response, error messages, keys, identifiers or HTML.
+    if let Ok(v)=serde_json::from_slice::<Value>(body){
+        let e=v.get("error").unwrap_or(&v).to_string().to_ascii_lowercase();
+        if e.contains("ip")&&["whitelist","allowlist","restrict","mismatch","not authorized","not permitted","invalid_ip"].iter().any(|s|e.contains(s)){return "ip_restriction";}
+        if e.contains("signature"){return "signature_rejected";}
+        if e.contains("timestamp"){return "timestamp_rejected";}
+        if e.contains("api_key")||e.contains("api key"){return "api_key_rejected";}
+        if e.contains("permission"){return "permission_denied";}
+        return "api_error_unclassified";
+    }
+    if status==403&&!is_json{"non_json_forbidden"}else{"unclassified_response"}
+}
+#[cfg(test)]mod tests{use super::*;#[test]fn forbidden_classification(){
+    assert_eq!(classify_error(403,false,b"<html>Forbidden</html>"),"non_json_forbidden");
+    assert_eq!(classify_error(403,true,br#"{"error":{"code":"invalid_signature"}}"#),"signature_rejected");
+    assert_eq!(classify_error(403,true,br#"{"error":{"code":"ip_not_whitelisted"}}"#),"ip_restriction");
+}}
