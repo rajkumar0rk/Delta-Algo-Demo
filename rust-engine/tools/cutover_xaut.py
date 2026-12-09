@@ -42,10 +42,17 @@ lane_before=dashboard_lane()
 assert lane_before["service_state"]=="active","dashboard_service_unverified"
 flat,trades=journal()
 assert flat and not h["owned_size"] and not h["pending"],"cutover_deferred_owned_exposure"
-probe=subprocess.run([str(binary),"xaut-shadow",str(root)],check=True,capture_output=True,text=True,timeout=120)
+probe=subprocess.run([str(binary),"xaut-shadow",str(root)],capture_output=True,text=True,timeout=120)
+if probe.returncode:
+    # Rust errors are fixed categories, never raw API bodies or credentials.
+    for line in probe.stderr.splitlines():
+        if re.fullmatch(r"XAUT_RUNTIME_FAILURE [A-Za-z0-9_:/.-]{1,160}",line):
+            print("RUST_XAUT_PREFLIGHT_REJECTED",line,flush=True)
+    raise RuntimeError("rust_xaut_shadow_failed")
 evidence=json.loads(probe.stdout.splitlines()[-1])
 assert evidence["event"]=="rust_xaut_shadow" and evidence["inventory_match"] and evidence["leverage_verified"] and evidence["book_healthy"],"shadow_precondition"
 assert evidence["preserved_trades"]==trades
+print("RUST_XAUT_PREFLIGHT_OK",json.dumps({k:evidence[k] for k in ("book_healthy","signal_ready","samples","inventory_match","leverage_verified","preserved_trades")}),flush=True)
 dropdir=Path.home()/".config/systemd/user"/(unit+".d")
 dropdir.mkdir(exist_ok=True,parents=True)
 existing=[p.name for p in dropdir.glob("*.conf")]
