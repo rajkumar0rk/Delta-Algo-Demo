@@ -61,7 +61,7 @@ fn connect(host:&str)->Result<Ws,String>{
     tcp.set_nodelay(true).map_err(|_|"socket_nodelay")?;
     let config=WebSocketConfig::default().max_message_size(Some(2<<20)).max_frame_size(Some(2<<20));
     match tungstenite::client_tls_with_config(format!("wss://{host}"),tcp,Some(config),None){
-        Ok((ws,_))=>Ok(ws),Err(Error::Http(r))=>Err(format!("HTTP_{}",r.status().as_u16())),Err(_)=>Err("ws_handshake".into())
+        Ok((ws,_))=>Ok(ws),Err(tungstenite::HandshakeError::Failure(Error::Http(r)))=>Err(format!("HTTP_{}",r.status().as_u16())),Err(_)=>Err("ws_handshake".into())
     }
 }
 fn send(ws:&mut Ws,v:Value)->Result<(),String>{ws.send(Message::Text(v.to_string().into())).map_err(|_|"ws_send".into())}
