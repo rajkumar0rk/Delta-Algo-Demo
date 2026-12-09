@@ -1,0 +1,67 @@
+name: Diagnose XAUT R19 feed and Demo writer
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/diagnose-xaut-r19.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps-migration
+  cancel-in-progress: false
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      HOST: ${{ secrets.TARGET_VPS_HOST }}
+      USERNAME: ${{ secrets.TARGET_VPS_USER }}
+      KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      KNOWN: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - name: Inspect XAUT read-only health and signal evidence
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$KEY" > "$d/key"
+          printf '%s\n' "$KNOWN" > "$d/known"
+          ssh -i "$d/key" -o "UserKnownHostsFile=$d/known" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 "$USERNAME@$HOST" 'python3 -' <<'PY'
+          import os,json,subprocess,time,sqlite3
+          from pathlib import Path
+          os.environ.setdefault("XDG_RUNTIME_DIR",f"/run/user/{os.getuid()}")
+          os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS","unix:path="+os.environ["XDG_RUNTIME_DIR"]+"/bus")
+          root=Path.home()/"delta-algo-demo"
+          def out(tag,v):print(tag,json.dumps(v),flush=True)
+          def run(*a):return subprocess.run(a,capture_output=True,text=True,timeout=25).stdout.strip()
+          unit="delta-algo-demo-xaut-r19-subaccount1.service"
+          out("XAUT_UNIT",dict(l.split("=",1) for l in run("systemctl","--user","show",unit,"-p","ActiveState","-p","SubState","-p","NRestarts","-p","Result").splitlines() if "=" in l))
+          state=root/"shared/xaut-r19-subaccount1"
+          try:
+              h=json.loads((state/"health.json").read_text())
+              out("XAUT_WRITER",dict(age_s=round(time.time()-h["at"],2),**{k:h.get(k) for k in ("status","error","signal_ready","owned_size","pending","closed_trades","order_writing_enabled")}))
+          except Exception as e:out("XAUT_WRITER_UNAVAILABLE",type(e).__name__)
+          try:
+              p=root/"shared/state/demo/XAUT-FLOW-REVERSAL-R19-FROZEN/version_c.sqlite3"
+              with sqlite3.connect(p.as_uri()+"?mode=ro",uri=True,timeout=2) as db:
+                  h=json.loads(db.execute("SELECT payload FROM heartbeat WHERE id=1").fetchone()[0])
+                  s=json.loads(db.execute("SELECT payload FROM state WHERE id=1").fetchone()[0])
+              now=time.time()
+              out("XAUT_FEED",dict(heartbeat_age_s=round(now-float(h["now"]),2),last_trade_age_s=round(now-float(h["last_trade_at"]),2) if h.get("last_trade_at") else None,**{k:h.get(k) for k in ("profile","market_data_status","book_verified","signal_ready","gaps","flow_metrics","next_eligible_at","last_book_at","market_data_error")}))
+              out("XAUT_SOURCE_STATE",dict(position=bool(s.get("position")),pending=bool(s.get("pending")),last_signal_at=(s.get("last_signal") or {}).get("at"),cool=s.get("cool")))
+          except Exception as e:out("XAUT_SOURCE_UNAVAILABLE",type(e).__name__)
+          try:
+              with sqlite3.connect((state/"XAUT.sqlite3").as_uri()+"?mode=ro",uri=True,timeout=2) as db:
+                  s=json.loads(db.execute("SELECT data FROM state WHERE id=1").fetchone()[0])
+                  out("XAUT_JOURNAL",dict(active=bool(s["active"]),pending=bool(s["pending"]),gap=s["gap"],orders=db.execute("SELECT count(*) FROM orders").fetchone()[0],closed_trades=db.execute("SELECT count(*) FROM trades").fetchone()[0]))
+          except Exception as e:out("XAUT_JOURNAL_UNAVAILABLE",type(e).__name__)
+          lines=run("journalctl","--user","-u",unit,"-n","40","--no-pager","-o","cat").splitlines()
+          out("XAUT_RECENT_STATUS",[l for l in lines if l.startswith(("XAUT_R19_DEMO ","XAUT_R19_START_BLOCKED "))][-20:])
+          import urllib.request
+          try:
+              with urllib.request.urlopen("http://127.0.0.1:8765/api/dashboard",timeout=25) as r:d=json.load(r)
+              out("XAUT_DASHBOARD",[{k:l.get(k) for k in ("id","state","service_state","service_substate","market_data_status","market_data_error","heartbeat_age_seconds","pending")} for l in d["lanes"] if l["id"].startswith("XAUT")])
+          except Exception as e:out("XAUT_DASHBOARD_UNAVAILABLE",type(e).__name__)
+          PY
