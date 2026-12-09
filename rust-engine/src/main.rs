@@ -27,6 +27,12 @@ fn main(){
             let seconds:u64=a.next().expect("seconds").parse().expect("number");
             match delta_rust_engine::relay::observe(&asset,seconds){Ok(())=>{},Err(e)=>{eprintln!("SHADOW_RELAY_FAILURE {e}");std::process::exit(1);}}
         },
+        Some("oi-paper-parity")=>{
+            for line in io::stdin().lock().lines(){
+                let value:serde_json::Value=serde_json::from_str(&line.expect("stdin")).expect("fixture");
+                match delta_rust_engine::oi_paper::fixture(&value){Ok(v)=>println!("{v}"),Err(e)=>{eprintln!("OI_PAPER_FIXTURE {e}");std::process::exit(1);}}
+            }
+        },
         Some("r19-paper-parity")=>{
             for line in io::stdin().lock().lines(){
                 let value:serde_json::Value=serde_json::from_str(&line.expect("stdin")).expect("fixture");
