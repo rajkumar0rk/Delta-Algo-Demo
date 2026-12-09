@@ -11,6 +11,11 @@ fn main(){
             };
             if let Err(e)=result{eprintln!("XAUT_RUNTIME_FAILURE {e}");std::process::exit(1);}
         },
+        Some("demo-ws-shadow")=>{
+            let mut a=std::env::args().skip(2);let root=std::path::PathBuf::from(a.next().expect("root"));
+            let seconds:u64=a.next().expect("seconds").parse().expect("number");
+            if let Err(e)=delta_rust_engine::demo_ws::shadow(&root,seconds){eprintln!("DEMO_WS_SHADOW_FAILED {e}");std::process::exit(1);}
+        },
         Some("demo-read-preflight")=>{
             let mut a=std::env::args().skip(2);
             let root=std::path::PathBuf::from(a.next().expect("root directory"));

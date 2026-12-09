@@ -97,6 +97,10 @@ impl DemoReader{
         if data["success"]!=Value::Bool(true){return Err("post_rejected_reconcile_required".into());}
         Ok(())
     }
+    pub(crate) fn private_ws_auth(&self)->Result<Value,String>{
+        let ts=SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_|"clock")?.as_secs();
+        Ok(json!({"type":"key-auth","payload":{"api-key":self.creds.key,"timestamp":ts,"signature":signature(self.creds.secret.as_bytes(),"GET",ts,"/live","","")}}))
+    }
     fn exposure(&self)->Result<(usize,usize),String>{
         let p=self.read(Read::Positions)?;let o=self.read(Read::Orders)?;
         let p=p.as_array().ok_or("position_schema")?;let o=o.as_array().ok_or("order_schema")?;
