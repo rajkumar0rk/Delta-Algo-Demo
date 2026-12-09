@@ -4,9 +4,42 @@ Never print credential, account ID, client order ID, raw order or fill bodies.
 import os,sys,time,json,sqlite3,math
 from pathlib import Path
 root=Path.home()/"delta-algo-demo"
-sys.path.insert(0,str(root/"current/vps-btc-ema-st"))
-from lead_lag_demo_orders import private_credentials
-api,uid=private_credentials(root/"shared/lane-env/multi_btc_a.env")
+import hmac,hashlib
+from urllib.parse import urlencode
+import requests
+from dotenv import dotenv_values
+p=root/"shared/lane-env/multi_btc_a.env"
+st=p.lstat()
+assert p.is_file() and not p.is_symlink() and st.st_uid==os.getuid() and st.st_mode&0o077==0
+env=dotenv_values(p,interpolate=False);uid=env["EXPECTED_DELTA_ACCOUNT_ID"]
+assert uid.isdigit() and env["DELTA_DEMO_API_KEY"] and env["DELTA_DEMO_API_SECRET"]
+class ReadOnly:
+    def __init__(self):self.session=requests.Session()
+    def get(self,path,params=None,envelope=False):
+        query="?"+urlencode(list(params.items())) if params else ""
+        stamp=str(int(time.time()))
+        sig=hmac.new(env["DELTA_DEMO_API_SECRET"].encode(),("GET"+stamp+path+query).encode(),hashlib.sha256).hexdigest()
+        r=self.session.get("https://cdn-ind.testnet.deltaex.org"+path+query,headers={"api-key":env["DELTA_DEMO_API_KEY"],"timestamp":stamp,"signature":sig,"Accept":"application/json"},timeout=(3,12),allow_redirects=False)
+        if r.status_code!=200:raise RuntimeError("HTTP_read_failure")
+        x=r.json()
+        if x.get("success") is not True:raise ValueError("api_rejected")
+        return x if envelope else x["result"]
+    def account_identity(self):
+        p=self.get("/v2/profile");t=self.get("/v2/users/trading_preferences")
+        assert str(p["id"])==str(t["user_id"])==uid and p["margin_mode"]=="isolated"
+        return t
+    def product(self,s):return self.get("/v2/products/"+s)
+    def position(self,p):return self.get("/v2/positions",{"product_id":p})
+    def open_orders(self,p):return self.get("/v2/orders",{"product_ids":p,"states":"open,pending"})
+    def ticker(self,s):return self.get("/v2/tickers/"+s)
+    def order_by_client_id(self,c):
+        assert c.startswith("xr19-") and len(c)==29 and c[5:].isalnum()
+        return self.get("/v2/orders/client_order_id/"+c)
+    def fills_page(self,p,start,cursor):
+        q=dict(product_ids=p,start_time=start,page_size=50)
+        if cursor:q["after"]=cursor
+        return self.get("/v2/fills",q,True)
+api=ReadOnly()
 def emit(tag,**x):print(tag,json.dumps(x,allow_nan=False),flush=True)
 def number(x):
     try:return math.isfinite(float(x))
