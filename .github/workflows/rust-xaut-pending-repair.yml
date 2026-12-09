@@ -1,0 +1,43 @@
+name: Guarded XAUT pending reconciliation repair
+on:
+  push:
+    branches: [rust-engine-migration]
+    paths: ['rust-engine/tools/upgrade_xaut_pending.py']
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps-migration
+  cancel-in-progress: false
+jobs:
+  repair:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    env:
+      HOST: ${{ secrets.TARGET_VPS_HOST }}
+      USERNAME: ${{ secrets.TARGET_VPS_USER }}
+      KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      KNOWN: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test exact release
+        working-directory: rust-engine
+        run: |
+          cargo test
+          cargo build --release
+          python3 parity.py target/release/delta-rust-engine
+          python3 execution_parity.py target/release/delta-rust-engine
+          python3 -m py_compile tools/upgrade_xaut_pending.py
+      - name: Verify original fill then upgrade existing Demo service
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$KEY" > "$d/key"
+          printf '%s\n' "$KNOWN" > "$d/known"
+          opts=(-i "$d/key" -o "UserKnownHostsFile=$d/known" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15)
+          host="$USERNAME@$HOST"
+          ssh "${opts[@]}" "$host" "umask 077; mkdir -p \$HOME/delta-algo-demo/releases/$GITHUB_SHA/rust-shadow"
+          scp "${opts[@]}" rust-engine/target/release/delta-rust-engine rust-engine/tools/upgrade_xaut_pending.py "$host:delta-algo-demo/releases/$GITHUB_SHA/rust-shadow/"
+          ssh "${opts[@]}" "$host" "set -eu; umask 077; cd \$HOME/delta-algo-demo/releases/$GITHUB_SHA/rust-shadow; chmod 700 delta-rust-engine; python3 upgrade_xaut_pending.py '$GITHUB_SHA'"
