@@ -1,5 +1,8 @@
 name: Guarded native Rust XAUT Demo cutover
 on:
+  push:
+    branches: [rust-engine-migration]
+    paths: ['rust-engine/activation/xaut-demo-release.json']
   workflow_dispatch:
     inputs:
       activate_demo:
@@ -14,7 +17,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   cutover:
-    if: github.ref_name == 'rust-engine-migration' && inputs.activate_demo
+    if: github.ref_name == 'rust-engine-migration' && (github.event_name == 'push' || inputs.activate_demo)
     runs-on: ubuntu-22.04
     timeout-minutes: 20
     env:
@@ -24,6 +27,11 @@ jobs:
       KNOWN: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
     steps:
       - uses: actions/checkout@v4
+      - name: Verify explicit XAUT activation request
+        if: github.event_name == 'push'
+        run: |
+          python3 -c 'import json; x=json.load(open("rust-engine/activation/xaut-demo-release.json")); assert x=={"mode":"demo","lane":"XAUT-FLOW-REVERSAL-R19-SUB1","activate":True,"validated_source":"7a0e84af0906e09af5749af7688968ede6f72847"}'
+          git diff-tree --no-commit-id --name-only -r HEAD | sort
       - name: Build and test exact release
         working-directory: rust-engine
         run: |
