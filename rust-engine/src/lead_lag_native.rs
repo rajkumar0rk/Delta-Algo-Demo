@@ -1,0 +1,213 @@
+//! Native BTC/ETH Demo order boundary and compatible intent journal.
+//! This module is not a service activation. The existing Python owner remains
+//! active until the private-read scheduler, protective reconciliation and
+//! native runtime acceptance gates have passed.
+use crate::{Asset,Action,lead_lag_execution::{decision,bounded_entry,owned_stop,protection,Protection},demo_read::{DemoReader,number,id},reconcile::{Expected,Terminal,Fill,verify}};
+use rusqlite::{Connection,OpenFlags,params,OptionalExtension};
+use serde_json::{Value,json};
+use fs2::FileExt;
+use std::{path::Path,fs::{File,OpenOptions},time::{Duration,SystemTime,UNIX_EPOCH},os::unix::fs::OpenOptionsExt};
+type R<T>=Result<T,String>;
+fn now()->f64{SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_secs_f64()}
+fn need(ok:bool,r:&str)->R<()>{if ok{Ok(())}else{Err(r.into())}}
+fn sql<T>(r:rusqlite::Result<T>)->R<T>{r.map_err(|_|"journal_io".into())}
+fn parse(v:&str)->R<Value>{serde_json::from_str(v).map_err(|_|"journal_schema".into())}
+fn n(v:&Value)->R<f64>{number(v).ok_or("invalid_number".into())}
+fn int(v:&Value)->R<i64>{let x=n(v)?;need(x.fract()==0.&&x.abs()<9e15,"integer")?;Ok(x as i64)}
+fn age(t:f64,at:f64,max:f64)->bool{(0.0..=max).contains(&(t-at))}
+fn asset_name(a:Asset)->R<&'static str>{match a{Asset::Btc=>Ok("BTC"),Asset::Eth=>Ok("ETH"),_=>Err("unsupported_asset".into())}}
+#[derive(Clone,Copy,Debug)]pub struct Product{asset:Asset,pid:u64,tick:f64,maintenance:f64,lot:f64}
+impl Product{
+    fn verified(asset:Asset,p:&Value)->R<Self>{
+        let symbol=format!("{}USD",asset_name(asset)?);
+        let lot=if asset==Asset::Btc{0.001}else{0.01};
+        need(p["symbol"]==symbol&&p["trading_status"]=="operational"&&p["contract_type"]=="perpetual_futures"&&p["is_quanto"]==false&&n(&p["contract_value"])?==lot,"product_identity")?;
+        let pid=int(&p["id"])?;let tick=n(&p["tick_size"])?;let maintenance=n(&p["maintenance_margin"])?;
+        need(pid>0&&tick>0.&&maintenance>0.&&maintenance<10.,"product_risk_terms")?;
+        Ok(Self{asset,pid:pid as u64,tick,maintenance,lot})
+    }
+}
+#[derive(Clone,Debug)]pub struct Snapshot{started:f64,finished:f64,position:Value,orders:Vec<Value>,wallet:f64,leverage:f64}
+impl Snapshot{
+    fn size(&self)->R<i64>{let size=int(&self.position["size"])?;need(size.unsigned_abs()<=5,"foreign_inventory")?;Ok(size)}
+    fn valid(&self,t:f64)->bool{age(t,self.started,2.)&&self.started<=self.finished&&self.finished<=t}
+}
+fn read_account(api:&DemoReader,p:Product)->R<Snapshot>{
+    let started=now();
+    // Positions, open orders and wallet come from authenticated Demo REST.
+    // This conservative serial shadow read is NOT the final streaming scheduler.
+    let raw=api.get("/v2/positions",&format!("?product_id={}",p.pid),false)?;
+    let position=if let Some(rows)=raw.as_array(){if rows.is_empty(){json!({"size":0})}else{need(rows.len()==1,"position_schema")?;rows[0].clone()}}else{raw};
+    let size=int(&position["size"])?;need(size.unsigned_abs()<=5&&(size==0||int(&position["product_id"])?==p.pid as i64),"position_identity")?;
+    let result=api.get("/v2/orders",&format!("?product_ids={}&states=open%2Cpending&page_size=50",p.pid),true)?;
+    let rows=result["result"].as_array().ok_or("orders_schema")?;
+    need(result["meta"].as_object().is_some_and(|m|m.contains_key("after")&&m["after"].is_null())&&rows.len()<50,"orders_pagination")?;
+    let mut seen=std::collections::HashSet::new();
+    for r in rows{need(int(&r["product_id"])?==p.pid as i64&&matches!(r["state"].as_str(),Some("open"|"pending"))&&seen.insert(int(&r["id"])?),"order_identity")?;}
+    let wallet=api.get("/v2/wallet/balances","",false)?;
+    let usd:Vec<_>=wallet.as_array().ok_or("wallet_schema")?.iter().filter(|r|r["asset_symbol"]=="USD").collect();
+    need(usd.len()==1,"wallet_schema")?;
+    let cash=n(&usd[0]["available_balance"])?;need(cash>=0.,"wallet_negative")?;
+    let lev=n(&api.get(&format!("/v2/products/{}/orders/leverage",p.pid),"",false)?["leverage"])?;
+    need(lev==10.,"leverage_not_verified")?;
+    Ok(Snapshot{started,finished:now(),position,orders:rows.clone(),wallet:cash,leverage:lev})
+}
+#[derive(Clone,Debug)]pub struct Plan{action:Action,payload:Value,expires:f64,reserve:f64,before:i64}
+pub(crate) fn validate_payload(pid:u64,p:&Value)->R<()>{
+    let Some(obj)=p.as_object()else{return Err("payload_schema".into());};
+    let cid=p["client_order_id"].as_str().ok_or("client_order_id")?;
+    need(pid>0&&p["product_id"].as_u64()==Some(pid)&&p["size"].as_u64().is_some_and(|v|(1..=5).contains(&v))&&matches!(p["side"].as_str(),Some("buy"|"sell"))&&cid.starts_with("llb-")&&cid.len()==28&&cid[4..].bytes().all(|b|b.is_ascii_hexdigit()),"payload_identity")?;
+    if p["reduce_only"]==true{
+        need(obj.len()==6&&p["order_type"]=="market_order","close_payload")
+    }else{
+        need(obj.len()==10&&p["reduce_only"]==false&&p["size"]==5&&p["order_type"]=="limit_order"&&p["time_in_force"]=="ioc"&&p["bracket_stop_trigger_method"]=="mark_price"&&n(&p["limit_price"])? >0.&&n(&p["bracket_stop_loss_price"])? >0.,"entry_payload")
+    }
+}
+fn make_plan(p:Product,s:&Snapshot,active:&Value,health:&Value,quote:&Value,mark:(f64,f64),reserved:f64,t:f64)->R<Option<Plan>>{
+    need(s.valid(t)&&s.leverage==10.&&age(t,mark.1,2.)&&mark.0.is_finite()&&mark.0>0.,"stale_admission_evidence")?;
+    let size=s.size()?;
+    need(size==if active.is_null(){0}else{int(&active["size"])?},"ownership_mismatch")?;
+    let a=decision(p.asset,health,quote,size,t);if a==Action::Hold{return Ok(None);}
+    let side=if matches!(a,Action::OpenLong|Action::CloseShort){"buy"}else{"sell"};
+    let cid=format!("llb-{}",&uuid::Uuid::new_v4().simple().to_string()[..24]);
+    let mut payload=json!({"product_id":p.pid,"size":if size==0{5}else{size.unsigned_abs()},"side":side,"order_type":"market_order","reduce_only":size!=0,"client_order_id":cid});
+    let reserve=if size==0{
+        need(s.orders.is_empty()&&reserved.is_finite()&&reserved>=0.,"flat_orders_unverified")?;
+        let bid=n(&quote["bid"])?;let ask=n(&quote["ask"])?;
+        let b=bounded_entry(p.asset,bid,ask,mark.0,if side=="buy"{1}else{-1},10.,p.maintenance,p.tick).ok_or("bounded_entry_unavailable")?;
+        let notional=ask.max(b.limit)*p.lot*5.;let required=notional/10.+notional*0.002;
+        need(required<=100.&&required+reserved<=s.wallet,"insufficient_available_margin")?;
+        payload["order_type"]="limit_order".into();payload["time_in_force"]="ioc".into();
+        payload["limit_price"]=b.limit.to_string().into();payload["bracket_stop_loss_price"]=b.stop.to_string().into();payload["bracket_stop_trigger_method"]="mark_price".into();required
+    }else{
+        need(s.orders.len()==1&&owned_stop(&s.orders[0],active,p.pid as i64),"native_stop_ownership")?;
+        let liq=number(&s.position["liquidation_price"]);
+        need(protection(p.asset,p.pid as i64,active,size,&s.orders,liq,Some(mark.0),p.tick,true)==Protection::Verified,"protective_stop_unverified")?;0.
+    };
+    validate_payload(p.pid,&payload)?;
+    let expires=(s.started+2.).min(n(&quote["timestamp"])?+2.).min(mark.1+2.).min(n(&health["latest_live"]["signal_observed_at"])?+2.);
+    Ok(Some(Plan{action:a,payload,expires,reserve,before:size}))
+}
+struct Journal{db:Connection,pid:u64}
+impl Journal{
+    fn open(path:&Path,uid:&str,pid:u64,readonly:bool)->R<Self>{
+        let flags=if readonly{OpenFlags::SQLITE_OPEN_READ_ONLY}else{OpenFlags::SQLITE_OPEN_READ_WRITE};
+        let db=sql(Connection::open_with_flags(path,flags))?;sql(db.busy_timeout(Duration::from_secs(3)))?;
+        if !readonly{sql(db.execute_batch("PRAGMA synchronous=FULL;"))?;}
+        let identity:(String,u64)=sql(db.query_row("SELECT uid,pid FROM identity",[],|r|Ok((r.get(0)?,r.get(1)?))))?;
+        let count:i64=sql(db.query_row("SELECT count(*) FROM identity",[],|r|r.get(0)))?;
+        need(identity==(uid.to_owned(),pid)&&count==1,"journal_identity")?;
+        Ok(Self{db,pid})
+    }
+    fn state(&self,key:&str)->R<Value>{
+        let row=sql(self.db.query_row("SELECT v FROM lane_state WHERE k=?",[key],|r|r.get::<_,String>(0)).optional())?;
+        row.as_deref().map(parse).unwrap_or(Ok(Value::Null))
+    }
+    fn pending(&self)->R<u64>{sql(self.db.query_row("SELECT count(*) FROM intents WHERE status!='reconciled'",[],|r|r.get(0)))}
+    fn prepare(&self,plan:&Plan,t:f64)->R<()>{
+        validate_payload(self.pid,&plan.payload)?;
+        need(t<=plan.expires&&self.pending()?==0&&self.state("halted")?.is_null()&&self.state("halt_after_close")?.is_null()&&self.state("auto_recovery")?.is_null(),"order_admission_revoked")?;
+        let a=self.state("active")?;let size=if a.is_null(){0}else{int(&a["size"])?};
+        need(size==plan.before,"journal_changed")?;
+        let tx=sql(self.db.unchecked_transaction())?;
+        let count:u64=sql(tx.query_row("SELECT count(*) FROM intents WHERE status!='reconciled'",[],|r|r.get(0)))?;need(count==0,"unresolved_intent")?;
+        sql(tx.execute("INSERT INTO intents VALUES(?,?,?,?,?)",params![plan.payload["client_order_id"].as_str(),plan.action.name(),plan.payload.to_string(),"submitted_or_unknown",t]))?;
+        sql(tx.commit())?;Ok(())
+    }
+    fn settle(&self,cid:&str,active:Value)->R<()>{
+        let tx=sql(self.db.unchecked_transaction())?;
+        need(sql(tx.execute("UPDATE intents SET status='reconciled' WHERE cid=? AND status='submitted_or_unknown'",[cid]))?==1,"intent_state")?;
+        sql(tx.execute("INSERT OR REPLACE INTO lane_state VALUES('active',?)",[active.to_string()]))?;
+        sql(tx.commit())?;Ok(())
+    }
+}
+/// Native authenticated mutation session. Must be constructed only after
+/// both existing BTC/ETH owner locks have been obtained. No CLI invokes it
+/// yet: full native runtime and protective exit reconciliation are separate.
+pub struct Writer{api:DemoReader,products:[Product;2],journals:[Journal;2],_locks:Vec<File>}
+fn lock(path:&Path)->R<File>{
+    let f=OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(path).map_err(|_|"owner_lock_open")?;
+    f.try_lock_exclusive().map_err(|_|"owner_lock_busy")?;Ok(f)
+}
+fn identity(root:&Path)->R<(DemoReader,String)>{
+    let api=DemoReader::open(&root.join("shared/lane-env/multi_btc_a.env"))?;
+    let other=DemoReader::open(&root.join("shared/lane-env/multi_btc_b.env"))?;
+    let uid=api.identity()?;let uid2=other.identity()?;
+    let owner=parse(&std::fs::read_to_string(root.join("shared/lead-lag-subaccount1/ownership.json")).map_err(|_|"owner_manifest")?)?;
+    let main=id(&owner["main_uid"]).ok_or("main_identity")?;
+    need(uid!=uid2&&uid!=main&&uid2!=main,"account_isolation")?;Ok((api,uid))
+}
+fn products(api:&DemoReader)->R<[Product;2]>{
+    Ok([Product::verified(Asset::Btc,&api.get("/v2/products/BTCUSD","",false)?)?,Product::verified(Asset::Eth,&api.get("/v2/products/ETHUSD","",false)?)?])
+}
+impl Writer{
+    pub fn open(root:&Path)->R<Self>{
+        need(std::env::var("MODE").as_deref()==Ok("demo")&&std::env::var("RUST_LEAD_WRITER").as_deref()==Ok("explicit_demo"),"explicit_demo_only")?;
+        let dir=root.join("shared/lead-lag-subaccount1");let mut locks=vec![lock(&dir.join("runner.lock"))?];
+        let(api,uid)=identity(root)?;let products=products(&api)?;
+        for a in ["btc","eth"]{locks.push(lock(&root.join("shared/state/demo").join(format!("account_{uid}_{a}usd_runner.lock")))?);}
+        let journals=[Journal::open(&dir.join("BTC.sqlite3"),&uid,products[0].pid,false)?,Journal::open(&dir.join("ETH.sqlite3"),&uid,products[1].pid,false)?];
+        Ok(Self{api,products,journals,_locks:locks})
+    }
+    /// One-shot native send. Never retry this POST, even on an HTTP rejection.
+    /// A valid strategy signal must still be current after the REST reads.
+    /// The existing live service is not replaced by this API.
+    pub fn submit_current(&mut self,asset:Asset,health:&Value,quote:&Value,mark:(f64,f64))->R<bool>{
+        let i=match asset{Asset::Btc=>0,Asset::Eth=>1,_=>return Err("asset".into())};
+        let j=&self.journals[i];let p=self.products[i];
+        need(j.pending()?==0,"unresolved_intent")?;
+        // Keep a full lane reservation for any unknown/active other position.
+        let other=&self.journals[1-i];let reserve=if other.pending()?>0||!other.state("active")?.is_null(){100.}else{0.};
+        let s=read_account(&self.api,p)?;
+        let Some(plan)=make_plan(p,&s,&j.state("active")?,health,quote,mark,reserve,now())?else{return Ok(false);};
+        need(plan.reserve.is_finite(),"reservation")?;
+        j.prepare(&plan,now())?;
+        // A crash or expiry after durable intent is reconcile-only; do not
+        // silently remove the record and do not transmit stale evidence.
+        need(now()<=plan.expires,"intent_expired_after_commit")?;
+        self.api.post_lead_once(p.pid,&plan.payload)?;Ok(true)
+    }
+}
+pub fn shadow(root:&Path)->R<()>{
+    let(api,uid)=identity(root)?;let p=products(&api)?;let dir=root.join("shared/lead-lag-subaccount1");
+    for (i,name) in ["BTC","ETH"].iter().enumerate(){
+        let j=Journal::open(&dir.join(format!("{name}.sqlite3")),&uid,p[i].pid,true)?;
+        let active=j.state("active")?;let pending=j.pending()?;
+        let total:u64=sql(j.db.query_row("SELECT count(*) FROM intents",[],|r|r.get(0)))?;
+        let s=read_account(&api,p[i])?;
+        let consistent=pending==0&&s.size()?==(if active.is_null(){0}else{int(&active["size"])?})&&(if active.is_null(){s.orders.is_empty()}else{s.orders.len()==1&&owned_stop(&s.orders[0],&active,p[i].pid as i64)});
+        println!("{}",json!({"event":"native_lead_order_boundary_shadow","asset":name,"journal_verified":true,"preserved_intents":total,"inventory_match":consistent,"leverage_verified":true,"account_read_ms":(s.finished-s.started)*1000.,"fresh_under_two_seconds":s.valid(now()),"pending":pending,"orders_enabled":false}));
+        need(consistent,"journal_exchange_mismatch")?;
+    }Ok(())
+}
+#[cfg(test)]mod tests{use super::*;
+    fn p()->Product{Product{asset:Asset::Btc,pid:7,tick:0.5,maintenance:0.5,lot:0.001}}
+    fn inputs()->(Snapshot,Value,Value){
+        let s=Snapshot{started:99.5,finished:99.8,position:json!({"size":0}),orders:vec![],wallet:100.,leverage:10.};
+        let h=json!({"latest_live":{"mode":"synchronized_l1","binance_bid":80151.,"binance_ask":80152.,"delta_bid":80000.,"delta_ask":80001.,"signal_observed_at":99.8,"skew_s":0.},"connected":{"binance_book":true,"delta":true},"loop_age_s":0.1,"binance_book_age_s":0.2,"market":{"quote_age_s":0.2}});
+        let q=json!({"bid":80000.,"ask":80001.,"bid_size":5.,"ask_size":5.,"timestamp":99.8});(s,h,q)
+    }
+    #[test]fn bounded_ioc_and_stale_or_reserved_rejections(){
+        let(s,h,q)=inputs();let a=make_plan(p(),&s,&Value::Null,&h,&q,(80000.,99.8),0.,100.).unwrap().unwrap();
+        assert_eq!(a.payload["time_in_force"],"ioc");assert_eq!(a.payload["reduce_only"],false);assert!(a.reserve>40.);
+        assert!(make_plan(p(),&s,&Value::Null,&h,&q,(80000.,99.8),70.,100.).is_err());
+        assert!(make_plan(p(),&s,&Value::Null,&h,&q,(80000.,99.8),0.,102.).is_err());
+    }
+    #[test]fn compatible_journal_intent_is_not_retried(){
+        let dir=std::env::temp_dir().join(format!("native-lead-{}",uuid::Uuid::new_v4()));std::fs::create_dir(&dir).unwrap();
+        let path=dir.join("BTC.sqlite3");{let db=Connection::open(&path).unwrap();db.execute_batch("CREATE TABLE identity(uid TEXT,pid INTEGER);INSERT INTO identity VALUES('42',7);CREATE TABLE intents(cid TEXT PRIMARY KEY,action TEXT,payload TEXT,status TEXT,created REAL);CREATE TABLE lane_state(k TEXT PRIMARY KEY,v TEXT);INSERT INTO lane_state VALUES('active','null');").unwrap();}
+        let(s,h,q)=inputs();let a=make_plan(p(),&s,&Value::Null,&h,&q,(80000.,99.8),0.,100.).unwrap().unwrap();
+        {let j=Journal::open(&path,"42",7,false).unwrap();j.prepare(&a,100.).unwrap();}
+        {let j=Journal::open(&path,"42",7,false).unwrap();assert_eq!(j.pending().unwrap(),1);assert!(j.prepare(&a,100.).is_err());
+            let cid=a.payload["client_order_id"].as_str().unwrap();
+            // Use the same strict terminal/fill identity proof; acknowledgement
+            // alone cannot clear the intent.
+            let e=Expected{client_id:cid,product:7,side:1,lots:5,before:0};
+            let o=Terminal{client_id:cid,order_id:"1",product:7,side:1,size:5,unfilled:3,terminal:true};
+            assert!(verify(e.clone(),o.clone(),&[],2).is_none());
+            let f=Fill{id:"a",order_id:"1",product:7,side:1,size:2,price:80001.,commission:0.1,normal:true};
+            assert_eq!(verify(e,o,&[f],2).unwrap().filled,2);
+            j.settle(cid,json!({"size":2,"entry":80001.,"stop_id":11,"entry_cid":cid})).unwrap();assert_eq!(j.pending().unwrap(),0);
+        }std::fs::remove_dir_all(dir).unwrap();
+    }
+}

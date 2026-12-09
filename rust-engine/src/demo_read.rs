@@ -97,6 +97,22 @@ impl DemoReader{
         if data["success"]!=Value::Bool(true){return Err("post_rejected_reconcile_required".into());}
         Ok(())
     }
+    /// Native BTC/ETH protected IOC or reduce-only order, one authenticated
+    /// request only. A committed compatible journal intent must precede it.
+    pub(crate) fn post_lead_once(&self,pid:u64,p:&Value)->Result<(),String>{
+        crate::lead_lag_native::validate_payload(pid,p)?;
+        let path="/v2/orders";
+        let body=serde_json::to_string(p).map_err(|_|"order_serialization")?;
+        let ts=SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_|"clock")?.as_secs();
+        let sig=signature(self.creds.secret.as_bytes(),"POST",ts,path,"",&body);
+        let r=self.http.post(format!("{DEMO_HOST}{path}")).header("api-key",&self.creds.key)
+            .header("timestamp",ts.to_string()).header("signature",sig).header("Content-Type","application/json")
+            .body(body).send().map_err(|_|"post_outcome_unknown")?;
+        let status=r.status().as_u16();
+        if status!=200&&status!=201{return Err(format!("post_HTTP_{status}"));}
+        let data:Value=r.json().map_err(|_|"post_outcome_unknown")?;
+        if data["success"]!=true{return Err("post_rejected_reconcile_required".into());}Ok(())
+    }
     pub(crate) fn private_ws_auth(&self)->Result<Value,String>{
         let ts=SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_|"clock")?.as_secs();
         Ok(json!({"type":"key-auth","payload":{"api-key":self.creds.key,"timestamp":ts,"signature":signature(self.creds.secret.as_bytes(),"GET",ts,"/live","","")}}))
