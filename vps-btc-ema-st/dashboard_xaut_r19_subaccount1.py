@@ -69,7 +69,7 @@ def journal_summary(root):
 def lane_model(root,active,now):
     h,age=read_health(root,active,now)
     status=h.get("status","health_unverified" if active else "offline")
-    state="offline" if not active else "health_unverified" if not h else "degraded" if status in ("blocked","warming","reconciling") else "healthy"
+    state="offline" if not active else "health_unverified" if not h else "warming" if status=="warming" else "reconciling" if status=="reconciling" else "degraded" if status in ("blocked","api_error","degraded") else "healthy"
     try:
         s,perf,n,pending,filled,fees,gst=journal_summary(root)
         valid=True;summary=perf["summary"];a=s["active"]
@@ -89,9 +89,9 @@ def lane_model(root,active,now):
         position_source="last_reconciled_writer_inventory" if pos else "unverified",
         pending=bool(pending) if valid else None,exit_pending=bool(s.get("pending") and s["pending"]["payload"]["reduce_only"]),
         latest_signal=None,last_candle=None,ticker=None,execution_ticker=None,
-        market_data_status="healthy" if h.get("signal_ready") else "degraded",
+        market_data_status="healthy" if h.get("feed_book_healthy",h.get("signal_ready")) else "degraded",
         market_data_source="Existing production XAUT L2 R19 journal; Delta Demo execution",
-        market_data_error=h.get("error"),paper_cash_usd=None,paper_equity_bid_usd=None,starting_paper_wallet_usd=None,
+        market_data_error=h.get("reason") if status in ("degraded","api_error","blocked") else h.get("error"),diagnostics={k:h.get(k) for k in ("diagnostic_revision","reason","phase","status_since","attempts","sample_count","required_samples","gaps","last_gap","heartbeat_age_s","book_age_s")},paper_cash_usd=None,paper_equity_bid_usd=None,starting_paper_wallet_usd=None,
         closed_equity_usd=None,closed_net_usd=summary.get("net_pnl_usd"),net_pnl_type="verified_strategy_fill_estimate_before_funding",
         trades_count=filled,completed_trades=summary.get("trades"),profit_factor=summary.get("profit_factor"),win_rate_pct=summary.get("win_rate_pct"),
         drawdown_pct=None,fee_model="Exchange commissions; estimated GST; funding excluded",fees_usd=fees,gst_usd=gst,
@@ -111,9 +111,15 @@ def history(root,lane=ID,kind="round_trips",limit=50,offset=0,**kw):
             total=db.execute("SELECT count(*) "+query).fetchone()[0]
             rows=[{k:v for k,v in json.loads(r[0]).items() if k not in ("fill_id","order_id")} | {"attribution":"verified_strategy_order_ids"} for r in db.execute("SELECT f.value "+query+" ORDER BY o.created DESC,f.key DESC LIMIT ? OFFSET ?",(limit,offset))]
         elif kind=="events":
-            total=db.execute("SELECT count(*) FROM orders").fetchone()[0]
-            rows=[dict(time_utc=stamp(t),level="INFO",kind="exit" if json.loads(p)["reduce_only"] else "entry",
-                        details={"reason":"reconciled" if proof else "pending"}) for t,p,proof in db.execute("SELECT created,payload,proof IS NOT NULL FROM orders ORDER BY created DESC LIMIT ? OFFSET ?",(limit,offset))]
+            has_diag=bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='diagnostics'").fetchone())
+            query="SELECT created AS at,'order' AS kind,payload AS data,proof IS NOT NULL AS reconciled,'' AS reason FROM orders"
+            if has_diag:query+=" UNION ALL SELECT at,kind,details,0,reason FROM diagnostics"
+            total=db.execute("SELECT count(*) FROM ("+query+")").fetchone()[0]
+            rows=[]
+            for t,k,p,proof,reason in db.execute("SELECT * FROM ("+query+") ORDER BY at DESC LIMIT ? OFFSET ?",(limit,offset)):
+                data=json.loads(p)
+                if k=="order":rows.append(dict(time_utc=stamp(t),level="INFO",kind="exit" if data["reduce_only"] else "entry",details={"reason":"reconciled" if proof else "pending"}))
+                else:rows.append(dict(time_utc=stamp(t),level="WARN" if k in ("api_error","feed_gap_observed") or data.get("status") in ("degraded","blocked","api_error") else "INFO",kind=k,details=dict(data,reason=reason)))
         else:raise HTTPException(400,"Use exchange fills or round trips")
     return dict(lane=lane,kind=kind,rows=rows,total=total,more=offset+len(rows)<total)
 
@@ -129,7 +135,7 @@ def install(g):
             if k in d:d[k]+=1
         d["active_bot_units"]+=int(l["service_state"]=="active")
         d["healthy_bots"]+=int(l["state"]=="healthy")
-        d["alerts"]+=int(l["state"]!="healthy")
+        d["alerts"]+=int(l["state"] not in ("healthy","warming","reconciling"))
         return d
     g["_dashboard"]=combined
     def hist(**kw):return history(root,**kw)
@@ -146,7 +152,7 @@ def install(g):
         return r|dict(attribution="verified_strategy_order_ids",basis=NOTE)
     def timeline(lane,limit=80,**kw):
         r=history(root,lane,"events",limit,0)
-        return dict(lane=lane,events=[],intents=[dict(at_utc=x["time_utc"],action=x["kind"],status=x["details"]["reason"],client_ref=None) for x in r["rows"]],source="reconciled_writer_journal",status="checked")
+        return dict(lane=lane,events=[x for x in r["rows"] if x["kind"] not in ("entry","exit")],intents=[dict(at_utc=x["time_utc"],action=x["kind"],status=x["details"]["reason"],client_ref=None) for x in r["rows"] if x["kind"] in ("entry","exit")],source="reconciled_writer_journal",status="checked")
     def assurance():
         l=lane_model(root,active(),time.time())
         return dict(mode="futures_order",alerts=["FUNDING_NOT_RECONCILED","NO_NATIVE_STOP_BY_R19_DESIGN","NO_INDEPENDENT_LIVE_ACCOUNT_AUDIT"],fill_audit=l["fill_audit"],note=NOTE)
