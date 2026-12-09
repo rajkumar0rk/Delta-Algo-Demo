@@ -7,6 +7,10 @@ pub mod signing;
 pub mod indicators;
 pub mod retest;
 pub mod relay;
+pub mod demo_read;
+pub mod eth_exit;
+pub mod rsi;
+pub mod reconcile;
 pub const NS: u64 = 1_000_000_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Asset { Btc, Eth, Xaut }
