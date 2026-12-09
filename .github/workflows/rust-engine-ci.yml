@@ -28,5 +28,7 @@ jobs:
         run: python3 rust-engine/r19_paper_parity.py rust-engine/target/release/delta-rust-engine
       - name: OI R6 and R8 protected runtime parity
         run: python3 rust-engine/oi_paper_parity.py rust-engine/target/release/delta-rust-engine
+      - name: BTC and ETH paper ledger parity
+        run: python3 rust-engine/lead_paper_parity.py rust-engine/target/release/delta-rust-engine
       - name: In-memory latency benchmark
         run: rust-engine/target/release/delta-rust-engine bench

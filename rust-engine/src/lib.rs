@@ -19,6 +19,7 @@ pub mod r19_paper;
 pub mod signal_transport;
 pub mod demo_ws;
 pub mod oi_paper;
+pub mod lead_lag_paper;
 pub const NS: u64 = 1_000_000_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Asset { Btc, Eth, Xaut }
