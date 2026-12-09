@@ -45,6 +45,18 @@ for name in ("dashboard_v2.js","dashboard_v3.js"):
     if not p.exists():continue
     s=p.read_text()
     s=s.replace('s.paper?"None · modeled liquidation protection":"No fixed SL/TP · native liquidation protection"','s.id==="XAUT-FLOW-REVERSAL-R19-SUB1"?"No fixed SL/TP · no native stop":s.paper?"None · modeled liquidation protection":"No fixed SL/TP · native liquidation protection"')
+    if name=="dashboard_v2.js" and 'XAUT diagnostic reason' not in s:
+        anchor='appendTextRow(m,"Systemd state",s.service_state+" · "+(s.service_substate||"—"));'
+        if anchor in s:
+            s=s.replace(anchor,anchor+'''
+ if(s.id==="XAUT-FLOW-REVERSAL-R19-SUB1"){
+   const q=s.diagnostics||{};
+   appendTextRow(m,"XAUT diagnostic reason",q.reason||"Not recorded");
+   appendTextRow(m,"Signal samples",q.sample_count==null?"—":String(q.sample_count)+" / "+String(q.required_samples));
+   appendTextRow(m,"Feed gaps",q.gaps==null?"—":String(q.gaps));
+   appendTextRow(m,"Last gap reason",q.last_gap?.reason||"—");
+   appendTextRow(m,"Current operation",q.phase||"—");
+ }''',1)
     p.write_text(s)
 pid=before[dash]
 env=dict(x.split("=",1) for x in Path("/proc/"+pid+"/environ").read_bytes().decode().split(chr(0)) if "=" in x)
