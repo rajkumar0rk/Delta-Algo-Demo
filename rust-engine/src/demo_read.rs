@@ -140,6 +140,7 @@ pub fn preflight(root:&Path)->Result<(),String>{
 fn classify_error(status:u16,is_json:bool,body:&[u8])->&'static str{
     // Never emit raw response, error messages, keys, identifiers or HTML.
     if let Ok(v)=serde_json::from_slice::<Value>(body){
+        if matches!(status,400|404)&&v["error"]["code"]=="order_not_found"{return "order_not_found";}
         let e=v.get("error").unwrap_or(&v).to_string().to_ascii_lowercase();
         if e.contains("ip")&&["whitelist","allowlist","restrict","mismatch","not authorized","not permitted","invalid_ip"].iter().any(|s|e.contains(s)){return "ip_restriction";}
         if e.contains("signature"){return "signature_rejected";}
@@ -151,6 +152,8 @@ fn classify_error(status:u16,is_json:bool,body:&[u8])->&'static str{
     if status==403&&!is_json{"non_json_forbidden"}else{"unclassified_response"}
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn forbidden_classification(){
+    assert_eq!(classify_error(400,true,br#"{"error":{"code":"order_not_found"}}"#),"order_not_found");
+    assert_ne!(classify_error(400,true,br#"{"error":{"code":"invalid_signature"}}"#),"order_not_found");
     assert_eq!(classify_error(403,false,b"<html>Forbidden</html>"),"non_json_forbidden");
     assert_eq!(classify_error(403,true,br#"{"error":{"code":"invalid_signature"}}"#),"signature_rejected");
     assert_eq!(classify_error(403,true,br#"{"error":{"code":"ip_not_whitelisted"}}"#),"ip_restriction");

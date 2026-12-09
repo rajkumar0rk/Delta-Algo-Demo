@@ -140,10 +140,40 @@ fn wallet(api:&DemoReader)->R<f64>{
     let usd:Vec<_>=rows.iter().filter(|r|r["asset_symbol"]=="USD").collect();
     need(usd.len()==1,"wallet_schema")?;let v=number(&usd[0]["available_balance"]).ok_or("wallet_available_balance_invalid")?;need(v>=0.,"wallet_negative")?;Ok(v)
 }
+fn history_match(rows:&[Value],pid:u64,cid:&str,p:&Value,found:&mut Option<Value>)->R<()>{
+    for row in rows{
+        need(u(&row["product_id"])?==pid,"history_product_mismatch")?;
+        if row["client_order_id"]!=cid{continue;}
+        need(matches!(row["state"].as_str(),Some("closed"|"cancelled"))&&row["side"]==p["side"]&&u(&row["size"])?==1&&u(&row["unfilled_size"])?<=1&&opaque_id(&row["id"]).is_some(),"history_order_identity")?;
+        if let Some(old)=found.as_ref(){need(old==row,"history_duplicate_conflict")?;}else{*found=Some(row.clone());}
+    }Ok(())
+}
+fn original_order(api:&DemoReader,pid:u64,pending:&Value,cid:&str)->R<Option<Value>>{
+    match api.get(&format!("/v2/orders/client_order_id/{cid}"),"",false){
+        Ok(o)=>return Ok(Some(o)),
+        Err(e) if e=="HTTP_400:/v2/orders/client_order_id/:id:order_not_found"||e=="HTTP_404:/v2/orders/client_order_id/:id:order_not_found"=>{},
+        Err(e)=>return Err(e)
+    }
+    // Explicit not-found from the active lookup: use the documented terminal
+    // history endpoint. No fallback for auth, permission or unknown errors.
+    let start=n(&pending["created"])?-10.;
+    need(start>0.&&start<=now(),"history_start_invalid")?;
+    let mut found=None;let mut cursor=String::new();let mut seen=std::collections::HashSet::new();
+    for _ in 0..40{
+        let q=format!("?product_ids={pid}&start_time={}&page_size=50{}",(start*1e6) as u64,if cursor.is_empty(){String::new()}else{format!("&after={}",urlencoding::encode(&cursor))});
+        let data=api.get("/v2/orders/history",&q,true)?;
+        let rows=data["result"].as_array().ok_or("history_schema")?;
+        history_match(rows,pid,cid,&pending["payload"],&mut found)?;
+        cursor=data["meta"]["after"].as_str().unwrap_or("").to_owned();
+        if cursor.is_empty(){need(rows.len()<50,"history_full_page_no_cursor")?;return Ok(found);}
+        need(seen.insert(cursor.clone()),"history_repeated_cursor")?;
+    }
+    Err("history_pagination_limit".into())
+}
 fn fill_proof(api:&DemoReader,pid:u64,pending:&Value,current:i64)->R<Option<Value>>{
     let p=&pending["payload"];let cid=p["client_order_id"].as_str().ok_or("missing_client_id")?;
     need(cid.starts_with("xr19-")&&cid.len()==29&&cid.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'),"client_id_invalid")?;
-    let o=api.get(&format!("/v2/orders/client_order_id/{cid}"),"",false)?;
+    let Some(o)=original_order(api,pid,pending,cid)? else{return Ok(None);};
     need(o["client_order_id"]==cid&&u(&o["product_id"])?==pid&&o["side"]==p["side"]&&u(&o["size"])?==1,"order_identity")?;
     if !matches!(o["state"].as_str(),Some("closed"|"cancelled")){return Ok(None);}
     let unfilled=u(&o["unfilled_size"])?;need(unfilled<=1,"fill_quantity")?;
@@ -306,6 +336,16 @@ pub fn run(root:&Path)->R<()>{
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn history_fallback_requires_exact_terminal_client_order(){
+        let payload=json!({"side":"sell"});
+        let a=json!({"id":1,"product_id":7,"client_order_id":"original","state":"closed","size":1,"unfilled_size":0,"side":"sell"});
+        let mut result=None;
+        history_match(&[json!({"product_id":7,"client_order_id":"other"}),a.clone()],7,"original",&payload,&mut result).unwrap();
+        assert_eq!(result,Some(a.clone()));
+        let mut bad=a.clone();bad["id"]=2.into();
+        assert!(history_match(&[bad],7,"original",&payload,&mut result).is_err());
+        assert!(history_match(&[a],8,"original",&payload,&mut None).is_err());
+    }
     #[test]fn scoped_position_without_product_requires_independent_match(){
         let p=json!({"size":-1,"entry_price":"3700.10"});
         let m=json!([{"product_id":7,"size":-1,"entry_price":"3700.1"}]);

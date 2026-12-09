@@ -1,4 +1,4 @@
-"""Upgrade only the blocked XAUT Demo runtime; original intent is never resent."""
+"""Upgrade only the blocked XAUT Demo runtime; terminal history fallback preserves the original intent; never resend."""
 import os,json,re,time,fcntl,sqlite3,subprocess,sys
 from pathlib import Path
 root=Path.home()/"delta-algo-demo"
