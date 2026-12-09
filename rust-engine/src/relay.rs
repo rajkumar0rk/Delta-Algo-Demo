@@ -15,7 +15,7 @@ fn levels(v:&Value)->Result<Vec<Level>,&'static str>{
         Ok(Level{price:text(&a[0])?,size:text(&a[1])?})
     }).collect()
 }
-fn update(book:&mut Book,v:&Value,symbol:&str)->Result<(),&'static str>{
+pub(crate) fn update(book:&mut Book,v:&Value,symbol:&str)->Result<(),&'static str>{
     let result=(||{
         let sy=v["sy"].as_str().ok_or("symbol_missing")?;
         if sy!=symbol{return Err("wrong_symbol");}
