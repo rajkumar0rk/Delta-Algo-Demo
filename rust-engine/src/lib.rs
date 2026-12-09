@@ -1,5 +1,5 @@
 //! Allocation-free signal kernels and explicit order-intent lifecycle.
-//! Shadow/test only: no network client, credentials or exchange order submission.
+//! Demo-only migration; native writer requires explicit guarded activation.
 #![forbid(unsafe_code)]
 pub mod book;
 pub mod durable;
@@ -13,6 +13,7 @@ pub mod rsi;
 pub mod reconcile;
 pub mod risk;
 pub mod outbox;
+pub mod xaut_runtime;
 pub const NS: u64 = 1_000_000_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Asset { Btc, Eth, Xaut }

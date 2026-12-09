@@ -1,4 +1,4 @@
-//! Authenticated, GET-only Demo account transport. No trade write endpoints.
+//! Authenticated Demo transport. Mutations restricted to an explicit one-shot market order.
 //! No raw response, credential or account identifier is printed.
 use crate::signing::{signature,DEMO_HOST};
 use reqwest::blocking::Client;
@@ -26,10 +26,10 @@ fn credentials(path:&Path)->Result<Credentials,&'static str>{
 pub struct DemoReader{http:Client,creds:Credentials}
 #[derive(Clone,Copy)]enum Read{Preferences,Profile,Positions,Orders}
 impl Read{fn route(self)->(&'static str,&'static str){match self{Self::Preferences=>("/v2/users/trading_preferences",""),Self::Profile=>("/v2/profile",""),Self::Positions=>("/v2/positions/margined",""),Self::Orders=>("/v2/orders","?states=open%2Cpending")}}}
-fn id(v:&Value)->Option<String>{v.as_u64().map(|n|n.to_string()).or_else(||v.as_str().filter(|s|s.parse::<u64>().is_ok()).map(str::to_owned))}
-fn number(v:&Value)->Option<f64>{v.as_f64().or_else(||v.as_str()?.parse().ok()).filter(|v|v.is_finite())}
+pub(crate) fn id(v:&Value)->Option<String>{v.as_u64().map(|n|n.to_string()).or_else(||v.as_str().filter(|s|s.parse::<u64>().is_ok()).map(str::to_owned))}
+pub(crate) fn number(v:&Value)->Option<f64>{v.as_f64().or_else(||v.as_str()?.parse().ok()).filter(|v|v.is_finite())}
 impl DemoReader{
-    fn open(path:&Path)->Result<Self,String>{
+    pub(crate) fn open(path:&Path)->Result<Self,String>{
         let creds=credentials(path).map_err(str::to_owned)?;
         let mut headers=reqwest::header::HeaderMap::new();
         headers.insert(reqwest::header::ACCEPT,reqwest::header::HeaderValue::from_static("application/json"));
@@ -38,6 +38,9 @@ impl DemoReader{
     }
     fn read(&self,route:Read)->Result<Value,String>{
         let(path,query)=route.route();
+        self.get(path,query,false)
+    }
+    pub(crate) fn get(&self,path:&str,query:&str,envelope:bool)->Result<Value,String>{
         for attempt in 0..3{
             let ts=SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_|"clock")?.as_secs();
             let sig=signature(self.creds.secret.as_bytes(),"GET",ts,path,query,"");
@@ -48,7 +51,7 @@ impl DemoReader{
                     if status==200{
                         let v:Value=r.json().map_err(|_|"invalid_json")?;
                         if v["success"]!=Value::Bool(true){return Err("api_rejected".into());}
-                        return v.get("result").cloned().ok_or("missing_result".into());
+                        return if envelope{Ok(v)}else{v.get("result").cloned().ok_or("missing_result".into())};
                     }
                     if ![429,500,502,503,504].contains(&status)||attempt==2{
                         let is_json=r.headers().get(reqwest::header::CONTENT_TYPE).and_then(|x|x.to_str().ok()).is_some_and(|x|x.contains("json"));
@@ -65,11 +68,33 @@ impl DemoReader{
         }
         Err("unavailable".into())
     }
-    fn identity(&self)->Result<String,String>{
+    pub(crate) fn identity(&self)->Result<String,String>{
         let pref=self.read(Read::Preferences)?;let profile=self.read(Read::Profile)?;
         let u=id(&profile["id"]).ok_or("profile_identity")?;
         if id(&pref["user_id"]).as_ref()!=Some(&u)||u!=self.creds.uid||profile["margin_mode"].as_str()!=Some("isolated"){return Err("identity_or_margin_mismatch".into());}
         Ok(u)
+    }
+    /// Private to the crate. Called only after the compatible XAUT journal
+    /// commits an intent and while its exclusive owner locks are held.
+    /// A transport error or rejection is NEVER automatically retried.
+    pub(crate) fn post_xaut_once(&self,pid:u64,p:&Value)->Result<(),String>{
+        if pid==0||p["product_id"].as_u64()!=Some(pid)||p["size"].as_u64()!=Some(1)
+            ||!matches!(p["side"].as_str(),Some("buy"|"sell"))||p["order_type"].as_str()!=Some("market_order")
+            ||!p["reduce_only"].is_boolean()||!p["client_order_id"].as_str().is_some_and(|s|s.starts_with("xr19-")&&s.len()==29&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-')){
+            return Err("invalid_xaut_order".into());
+        }
+        let path="/v2/orders";
+        let body=serde_json::to_string(p).map_err(|_|"order_serialization")?;
+        let ts=SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_|"clock")?.as_secs();
+        let sig=signature(self.creds.secret.as_bytes(),"POST",ts,path,"",&body);
+        let r=self.http.post(format!("{DEMO_HOST}{path}")).header("api-key",&self.creds.key)
+            .header("timestamp",ts.to_string()).header("signature",sig).header("Content-Type","application/json")
+            .body(body).send().map_err(|_|"post_outcome_unknown")?;
+        let status=r.status().as_u16();
+        if status!=200&&status!=201{return Err(format!("post_HTTP_{status}"));}
+        let data:Value=r.json().map_err(|_|"post_outcome_unknown")?;
+        if data["success"]!=Value::Bool(true){return Err("post_rejected_reconcile_required".into());}
+        Ok(())
     }
     fn exposure(&self)->Result<(usize,usize),String>{
         let p=self.read(Read::Positions)?;let o=self.read(Read::Orders)?;

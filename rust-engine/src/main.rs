@@ -3,6 +3,14 @@ use std::{hint::black_box,io::{self,BufRead},time::Instant};
 fn quote(v:&[f64])->Quote{Quote{at:v[0],observed:v[1],bid:v[2],ask:v[3],bid_size:v[4],ask_size:v[5]}}
 fn main(){
     match std::env::args().nth(1).as_deref(){
+        Some("xaut-shadow")|Some("xaut-demo")=>{
+            let mut a=std::env::args().skip(1);let mode=a.next().unwrap();let root=std::path::PathBuf::from(a.next().expect("root"));
+            let result=if mode=="xaut-shadow"{delta_rust_engine::xaut_runtime::shadow(&root)}else{
+                if a.next().as_deref()!=Some("--enable-demo-orders"){eprintln!("explicit demo flag required");std::process::exit(2);}
+                delta_rust_engine::xaut_runtime::run(&root)
+            };
+            if let Err(e)=result{eprintln!("XAUT_RUNTIME_FAILURE {e}");std::process::exit(1);}
+        },
         Some("demo-read-preflight")=>{
             let mut a=std::env::args().skip(2);
             let root=std::path::PathBuf::from(a.next().expect("root directory"));
