@@ -1,0 +1,54 @@
+name: Rust migration read-only VPS baseline
+on:
+  push:
+    branches: [rust-engine-migration]
+    paths: ['.github/workflows/rust-migration-inventory.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      HOST: ${{ secrets.TARGET_VPS_HOST }}
+      USERNAME: ${{ secrets.TARGET_VPS_USER }}
+      KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      KNOWN: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - name: Read-only inventory and resource baseline
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$KEY" > "$d/key"
+          printf '%s\n' "$KNOWN" > "$d/known"
+          ssh -i "$d/key" -o "UserKnownHostsFile=$d/known" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 "$USERNAME@$HOST" 'python3 -' <<'PY'
+          import os,json,time,platform,subprocess,urllib.request
+          os.environ.setdefault("XDG_RUNTIME_DIR",f"/run/user/{os.getuid()}")
+          os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS","unix:path="+os.environ["XDG_RUNTIME_DIR"]+"/bus")
+          def ctl(*a):return subprocess.check_output(["systemctl","--user",*a],text=True,timeout=20)
+          def emit(tag,data):print(tag,json.dumps(data),flush=True)
+          names=[l.split()[0] for l in ctl("list-units","--type=service","--state=running","--no-legend","--plain","delta-algo-demo*").splitlines()]
+          props=("MainPID","CPUUsageNSec","MemoryCurrent","ActiveState")
+          def sample():
+              result={}
+              for n in names:
+                  result[n]=dict(l.split("=",1) for l in ctl("show",n,*sum((["-p",k] for k in props),[])).splitlines() if "=" in l)
+              return result
+          def cpu():return list(map(int,open("/proc/stat").readline().split()[1:9]))
+          a=sample();c=cpu();t=time.monotonic();time.sleep(4);d=cpu();b=sample();elapsed=time.monotonic()-t
+          diff=[y-x for x,y in zip(c,d)];total=max(1,sum(diff))
+          emit("VPS_BASELINE",dict(architecture=platform.machine(),cpu_count=os.cpu_count(),load=os.getloadavg(),steal_pct=round(100*diff[7]/total,2),idle_pct=round(100*diff[3]/total,2)))
+          def num(x):return int(x) if x.isdigit() else 0
+          emit("SERVICE_BASELINE",[dict(unit=n,active=b[n]["ActiveState"],rss_bytes=num(b[n]["MemoryCurrent"]),cpu_pct=round(max(0,num(b[n]["CPUUsageNSec"])-num(a[n]["CPUUsageNSec"]))/1e9/elapsed*100,2),pid_unchanged=a[n]["MainPID"]==b[n]["MainPID"]) for n in names])
+          with urllib.request.urlopen("http://127.0.0.1:8765/api/dashboard",timeout=30) as r: dashboard=json.load(r)
+          emit("ACTIVE_LANE_INVENTORY",[{k:l.get(k) for k in ("id","asset","profile","execution","paper","account","service","service_state","state","pending","exit_pending")} | {"has_position":bool(l.get("position"))} for l in dashboard["lanes"]])
+          for port in (8770,8776):
+              try:
+                  with urllib.request.urlopen(f"http://127.0.0.1:{port}/health",timeout=3) as r:r.read(65536)
+                  emit("RELAY_BASELINE",dict(port=port,reachable=True))
+              except Exception as e:emit("RELAY_BASELINE",dict(port=port,reachable=False,error=type(e).__name__))
+          PY

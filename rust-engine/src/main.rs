@@ -3,6 +3,12 @@ use std::{hint::black_box,io::{self,BufRead},time::Instant};
 fn quote(v:&[f64])->Quote{Quote{at:v[0],observed:v[1],bid:v[2],ask:v[3],bid_size:v[4],ask_size:v[5]}}
 fn main(){
     match std::env::args().nth(1).as_deref(){
+        Some("relay-shadow")=>{
+            let mut a=std::env::args().skip(2);
+            let asset=a.next().expect("BTCUSD or ETHUSD");
+            let seconds:u64=a.next().expect("seconds").parse().expect("number");
+            match delta_rust_engine::relay::observe(&asset,seconds){Ok(())=>{},Err(e)=>{eprintln!("SHADOW_RELAY_FAILURE {e}");std::process::exit(1);}}
+        },
         Some("parity")=>{
             for line in io::stdin().lock().lines(){
                 let line=line.expect("stdin");
@@ -39,6 +45,6 @@ fn main(){
             println!("r19_mean_ns={:.2} iterations={} checksum={}",start.elapsed().as_nanos() as f64/n as f64,n,ready);
             println!("SCOPE=in-memory kernels only; excludes feeds, signing, persistence, networking and exchange fills");
         },
-        _=>{eprintln!("Shadow-only engine. Commands: parity | bench");std::process::exit(2);}
+        _=>{eprintln!("Shadow-only engine. Commands: parity | bench | relay-shadow BTCUSD|ETHUSD seconds");std::process::exit(2);}
     }
 }
