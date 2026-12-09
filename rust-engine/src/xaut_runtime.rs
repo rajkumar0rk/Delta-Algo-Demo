@@ -156,9 +156,9 @@ fn fill_proof(api:&DemoReader,pid:u64,pending:&Value,current:i64)->R<Option<Valu
         need(seen.insert(cursor.clone()),"repeated_cursor")?;
     }
     need(complete,"fill_pagination_limit")?;
-    let total:u64=fills.values().map(|r|r["size"].as_u64().unwrap_or(0)).sum();
+    let total=fills.values().try_fold(0u64,|a,r|a.checked_add(r["size"].as_u64()?)).ok_or("fill_count_overflow")?;
     if total!=count{return Ok(None);}
-    let mut at=n(&pending["created"])?;let mut price=0.;let mut fees=0.;
+    let mut at=if count==0{n(&pending["created"])?}else{0.};let mut price=0.;let mut fees=0.;
     for r in fills.values(){let ts=chrono::DateTime::parse_from_rfc3339(r["created_at"].as_str().ok_or("fill_time")?).map_err(|_|"fill_time")?;
         at=at.max(ts.timestamp_micros() as f64/1e6);price+=n(&r["price"])?*n(&r["size"])?;fees+=n(&r["commission"])?;}
     Ok(Some(json!({"cid":cid,"order_id":oid,"size":count,"side":d,"at":at,"price":if count==0{None}else{Some(price/count as f64)},"commission":fees,"fills":fills.into_values().collect::<Vec<_>>()})))
@@ -211,7 +211,20 @@ pub fn shadow(root:&Path)->R<()>{
     let s=parse(&sql(db.query_row("SELECT data FROM state WHERE id=1",[],|r|r.get::<_,String>(0)))?)?;
     let trades:i64=sql(db.query_row("SELECT count(*) FROM trades",[],|r|r.get(0)))?;
     let f=read_feed(&root.join("shared/state/demo").join(PROFILE).join("version_c.sqlite3"),now())?;
-    println!("{}",json!({"event":"rust_xaut_shadow","book_healthy":f.book,"signal_ready":f.ready,"samples":f.samples,"gaps":f.gaps,"reason":f.reason,"owned_position":!s["active"].is_null(),"pending":!s["pending"].is_null(),"preserved_trades":trades,"orders_enabled":false}));
+    let api=DemoReader::open(&root.join("shared/lane-env/multi_btc_a.env"))?;
+    let uid=api.identity()?;
+    let p=api.get("/v2/products/XAUTUSD","",false)?;
+    need(p["symbol"]==SYMBOL&&p["trading_status"]=="operational"&&p["contract_type"]=="perpetual_futures"&&p["is_quanto"]==false&&n(&p["contract_value"])?==0.001&&n(&p["tick_size"])?==0.01,"product_mismatch")?;
+    let pid=u(&p["id"])?;
+    need(s["uid"]==uid&&s["pid"].as_u64()==Some(pid),"journal_identity")?;
+    leverage(&api,pid)?;
+    let (size,orders)=account(&api,pid)?;
+    let _=quote(&api,false)?;
+    let _=wallet(&api)?;
+    let end=parse(&sql(db.query_row("SELECT data FROM state WHERE id=1",[],|r|r.get::<_,String>(0)))?)?;
+    let stable=s==end;
+    let inventory_match=stable&&s["pending"].is_null()&&size==s["active"]["side"].as_i64().unwrap_or(0)&&orders.is_empty();
+    println!("{}",json!({"event":"rust_xaut_shadow","book_healthy":f.book,"signal_ready":f.ready,"samples":f.samples,"gaps":f.gaps,"reason":f.reason,"owned_position":!s["active"].is_null(),"pending":!s["pending"].is_null(),"preserved_trades":trades,"inventory_match":inventory_match,"stable_snapshot":stable,"leverage_verified":true,"orders_enabled":false}));
     Ok(())
 }
 pub fn run(root:&Path)->R<()>{

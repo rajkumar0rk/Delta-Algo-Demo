@@ -33,7 +33,7 @@ impl DemoReader{
         let creds=credentials(path).map_err(str::to_owned)?;
         let mut headers=reqwest::header::HeaderMap::new();
         headers.insert(reqwest::header::ACCEPT,reqwest::header::HeaderValue::from_static("application/json"));
-        let http=Client::builder().default_headers(headers).user_agent("delta-rust-engine/0.1.0").redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(12)).pool_idle_timeout(Duration::from_secs(60)).no_proxy().build().map_err(|_|"http_client")?;
+        let http=Client::builder().default_headers(headers).user_agent("delta-rust-engine/0.1.0").redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(12)).pool_idle_timeout(Duration::from_secs(60)).no_proxy().retry(reqwest::retry::never()).build().map_err(|_|"http_client")?;
         Ok(Self{http,creds})
     }
     fn read(&self,route:Read)->Result<Value,String>{
@@ -41,6 +41,7 @@ impl DemoReader{
         self.get(path,query,false)
     }
     pub(crate) fn get(&self,path:&str,query:&str,envelope:bool)->Result<Value,String>{
+        let endpoint=if path.starts_with("/v2/orders/client_order_id/"){"/v2/orders/client_order_id/:id"}else if path.ends_with("/orders/leverage"){"/v2/products/:id/orders/leverage"}else{path};
         for attempt in 0..3{
             let ts=SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_|"clock")?.as_secs();
             let sig=signature(self.creds.secret.as_bytes(),"GET",ts,path,query,"");
@@ -58,8 +59,8 @@ impl DemoReader{
                         let mut body=Vec::new();
                         let _=r.take(65536).read_to_end(&mut body);
                         let category=classify_error(status,is_json,&body);
-                        println!("{}",json!({"event":"demo_read_rejected","endpoint":path,"http_status":status,"category":category,"attempt":attempt+1,"orders_enabled":false}));
-                        return Err(format!("HTTP_{status}:{path}:{category}"));
+                        println!("{}",json!({"event":"demo_read_rejected","endpoint":endpoint,"http_status":status,"category":category,"attempt":attempt+1,"orders_enabled":false}));
+                        return Err(format!("HTTP_{status}:{endpoint}:{category}"));
                     }
                 }
                 Err(e)=>{if !e.is_timeout()||attempt==2{return Err(if e.is_timeout(){"timeout"}else{"transport_error"}.into());}}
