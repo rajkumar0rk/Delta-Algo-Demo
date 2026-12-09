@@ -30,5 +30,7 @@ jobs:
         run: python3 rust-engine/oi_paper_parity.py rust-engine/target/release/delta-rust-engine
       - name: BTC and ETH paper ledger parity
         run: python3 rust-engine/lead_paper_parity.py rust-engine/target/release/delta-rust-engine
+      - name: ETH legacy and exit-variant paper parity
+        run: python3 rust-engine/eth_paper_parity.py rust-engine/target/release/delta-rust-engine
       - name: In-memory latency benchmark
         run: rust-engine/target/release/delta-rust-engine bench
