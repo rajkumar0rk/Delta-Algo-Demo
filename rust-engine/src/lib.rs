@@ -11,6 +11,8 @@ pub mod demo_read;
 pub mod eth_exit;
 pub mod rsi;
 pub mod reconcile;
+pub mod risk;
+pub mod outbox;
 pub const NS: u64 = 1_000_000_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Asset { Btc, Eth, Xaut }

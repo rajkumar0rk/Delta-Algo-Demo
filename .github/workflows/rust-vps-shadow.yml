@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   shadow:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     timeout-minutes: 20
     env:
       HOST: ${{ secrets.TARGET_VPS_HOST }}
