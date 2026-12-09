@@ -24,5 +24,7 @@ jobs:
         run: python3 rust-engine/parity.py rust-engine/target/release/delta-rust-engine
       - name: Execution and native bracket parity
         run: python3 rust-engine/execution_parity.py rust-engine/target/release/delta-rust-engine
+      - name: R19 paper runtime parity
+        run: python3 rust-engine/r19_paper_parity.py rust-engine/target/release/delta-rust-engine
       - name: In-memory latency benchmark
         run: rust-engine/target/release/delta-rust-engine bench
