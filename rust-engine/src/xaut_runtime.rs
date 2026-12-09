@@ -239,13 +239,23 @@ pub fn shadow(root:&Path)->R<()>{
     need(s["uid"]==uid&&s["pid"].as_u64()==Some(pid),"journal_identity")?;
     leverage(&api,pid)?;
     let (size,orders)=account(&api,pid)?;
-    let _=quote(&api,false)?;
-    let _=wallet(&api)?;
+    // Terminal order/fill reconciliation is independent of today's quote or
+    // available margin. Neither a stale ticker nor wallet exhaustion may
+    // prevent recording an already executed order. Entry and exit submission
+    // still require their original market and risk gates.
+    let pending=!s["pending"].is_null();
+    let (pending_proof,quote_ready)=if pending{
+        let proof=if orders.is_empty(){fill_proof(&api,pid,&s["pending"],size)?.is_some()}else{false};
+        let (size2,orders2)=account(&api,pid)?;
+        (proof&&size==size2&&orders2.is_empty(),false)
+    }else{
+        quote(&api,false)?;wallet(&api)?;(false,true)
+    };
     let end=parse(&sql(db.query_row("SELECT data FROM state WHERE id=1",[],|r|r.get::<_,String>(0)))?)?;
     let stable=s==end;
-    let pending_proof=if stable&&!s["pending"].is_null()&&orders.is_empty(){fill_proof(&api,pid,&s["pending"],size)?.is_some()}else{false};
+    let pending_proof=stable&&pending_proof;
     let inventory_match=stable&&s["pending"].is_null()&&size==s["active"]["side"].as_i64().unwrap_or(0)&&orders.is_empty();
-    println!("{}",json!({"event":"rust_xaut_shadow","book_healthy":f.book,"signal_ready":f.ready,"samples":f.samples,"gaps":f.gaps,"reason":f.reason,"owned_position":!s["active"].is_null(),"pending":!s["pending"].is_null(),"preserved_trades":trades,"inventory_match":inventory_match,"original_pending_proof_verified":pending_proof,"stable_snapshot":stable,"leverage_verified":true,"orders_enabled":false}));
+    println!("{}",json!({"event":"rust_xaut_shadow","book_healthy":f.book,"signal_ready":f.ready,"samples":f.samples,"gaps":f.gaps,"reason":f.reason,"owned_position":!s["active"].is_null(),"pending":!s["pending"].is_null(),"preserved_trades":trades,"inventory_match":inventory_match,"original_pending_proof_verified":pending_proof,"quote_ready":quote_ready,"stable_snapshot":stable,"leverage_verified":true,"orders_enabled":false}));
     Ok(())
 }
 pub fn run(root:&Path)->R<()>{

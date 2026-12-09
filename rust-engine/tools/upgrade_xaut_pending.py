@@ -23,7 +23,7 @@ old=ctl("show",unit,"-p","ExecStart","--value")
 assert "/releases/ab7fc6de9ca8396b947f7bc109691fbb1fcb13f4/" in old and "xaut-demo" in old
 s,trades,unresolved=journal()
 assert s["active"] is None and s["pending"] and unresolved==1
-pending=s["pending"];cid=pending["payload"]["client_order_id"]
+pending=s["pending"];cid=pending["payload"]["client_order_id"];direction=1 if pending["payload"]["side"]=="buy" else -1
 assert re.fullmatch("xr19-[a-f0-9]{24}",cid) and pending["payload"]["reduce_only"] is False
 p=subprocess.run([str(binary),"xaut-shadow",str(root)],capture_output=True,text=True,timeout=120)
 if p.returncode:
@@ -46,19 +46,33 @@ try:
     drop.write_text("[Service]\nEnvironment=MODE=demo\nEnvironment=RUST_XAUT_ORDER_WRITER=explicit_demo\nExecStart=\nExecStart="+str(binary)+" xaut-demo "+str(root)+" --enable-demo-orders\n")
     ctl("daemon-reload");assert str(binary) in ctl("show",unit,"-p","ExecStart","--value")
     started=time.time();ctl("start",unit)
-    for _ in range(40):
+    reconciled=False
+    for _ in range(50):
         time.sleep(2)
         with sqlite3.connect(dbpath.as_uri()+"?mode=ro",uri=True,timeout=5) as db:
             proof=db.execute("SELECT proof FROM orders WHERE cid=?",(cid,)).fetchone()
         if proof and proof[0]:
-            q=json.loads(proof[0]);assert q["cid"]==cid and q["size"]==1 and q["side"]==-1 and q["fills"]
+            q=json.loads(proof[0]);assert q["cid"]==cid and q["size"]==1 and q["side"]==direction and q["fills"]
             h=health()
-            if h["at"]>=started and h["status"] not in ("blocked","api_error"):
+            if h["at"]>=started and h.get("runtime")=="rust":
                 assert ctl("is-active",unit)=="active"
                 assert journal()[1]>=trades
-                print("XAUT_REPAIR_RECONCILED",json.dumps({k:h.get(k) for k in ("status","pending","owned_size","closed_trades","runtime","actual_fills_verified")}),flush=True)
-                break
-    else:raise RuntimeError("repair_reconciliation_unverified")
+                reconciled=True
+                if h["status"] in ("ready","warming","cooldown","holding") and not h["pending"]:
+                    print("XAUT_REPAIR_RECONCILED",json.dumps({k:h.get(k) for k in ("status","pending","owned_size","closed_trades","runtime","actual_fills_verified")}),flush=True)
+                    break
+    else:
+        if reconciled:
+            print("XAUT_REPAIR_PROOF_COMMITTED_BUT_RUNTIME_UNVERIFIED",json.dumps({k:health().get(k) for k in ("status","reason","pending","owned_size","closed_trades")}),flush=True)
+            raise RuntimeError("post_reconciliation_runtime_unverified")
+        raise RuntimeError("repair_reconciliation_unverified")
 except BaseException:
-    ctl("stop",unit);drop.unlink(missing_ok=True);ctl("daemon-reload");ctl("start",unit)
+    # Never roll back to the known-invalid position parser after proof is
+    # committed, or if the new version created an exit intent. Preserve the
+    # running compatible reconciler and all durable evidence.
+    latest,n,u=journal()
+    if latest.get("pending")==pending and latest.get("active") is None and n==trades and u==1:
+        ctl("stop",unit);drop.unlink(missing_ok=True);ctl("daemon-reload");ctl("start",unit)
+    else:
+        print("XAUT_REPAIR_PRESERVE_NEW_RUNTIME",flush=True)
     raise
