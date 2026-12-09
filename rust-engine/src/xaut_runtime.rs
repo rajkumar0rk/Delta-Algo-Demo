@@ -96,7 +96,7 @@ impl Journal{
 fn account(api:&DemoReader,pid:u64)->R<(i64,Vec<Value>)>{
     let p=api.get("/v2/positions",&format!("?product_id={pid}"),false)?;
     let p=if let Some(rows)=p.as_array(){if rows.is_empty(){json!({"size":0})}else{need(rows.len()==1,"position_schema")?;rows[0].clone()}}else{p};
-    let size=signed(&p["size"])?;need(size.abs()<=1,"foreign_position_size")?;
+    let size=signed(&p["size"]).map_err(|_|"position_size_missing_or_invalid")?;need(size.abs()<=1,"foreign_position_size")?;
     if size!=0{need(u(&p["product_id"])?==pid,"position_product")?;}
     let o=api.get("/v2/orders",&format!("?product_ids={pid}&states=open%2Cpending"),false)?;
     let rows=o.as_array().ok_or("orders_schema")?;
@@ -105,23 +105,29 @@ fn account(api:&DemoReader,pid:u64)->R<(i64,Vec<Value>)>{
 }
 fn quote(api:&DemoReader,entry:bool)->R<(f64,f64)>{
     let q=api.get("/v2/tickers/XAUTUSD","",false)?;
+    quote_fields(&q,entry,now())
+}
+fn quote_fields(q:&Value,entry:bool,t:f64)->R<(f64,f64)>{
     need(q["symbol"]==SYMBOL||q["symbol"].is_null(),"ticker_symbol")?;
-    need(n(&q["close"])? >0.&&n(&q["mark_price"])? >0.,"ticker_price")?;
-    let mut at=n(&q["timestamp"])?;if at>1e14{at/=1e6;}else if at>1e11{at/=1e3;}
-    need((-8.0..=5.0).contains(&(now()-at)),"ticker_stale")?;
-    let b=n(&q["quotes"]["best_bid"])?;let a=n(&q["quotes"]["best_ask"])?;
-    need(b>0.&&a>=b&&n(&q["quotes"]["bid_size"])? >=1.&&n(&q["quotes"]["ask_size"])? >=1.,"quote_invalid")?;
+    need(number(&q["close"]).is_some_and(|x|x>0.),"ticker_close_missing_or_invalid")?;
+    need(number(&q["mark_price"]).is_some_and(|x|x>0.),"ticker_mark_missing_or_invalid")?;
+    let mut at=number(&q["timestamp"]).ok_or("ticker_timestamp_missing_or_invalid")?;if at>1e14{at/=1e6;}else if at>1e11{at/=1e3;}
+    need((-8.0..=5.0).contains(&(t-at)),"ticker_stale")?;
+    let b=number(&q["quotes"]["best_bid"]).ok_or("ticker_bid_missing_or_invalid")?;let a=number(&q["quotes"]["best_ask"]).ok_or("ticker_ask_missing_or_invalid")?;
+    need(b>0.&&a>=b,"ticker_crossed_or_nonpositive")?;
+    need(number(&q["quotes"]["bid_size"]).is_some_and(|x|x>=1.),"ticker_bid_depth_unavailable")?;
+    need(number(&q["quotes"]["ask_size"]).is_some_and(|x|x>=1.),"ticker_ask_depth_unavailable")?;
     need((a-b)/((a+b)/2.)<=if entry{0.0002}else{1.},"spread_too_wide")?;
     Ok((b,a))
 }
 fn leverage(api:&DemoReader,pid:u64)->R<()>{
-    need(n(&api.get(&format!("/v2/products/{pid}/orders/leverage"),"",false)?["leverage"])?==1.,"leverage_not_verified")
+    need(number(&api.get(&format!("/v2/products/{pid}/orders/leverage"),"",false)?["leverage"])==Some(1.),"leverage_not_verified")
 }
 fn wallet(api:&DemoReader)->R<f64>{
     let r=api.get("/v2/wallet/balances","",true)?;
     let rows=r["result"].as_array().ok_or("wallet_schema")?;
     let usd:Vec<_>=rows.iter().filter(|r|r["asset_symbol"]=="USD").collect();
-    need(usd.len()==1,"wallet_schema")?;let v=n(&usd[0]["available_balance"])?;need(v>=0.,"wallet_negative")?;Ok(v)
+    need(usd.len()==1,"wallet_schema")?;let v=number(&usd[0]["available_balance"]).ok_or("wallet_available_balance_invalid")?;need(v>=0.,"wallet_negative")?;Ok(v)
 }
 fn fill_proof(api:&DemoReader,pid:u64,pending:&Value,current:i64)->R<Option<Value>>{
     let p=&pending["payload"];let cid=p["client_order_id"].as_str().ok_or("missing_client_id")?;
@@ -278,6 +284,10 @@ pub fn run(root:&Path)->R<()>{
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn missing_ticker_fields_are_specific_and_fail_closed(){
+        let mut q=json!({"symbol":"XAUTUSD","close":3700.,"mark_price":3700.,"timestamp":100.,"quotes":{"best_bid":3700.,"best_ask":3700.1,"bid_size":1.,"ask_size":1.}});
+        assert!(quote_fields(&q,true,100.).is_ok());q["quotes"]["ask_size"]=Value::Null;assert_eq!(quote_fields(&q,true,100.).unwrap_err(),"ticker_ask_depth_unavailable");q["close"]=Value::Null;assert_eq!(quote_fields(&q,false,100.).unwrap_err(),"ticker_close_missing_or_invalid");
+    }
     #[test]fn no_replayed_stale_signal(){
         let f=Feed{book:true,ready:true,gaps:0,samples:261,signal:json!({"at":100.,"side":1}),last:101.,hb_age:0.,book_age:Some(0.),reason:"signal_ready"};
         assert_eq!(eligible(&f,99.,100.25),Some((100.,1)));
