@@ -26,7 +26,8 @@ jobs:
           printf '%s\n' "$KEY" > "$d/key"
           printf '%s\n' "$KNOWN" > "$d/known"
           ssh -i "$d/key" -o "UserKnownHostsFile=$d/known" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 "$USERNAME@$HOST" 'python3 -' <<'PY'
-          import os,json,time,platform,subprocess,urllib.request
+          import os,json,time,platform,subprocess,urllib.request,sqlite3
+          from pathlib import Path
           os.environ.setdefault("XDG_RUNTIME_DIR",f"/run/user/{os.getuid()}")
           os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS","unix:path="+os.environ["XDG_RUNTIME_DIR"]+"/bus")
           def ctl(*a):return subprocess.check_output(["systemctl","--user",*a],text=True,timeout=20)
@@ -46,6 +47,32 @@ jobs:
           emit("SERVICE_BASELINE",[dict(unit=n,active=b[n]["ActiveState"],rss_bytes=num(b[n]["MemoryCurrent"]),cpu_pct=round(max(0,num(b[n]["CPUUsageNSec"])-num(a[n]["CPUUsageNSec"]))/1e9/elapsed*100,2),pid_unchanged=a[n]["MainPID"]==b[n]["MainPID"]) for n in names])
           with urllib.request.urlopen("http://127.0.0.1:8765/api/dashboard",timeout=30) as r: dashboard=json.load(r)
           emit("ACTIVE_LANE_INVENTORY",[{k:l.get(k) for k in ("id","asset","profile","execution","paper","account","service","service_state","state","pending","exit_pending")} | {"has_position":bool(l.get("position"))} for l in dashboard["lanes"]])
+          root=Path.home()/"delta-algo-demo"
+          state=root/"shared/xaut-r19-subaccount1"
+          writer="delta-algo-demo-xaut-r19-subaccount1.service"
+          # Verify deployed executable, not merely a JSON runtime label.
+          pid=int(ctl("show",writer,"-p","MainPID","--value"))
+          executable=Path(os.readlink("/proc/"+str(pid)+"/exe")).name if pid else None
+          h=json.loads((state/"health.json").read_text())
+          with sqlite3.connect((state/"XAUT.sqlite3").as_uri()+"?mode=ro",uri=True,timeout=3) as db:
+              s=json.loads(db.execute("SELECT data FROM state WHERE id=1").fetchone()[0])
+              total=db.execute("SELECT count(*) FROM trades").fetchone()[0]
+              # The Rust activation workflow preserved exactly 10 closed trades.
+              # Use timestamp AND entry/exit fill proof; never infer fills from service health.
+              rows=db.execute("SELECT entry,exit FROM trades WHERE json_extract(entry,'$.at')>=?",(1796823951,)).fetchall()
+              verified=0
+              for a,b in rows:
+                  a,b=json.loads(a),json.loads(b)
+                  if a.get("size")==b.get("size")==1 and a.get("fills") and b.get("fills") and a.get("side")==-b.get("side",0):
+                      verified+=1
+              orders=db.execute("SELECT count(*) FROM orders WHERE created>=? AND proof IS NOT NULL AND json_extract(proof,'$.size')=1",(1796823951,)).fetchone()[0]
+          emit("RUST_XAUT_RUNTIME",dict(active=ctl("is-active",writer).strip()=="active",runtime=h.get("runtime"),executable=executable,age_s=round(time.time()-h["at"],2),status=h.get("status"),reason=h.get("reason"),pending=bool(s.get("pending")),position=bool(s.get("active")),total_closed_trades=total,post_cutover_verified_orders=orders,post_cutover_verified_roundtrips=verified,orders_enabled=h.get("order_writing_enabled"),restarts=ctl("show",writer,"-p","NRestarts","--value").strip()))
+          for asset in ("BTC","ETH"):
+              p=root/"shared/lead-lag-subaccount1"/(asset+".sqlite3")
+              with sqlite3.connect(p.as_uri()+"?mode=ro",uri=True,timeout=3) as db:
+                  statuses=dict(db.execute("SELECT status,count(*) FROM intents GROUP BY status"))
+                  records={k:json.loads(v) for k,v in db.execute("SELECT k,v FROM lane_state WHERE k IN ('active','halted','auto_recovery','halt_after_close')")}
+              emit("LEAD_LAG_JOURNAL",dict(asset=asset,statuses=statuses,owned_position=bool(records.get("active")),halted=bool(records.get("halted")),auto_recovery=bool(records.get("auto_recovery")),halt_after_close=bool(records.get("halt_after_close"))))
           for port in (8770,8776):
               try:
                   with urllib.request.urlopen(f"http://127.0.0.1:{port}/health",timeout=3) as r:r.read(65536)
