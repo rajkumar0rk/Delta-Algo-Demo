@@ -25,13 +25,27 @@ s,trades,unresolved=journal()
 assert s["active"] is None and s["pending"] and unresolved==1
 pending=s["pending"];cid=pending["payload"]["client_order_id"];direction=1 if pending["payload"]["side"]=="buy" else -1
 assert re.fullmatch("xr19-[a-f0-9]{24}",cid) and pending["payload"]["reduce_only"] is False
-p=subprocess.run([str(binary),"xaut-shadow",str(root)],capture_output=True,text=True,timeout=120)
-if p.returncode:
-    for line in p.stderr.splitlines():
-        if re.fullmatch(r"XAUT_RUNTIME_FAILURE [A-Za-z0-9_:/.-]{1,160}",line):print(line,flush=True)
-    raise RuntimeError("repair_shadow_failed")
-e=json.loads(p.stdout.splitlines()[-1])
-assert e["event"]=="rust_xaut_shadow" and e["stable_snapshot"] and e["original_pending_proof_verified"] and e["leverage_verified"] and e["preserved_trades"]==trades
+# Only bounded GET-only probes are retried. The original intent is never
+# submitted again. Re-check the durable pending record before each probe.
+for attempt in range(1,4):
+    a,n,u=journal()
+    assert a["pending"]==pending and a["active"] is None and n==trades and u==1,"journal_changed_during_preflight"
+    try:
+        p=subprocess.run([str(binary),"xaut-shadow",str(root)],capture_output=True,text=True,timeout=120)
+    except subprocess.TimeoutExpired:
+        reason="shadow_deadline"
+    else:
+        if p.returncode==0:
+            e=json.loads(p.stdout.splitlines()[-1])
+            assert e["event"]=="rust_xaut_shadow" and e["stable_snapshot"] and e["original_pending_proof_verified"] and e["leverage_verified"] and e["preserved_trades"]==trades,"original_proof_unverified"
+            break
+        lines=[line.split(" ",1)[1] for line in p.stderr.splitlines() if re.fullmatch(r"XAUT_RUNTIME_FAILURE [A-Za-z0-9_:/.-]{1,160}",line)]
+        reason=lines[-1] if lines else "unclassified_shadow_failure"
+    print("XAUT_REPAIR_PREFLIGHT_REJECTED",json.dumps(dict(attempt=attempt,reason=reason)),flush=True)
+    transient=reason in ("timeout","transport_error","shadow_deadline") or re.fullmatch(r"HTTP_(429|500|502|503|504):[A-Za-z0-9_:/.-]+",reason)
+    if not transient or attempt==3:raise RuntimeError("repair_shadow_failed")
+    time.sleep(3*attempt)
+else:raise RuntimeError("repair_shadow_failed")
 print("XAUT_REPAIR_ORIGINAL_PROOF_VERIFIED",flush=True)
 assert journal()[0]["pending"]==pending
 dropdir=Path.home()/".config/systemd/user"/(unit+".d")
@@ -47,7 +61,7 @@ try:
     ctl("daemon-reload");assert str(binary) in ctl("show",unit,"-p","ExecStart","--value")
     started=time.time();ctl("start",unit)
     reconciled=False
-    for _ in range(50):
+    for _ in range(90):
         time.sleep(2)
         with sqlite3.connect(dbpath.as_uri()+"?mode=ro",uri=True,timeout=5) as db:
             proof=db.execute("SELECT proof FROM orders WHERE cid=?",(cid,)).fetchone()
@@ -58,7 +72,7 @@ try:
                 assert ctl("is-active",unit)=="active"
                 assert journal()[1]>=trades
                 reconciled=True
-                if h["status"] in ("ready","warming","cooldown","holding") and not h["pending"]:
+                if h["status"] in ("ready","warming","cooldown","holding","reconciled") and not h["pending"]:
                     print("XAUT_REPAIR_RECONCILED",json.dumps({k:h.get(k) for k in ("status","pending","owned_size","closed_trades","runtime","actual_fills_verified")}),flush=True)
                     break
     else:
