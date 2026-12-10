@@ -14,6 +14,35 @@ fn integer(v:&Value)->Option<u64>{v.as_u64().or_else(||v.as_str()?.parse().ok())
 fn sql<T>(r:rusqlite::Result<T>)->R<T>{r.map_err(|_|"shadow_journal_io".into())}
 fn parse(s:&str)->R<Value>{serde_json::from_str(s).map_err(|_|"shadow_json".into())}
 fn enc(v:&impl serde::Serialize)->R<String>{serde_json::to_string(v).map_err(|_|"shadow_serialization".into())}
+/// Compare both the exact committed bytes and the decoded round trip.
+/// Report only the failed field path, never account values.
+fn first_difference(a:&Value,b:&Value,path:&str)->Option<String>{
+    match (a,b){
+        (Value::Object(a),Value::Object(b))=>{
+            if a.len()!=b.len(){return Some(format!("{path}.field_count"));}
+            for(k,v)in a{let p=format!("{path}.{k}");match b.get(k){Some(w)=>if let Some(d)=first_difference(v,w,&p){return Some(d);},None=>return Some(p)}}
+            None
+        },
+        (Value::Array(a),Value::Array(b))=>{
+            if a.len()!=b.len(){return Some(format!("{path}.length"));}
+            a.iter().zip(b).enumerate().find_map(|(i,(v,w))|first_difference(v,w,&format!("{path}[{i}]")))
+        },
+        _=>if a==b{None}else{Some(path.to_owned())}
+    }
+}
+fn verify_state(raw:&str,expected:&State)->R<State>{
+    let expected_bytes=enc(expected)?;
+    if raw!=expected_bytes{return Err("persisted_state_bytes_mismatch".into());}
+    let restored:State=serde_json::from_str(raw).map_err(|_|"persisted_state_schema")?;
+    let restored_bytes=enc(&restored)?;
+    if restored_bytes!=expected_bytes{
+        let a=parse(&expected_bytes)?;let b=parse(&restored_bytes)?;
+        let field=first_difference(&a,&b,"state").unwrap_or_else(||"state.encoding".into());
+        eprintln!("R19_PERSISTENCE_ROUNDTRIP_FIELD {field}");
+        return Err("persisted_state_roundtrip_mismatch".into());
+    }
+    Ok(restored)
+}
 fn source(root:&Path)->R<(State,u64)>{
     let p=root.join("shared/state/demo").join(PROFILE).join("version_c.sqlite3");
     let db=sql(Connection::open_with_flags(p,OpenFlags::SQLITE_OPEN_READ_ONLY))?;
@@ -116,13 +145,32 @@ pub fn shadow(root:&Path,seconds:u64)->R<()>{
     let path=j.path.clone();drop(j);
     let ro=sql(Connection::open_with_flags(&path,OpenFlags::SQLITE_OPEN_READ_ONLY))?;
     let state:String=sql(ro.query_row("SELECT payload FROM state WHERE id=1",[],|r|r.get(0)))?;
-    let restored:State=serde_json::from_str(&state).map_err(|_|"persisted_state_schema")?;
-    if enc(&restored)?!=enc(&e.state)?{return Err("persisted_state_mismatch".into());}
+    let restored=verify_state(&state,&e.state)?;
+    let integrity:String=sql(ro.query_row("PRAGMA quick_check",[],|r|r.get(0)))?;
+    if integrity!="ok"{return Err("shadow_integrity_failed".into());}
     let verified=books>0&&restored.paper_account.trades>=before;
-    println!("{}",json!({"event":"rust_r19_native_paper_shadow","verified_books":books,"trades_observed":e.trade_count,"evaluations":e.evaluations,"reconnects":reconnects,"durable_commits":commits,"source_events_at_seed":source_events,"source_closed_trades":before,"shadow_closed_trades":restored.paper_account.trades,"persistent_state_verified":verified,"orders_enabled":false,"source_journal_read_only":true,"authoritative_runtime":false}));
+    println!("{}",json!({"event":"rust_r19_native_paper_shadow","verified_books":books,"trades_observed":e.trade_count,"evaluations":e.evaluations,"reconnects":reconnects,"durable_commits":commits,"source_events_at_seed":source_events,"source_closed_trades":before,"shadow_closed_trades":restored.paper_account.trades,"persistent_state_verified":verified,"exact_bytes_verified":true,"float_roundtrip_verified":true,"sqlite_integrity_ok":true,"orders_enabled":false,"source_journal_read_only":true,"authoritative_runtime":false}));
     if !verified{return Err("native_paper_feed_unverified".into());}Ok(())
 }
 #[cfg(test)]mod tests{use super::*;
+    #[test]fn exact_financial_float_roundtrip(){
+        // Exercise nontrivial values rather than integer-only balances.
+        let mut state=State::default();
+        state.paper_account.wallet_usd=Some(99.99753287654321);
+        state.paper_account.realized_net_usd=Some(-0.00246712345678901);
+        state.paper_account.known_net_usd=-0.00246712345678901;
+        state.paper_account.max_realized_drawdown_usd=0.00246712345678901;
+        state.funding_rate=Some((1_796_864_123_456_789_012,0.0000137842458231,1_796_875_200_000_000_000));
+        state.index=Some((1_796_864_123_456_789_012,3778.1234567890123));
+        state.last_signal=Some(json!({"side":-1,"at":1796864123.456789,"mid":3778.1234567890123}));
+        let original=enc(&state).unwrap();
+        let restored=verify_state(&original,&state).unwrap();
+        assert_eq!(restored.paper_account.wallet_usd.unwrap().to_bits(),state.paper_account.wallet_usd.unwrap().to_bits());
+        assert_eq!(restored.funding_rate.unwrap().1.to_bits(),state.funding_rate.unwrap().1.to_bits());
+        assert_eq!(restored.index.unwrap().0,state.index.unwrap().0);
+        let modified=original.replace("99.99753287654321","99.0");
+        assert!(verify_state(&modified,&state).is_err());
+    }
     #[test]fn real_book_depth_order_and_journal_restart(){
         let mut b=Book::new("XAUTUSD",100);
         let v=json!({"type":"ob_updates","sy":"XAUTUSD","action":"snapshot","seq":1,"cs":crc32fast::hash(b"100.10:0.4,100.20:0.6|100.00:2"),"a":[["100.20","0.6"],["100.10","0.4"]],"b":[["100.00","2"]]});
@@ -130,7 +178,7 @@ pub fn shadow(root:&Path,seconds:u64)->R<()>{
         let (_,a)=b.levels().unwrap();assert_eq!(a,vec![(100.1,0.4),(100.2,0.6)]);
         let dir=std::env::temp_dir().join(format!("r19-shadow-test-{}",uuid::Uuid::new_v4()));
         let mut j=Journal::new(&dir).unwrap();let mut e=Engine::new(State::default()).unwrap();e.gap("test");j.save(&mut e,NS).unwrap();
-        let saved:String=j.db.query_row("SELECT payload FROM state WHERE id=1",[],|r|r.get(0)).unwrap();assert_eq!(enc(&e.state).unwrap(),saved);
+        let saved:String=j.db.query_row("SELECT payload FROM state WHERE id=1",[],|r|r.get(0)).unwrap();assert_eq!(enc(&e.state).unwrap(),saved);verify_state(&saved,&e.state).unwrap();
         assert_eq!(j.db.query_row("SELECT count(*) FROM events",[],|r|r.get::<_,i64>(0)).unwrap(),1);
         drop(j);fs::remove_dir_all(dir).unwrap();
     }
