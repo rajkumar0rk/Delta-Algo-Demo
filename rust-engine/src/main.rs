@@ -15,6 +15,11 @@ fn main(){
             let root=std::path::PathBuf::from(std::env::args().nth(2).expect("root"));
             if let Err(e)=delta_rust_engine::lead_lag_native::shadow(&root){eprintln!("LEAD_NATIVE_SHADOW_FAILED {e}");std::process::exit(1);}
         },
+        Some("xaut-paper-run")=>{
+            let mut a=std::env::args().skip(2);let root=std::path::PathBuf::from(a.next().expect("root"));
+            if a.next().as_deref()!=Some("--enable-paper-only"){eprintln!("explicit paper-only flag required");std::process::exit(2);}
+            if let Err(e)=delta_rust_engine::paper_runtime::run(&root){eprintln!("XAUT_PAPER_RUNTIME_FAILED {e}");std::process::exit(1);}
+        },
         Some("xaut-paper-shadow")=>{
             let mut a=std::env::args().skip(2);let root=std::path::PathBuf::from(a.next().expect("root"));
             let seconds:u64=a.next().expect("seconds").parse().expect("number");
