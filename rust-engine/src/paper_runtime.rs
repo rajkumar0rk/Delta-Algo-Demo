@@ -1,0 +1,137 @@
+//! Native R19 paper runtime on a verified production-public stream.
+//! A new isolated shadow database is seeded from the actual Python journal.
+//! No active journal is opened writable; no credential or order API is used.
+use crate::{book::Book,relay,production_ws,r19_paper::{Engine,State},NS};
+use rusqlite::{Connection,OpenFlags,params};
+use serde_json::{Value,json};
+use std::{path::{Path,PathBuf},time::{SystemTime,UNIX_EPOCH,Instant,Duration},io,os::unix::fs::{DirBuilderExt,PermissionsExt},fs};
+use tungstenite::{Message,Error};
+type R<T>=Result<T,String>;
+const PROFILE:&str="XAUT-FLOW-REVERSAL-R19-FROZEN";
+fn ns()->u64{SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_nanos() as u64}
+fn n(v:&Value)->Option<f64>{v.as_f64().or_else(||v.as_str()?.parse().ok()).filter(|x|x.is_finite())}
+fn integer(v:&Value)->Option<u64>{v.as_u64().or_else(||v.as_str()?.parse().ok())}
+fn sql<T>(r:rusqlite::Result<T>)->R<T>{r.map_err(|_|"shadow_journal_io".into())}
+fn parse(s:&str)->R<Value>{serde_json::from_str(s).map_err(|_|"shadow_json".into())}
+fn enc(v:&impl serde::Serialize)->R<String>{serde_json::to_string(v).map_err(|_|"shadow_serialization".into())}
+fn source(root:&Path)->R<(State,u64)>{
+    let p=root.join("shared/state/demo").join(PROFILE).join("version_c.sqlite3");
+    let db=sql(Connection::open_with_flags(p,OpenFlags::SQLITE_OPEN_READ_ONLY))?;
+    sql(db.busy_timeout(Duration::from_secs(2)))?;sql(db.execute_batch("BEGIN"))?;
+    let raw:String=sql(db.query_row("SELECT payload FROM state WHERE id=1",[],|r|r.get(0)))?;
+    let h=parse(&sql(db.query_row("SELECT payload FROM heartbeat WHERE id=1",[],|r|r.get::<_,String>(0)))?)?;
+    if h["profile"]!=PROFILE||h["paper"]!=true||h["symbol"]!="XAUTUSD"||h["market_data_source"]!="india_production_public_l2"{return Err("source_identity".into());}
+    let count=sql(db.query_row("SELECT count(*) FROM events",[],|r|r.get(0)))?;
+    let s:State=serde_json::from_str(&raw).map_err(|_|"source_state_schema")?;
+    Ok((s,count))
+}
+struct Journal{db:Connection,path:PathBuf}
+impl Journal{
+    fn new(dir:&Path)->R<Self>{
+        fs::DirBuilder::new().mode(0o700).create(dir).map_err(|_|"shadow_directory")?;
+        let path=dir.join("version_c.sqlite3");
+        let db=sql(Connection::open(&path))?;
+        fs::set_permissions(&path,fs::Permissions::from_mode(0o600)).map_err(|_|"shadow_permissions")?;
+        sql(db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE state(id INTEGER PRIMARY KEY CHECK(id=1),payload TEXT NOT NULL); CREATE TABLE heartbeat(id INTEGER PRIMARY KEY CHECK(id=1),payload TEXT NOT NULL); CREATE TABLE events(id INTEGER PRIMARY KEY AUTOINCREMENT,observed_at REAL NOT NULL,kind TEXT NOT NULL,payload TEXT NOT NULL);"))?;
+        Ok(Self{db,path})
+    }
+    fn save(&mut self,e:&mut Engine,t:u64)->R<()>{
+        let tx=sql(self.db.transaction())?;
+        sql(tx.execute("INSERT OR REPLACE INTO state VALUES(1,?)",[enc(&e.state)?]))?;
+        for v in &e.events{let kind=v["kind"].as_str().ok_or("event_kind")?;
+            sql(tx.execute("INSERT INTO events(observed_at,kind,payload) VALUES(?,?,?)",params![t as f64/NS as f64,kind,enc(v)?]))?;
+        }
+        sql(tx.execute("INSERT OR REPLACE INTO heartbeat VALUES(1,?)",[enc(&e.heartbeat(t))?]))?;
+        sql(tx.commit())?;e.events.clear();Ok(())
+    }
+}
+fn message(e:&mut Engine,book:&mut Book,v:&Value,t:u64)->R<bool>{
+    match v["type"].as_str(){
+        Some("ob_updates") if v["sy"]=="XAUTUSD"=>{
+            let stamp=integer(&v["ts"]).filter(|x|(1_000_000_000_000_000..10_000_000_000_000_000).contains(x)).ok_or("book_timestamp")?.checked_mul(1000).ok_or("book_timestamp")?;
+            if stamp>t.saturating_add(NS)||t.saturating_sub(stamp)>5*NS{return Err("book_stale".into());}
+            if v["action"]=="snapshot"&&book.sequence().is_some(){e.gap("new_snapshot");}
+            relay::update(book,v,"XAUTUSD").map_err(str::to_owned)?;
+            let (b,a)=book.levels().ok_or("unverified_depth")?;
+            let processed=ns();
+            if processed<t||processed-t>2*NS||processed.saturating_sub(stamp)>5*NS{return Err("book_processing_stale".into());}
+            e.book(t,&b,&a).map_err(str::to_owned)?;Ok(true)
+        },
+        Some("trades") if v["sy"]=="XAUTUSD"=>{
+            if let Some(size)=n(&v["s"]){e.trade(size,match v["r"].as_str(){Some("t")=>1,Some("m")=>-1,_=>0});}Ok(false)
+        },
+        Some("funding_rate") if v["sy"]=="XAUTUSD"=>{
+            if integer(&v["fi"])!=Some(14400){return Err("funding_interval_mismatch".into());}
+            if let(Some(r),Some(d))=(n(&v["fr"]),integer(&v["nfr"]).and_then(|x|x.checked_mul(1000))){e.rate(t,r/100.,d).map_err(str::to_owned)?;}Ok(false)
+        },
+        Some("spot_price") if v["sy"]==".DEXAUTUSD"=>{
+            if let Some(p)=n(&v["p"]){e.index(t,p).map_err(str::to_owned)?;}Ok(false)
+        },_=>Ok(false)
+    }
+}
+pub fn shadow(root:&Path,seconds:u64)->R<()>{
+    if !(10..=60).contains(&seconds){return Err("bounded_shadow_duration".into());}
+    let (s,source_events)=source(root)?;
+    let before=s.paper_account.trades;
+    let dir=root.join("shared").join(format!("rust-r19-shadow-{}",uuid::Uuid::new_v4()));
+    let mut j=Journal::new(&dir)?;let mut e=Engine::new(s).map_err(str::to_owned)?;
+    e.gap("shadow_restart");j.save(&mut e,ns())?;
+    let deadline=Instant::now()+Duration::from_secs(seconds);
+    let mut books=0u64;let mut commits=1u64;let mut reconnects=0u64;
+    while Instant::now()<deadline{
+        let mut book=Book::new("XAUTUSD",20000);
+        let result=(||->R<()>{
+            let mut ws=production_ws::connect(3,443)?;
+            production_ws::send(&mut ws,json!({"type":"subscribe","payload":{"channels":[{"name":"ob_updates","symbols":["XAUTUSD"]},{"name":"trades","symbols":["XAUTUSD"]},{"name":"funding_rate","symbols":["XAUTUSD"]},{"name":"spot_price","symbols":[".DEXAUTUSD"]}]}}))?;
+            production_ws::send(&mut ws,json!({"type":"enable_heartbeat"}))?;
+            let mut last_book=Instant::now();let mut last_commit=Instant::now();
+            while Instant::now()<deadline{
+                match ws.read(){
+                    Ok(Message::Text(raw))=>{
+                        let t=ns();let v:Value=serde_json::from_str(&raw).map_err(|_|"invalid_json")?;
+                        if v["type"]=="error"||v["success"]==false{return Err("subscription_rejected".into());}
+                        if message(&mut e,&mut book,&v,t)?{books+=1;last_book=Instant::now();}
+                    },
+                    Ok(Message::Close(_))=>return Err("closed".into()),Ok(_)=>{},
+                    Err(Error::Io(x)) if matches!(x.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::TimedOut)=>{},
+                    Err(_)=>return Err("read_failed".into())
+                }
+                if !e.events.is_empty()||last_commit.elapsed()>=Duration::from_secs(2){
+                    j.save(&mut e,ns())?;commits+=1;last_commit=Instant::now();
+                }
+                if last_book.elapsed()>Duration::from_secs(5){return Err("book_silence".into());}
+            }
+            let _=ws.close(None);Ok(())
+        })();
+        if let Err(reason)=result{
+            if reason.starts_with("shadow_journal"){return Err(reason);}
+            e.gap(&reason);j.save(&mut e,ns())?;commits+=1;reconnects+=1;
+            if matches!(reason.as_str(),"HTTP_403"|"HTTP_429"|"subscription_rejected"){return Err(reason);}
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+    // Verify the last committed state through a new read-only connection.
+    // Mark the disconnected snapshot explicitly, so it cannot be used for entry.
+    e.gap("shadow_finished");j.save(&mut e,ns())?;commits+=1;
+    let path=j.path.clone();drop(j);
+    let ro=sql(Connection::open_with_flags(&path,OpenFlags::SQLITE_OPEN_READ_ONLY))?;
+    let state:String=sql(ro.query_row("SELECT payload FROM state WHERE id=1",[],|r|r.get(0)))?;
+    let restored:State=serde_json::from_str(&state).map_err(|_|"persisted_state_schema")?;
+    if enc(&restored)?!=enc(&e.state)?{return Err("persisted_state_mismatch".into());}
+    let verified=books>0&&restored.paper_account.trades>=before;
+    println!("{}",json!({"event":"rust_r19_native_paper_shadow","verified_books":books,"trades_observed":e.trade_count,"evaluations":e.evaluations,"reconnects":reconnects,"durable_commits":commits,"source_events_at_seed":source_events,"source_closed_trades":before,"shadow_closed_trades":restored.paper_account.trades,"persistent_state_verified":verified,"orders_enabled":false,"source_journal_read_only":true,"authoritative_runtime":false}));
+    if !verified{return Err("native_paper_feed_unverified".into());}Ok(())
+}
+#[cfg(test)]mod tests{use super::*;
+    #[test]fn real_book_depth_order_and_journal_restart(){
+        let mut b=Book::new("XAUTUSD",100);
+        let v=json!({"type":"ob_updates","sy":"XAUTUSD","action":"snapshot","seq":1,"cs":crc32fast::hash(b"100.10:0.4,100.20:0.6|100.00:2"),"a":[["100.20","0.6"],["100.10","0.4"]],"b":[["100.00","2"]]});
+        relay::update(&mut b,&v,"XAUTUSD").unwrap();
+        let (_,a)=b.levels().unwrap();assert_eq!(a,vec![(100.1,0.4),(100.2,0.6)]);
+        let dir=std::env::temp_dir().join(format!("r19-shadow-test-{}",uuid::Uuid::new_v4()));
+        let mut j=Journal::new(&dir).unwrap();let mut e=Engine::new(State::default()).unwrap();e.gap("test");j.save(&mut e,NS).unwrap();
+        let saved:String=j.db.query_row("SELECT payload FROM state WHERE id=1",[],|r|r.get(0)).unwrap();assert_eq!(enc(&e.state).unwrap(),saved);
+        assert_eq!(j.db.query_row("SELECT count(*) FROM events",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+        drop(j);fs::remove_dir_all(dir).unwrap();
+    }
+}

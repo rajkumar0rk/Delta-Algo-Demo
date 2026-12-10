@@ -51,6 +51,21 @@ impl Engine{
         if let Some(p)=&state.position{if ![-1,1].contains(&p.side)||p.contracts!=1||p.quantity_xaut!=LOT||!positive(p.entry)||p.next_funding<=p.entry_ns{return Err("position_schema");}}
         Ok(Self{state,rows:VecDeque::with_capacity(261),last:None,sample:None,signed:0.,gaps:0,evaluations:0,trade_count:0,events:Vec::new(),quote:None})
     }
+    pub fn heartbeat(&self,t:u64)->Value{
+        let fresh=self.last.is_some_and(|x|t>=x&&t-x<=5*NS);
+        // VecDeque can wrap; evaluate on a contiguous logical window.
+        let rows:Vec<_>=self.rows.iter().copied().collect();
+        let flow=self.quote.map(|(b,a)|r19(&rows,b,a));
+        let p=&self.state.position;let a=&self.state.paper_account;
+        let margin=p.as_ref().map_or(0.,|p|p.entry*LOT);
+        let unreal=match(p,self.quote){(None,_)=>Some(0.),(Some(p),Some((b,a)))=>Some(f64::from(p.side)*((if p.side==1{b}else{a})-p.entry)*LOT),_=>None};
+        let equity=match(p,self.quote){(None,_)=>a.wallet_usd,(Some(p),Some((b,ask))) if p.funding_complete=>a.wallet_usd.zip(unreal).map(|(cash,u)|cash+u-(p.entry+if p.side==1{b}else{ask})*LOT*FEE+p.funding),_=>None};
+        let mut account=serde_json::to_value(a).expect("account");
+        account["margin_used_usd"]=json!(margin);account["available_reserve_usd"]=json!(a.wallet_usd.map(|x|x-margin-margin*FEE));account["unrealized_pnl_usd"]=json!(unreal);account["equity_usd"]=json!(equity);account["funding_verified"]=false.into();account["liquidation_verified"]=false.into();
+        let rate=self.state.funding_rate.filter(|r|t>=r.0&&t-r.0<=300*NS).map(|r|r.1);
+        let index=self.state.index.filter(|r|t>=r.0&&t-r.0<=300*NS).map(|r|r.1);
+        json!({"now":t as f64/NS as f64,"profile":PROFILE,"asset":"XAUT","symbol":"XAUTUSD","paper":true,"trading_enabled":false,"runtime":"rust_shadow","market_data_source":"india_production_public_l2","book_verified":fresh,"signal_ready":fresh&&flow.is_some_and(|f|f.ready),"sample_count":rows.len(),"last_trade_at":self.last.map(|x|x as f64/NS as f64),"last_trade_price":self.quote.map(|(b,a)|(b+a)/2.),"best_bid":self.quote.map(|x|x.0),"best_ask":self.quote.map(|x|x.1),"gaps":self.gaps,"trades_observed":self.trade_count,"funding_rate":rate,"index_price":index,"funding_interval_s":14400,"market_data_status":if fresh{"healthy"}else{"degraded"},"paper_account":account,"flow_metrics":{"sample_count":rows.len(),"signal_ready":fresh&&flow.is_some_and(|f|f.ready),"side":flow.map_or(0,|f|f.side),"buy_buckets":flow.map_or(0,|f|f.buys),"sell_buckets":flow.map_or(0,|f|f.sells),"impact_bps":flow.filter(|f|f.ready).map(|f|f.impact),"threshold_bps":flow.filter(|f|f.ready).map(|f|f.threshold)}})
+    }
     pub fn gap(&mut self,reason:&str){
         self.state.pending=None;if let Some(p)=&mut self.state.position{p.gap=true;}
         self.rows.clear();self.last=None;self.sample=None;self.signed=0.;self.quote=None;self.gaps+=1;

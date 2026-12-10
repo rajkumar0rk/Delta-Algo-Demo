@@ -1,0 +1,42 @@
+name: Native Rust R19 paper runtime validation
+on:
+  push:
+    branches: [rust-engine-migration]
+    paths: ['rust-engine/src/paper_runtime.rs', '.github/workflows/rust-native-paper-shadow.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: rust-paper-shadow
+  cancel-in-progress: false
+jobs:
+  native-paper-shadow:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 12
+    env:
+      HOST: ${{ secrets.TARGET_VPS_HOST }}
+      USERNAME: ${{ secrets.TARGET_VPS_USER }}
+      KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      KNOWN: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and validate exact release
+        working-directory: rust-engine
+        run: |
+          cargo test
+          cargo build --release
+          python3 r19_paper_parity.py target/release/delta-rust-engine
+      - name: Run native paper engine on verified live public data
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$KEY" > "$d/key"
+          printf '%s\n' "$KNOWN" > "$d/known"
+          opts=(-i "$d/key" -o "UserKnownHostsFile=$d/known" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15)
+          host="$USERNAME@$HOST"
+          ssh "${opts[@]}" "$host" "umask 077; mkdir -p \$HOME/delta-algo-demo/releases/$GITHUB_SHA/rust-paper-shadow"
+          scp "${opts[@]}" rust-engine/target/release/delta-rust-engine "$host:delta-algo-demo/releases/$GITHUB_SHA/rust-paper-shadow/"
+          ssh "${opts[@]}" "$host" "set -eu; umask 077; cd \$HOME/delta-algo-demo/releases/$GITHUB_SHA/rust-paper-shadow; chmod 700 delta-rust-engine; nice -n 15 timeout 100s ./delta-rust-engine xaut-paper-shadow \$HOME/delta-algo-demo 30"

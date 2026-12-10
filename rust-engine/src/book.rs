@@ -61,6 +61,13 @@ impl Book {
         if result.is_err(){self.invalidate();}
         result
     }
+    /// All verified levels in executable price order. No stale depth after gap.
+    pub fn levels(&self)->Option<(Vec<(f64,f64)>,Vec<(f64,f64)>)>{
+        self.sequence?;
+        let b=self.bids.iter().rev().map(|(p,l)|Some((p.0,l.size.parse().ok()?))).collect::<Option<Vec<_>>>()?;
+        let a=self.asks.iter().map(|(p,l)|Some((p.0,l.size.parse().ok()?))).collect::<Option<Vec<_>>>()?;
+        Some((b,a))
+    }
     pub fn bbo(&self)->Option<(f64,f64,f64,f64)>{
         self.sequence?;
         let (b,bs)=self.bids.last_key_value()?;

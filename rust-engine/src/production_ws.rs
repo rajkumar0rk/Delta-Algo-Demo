@@ -5,7 +5,7 @@ use crate::{Asset,Quote,Action,lead_lag,book::Book,relay};
 use serde_json::{Value,json};
 use std::{io,net::{TcpStream,ToSocketAddrs},sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
 use tungstenite::{Message,WebSocket,stream::MaybeTlsStream,protocol::WebSocketConfig,Error};
-type Ws=WebSocket<MaybeTlsStream<TcpStream>>;
+pub(crate) type Ws=WebSocket<MaybeTlsStream<TcpStream>>;
 fn now()->f64{SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_secs_f64()}
 fn n(v:&Value)->Option<f64>{v.as_f64().or_else(||v.as_str()?.parse().ok()).filter(|x|x.is_finite())}
 fn stamp(v:&Value)->Option<f64>{let x=n(v)?;Some(if x>=1e14{x/1e6}else if x>=1e11{x/1e3}else{x})}
@@ -40,7 +40,7 @@ impl Shared{
         if b.valid(t)&&d.valid(t)&&(b.at-d.at).abs()<=1.{Some((b,d))}else{None}
     }
 }
-fn connect(source:usize,port:u16)->Result<Ws,String>{
+pub(crate) fn connect(source:usize,port:u16)->Result<Ws,String>{
     let(host,path,tls)=match source{
         0=>("fstream.binance.com","/public/ws/btcusdt@bookTicker",true),
         1=>("fstream.binance.com","/public/ws/ethusdt@bookTicker",true),
@@ -59,7 +59,7 @@ fn connect(source:usize,port:u16)->Result<Ws,String>{
         Ok((ws,_))=>Ok(ws),Err(tungstenite::HandshakeError::Failure(Error::Http(r)))=>Err(format!("HTTP_{}",r.status().as_u16())),Err(_)=>Err("handshake".into())
     }
 }
-fn send(ws:&mut Ws,v:Value)->Result<(),String>{ws.send(Message::Text(v.to_string().into())).map_err(|_|"send".into())}
+pub(crate) fn send(ws:&mut Ws,v:Value)->Result<(),String>{ws.send(Message::Text(v.to_string().into())).map_err(|_|"send".into())}
 fn connection(source:usize,port:u16,state:&Arc<Mutex<Shared>>,stop:&AtomicBool)->Result<(),String>{
     let mut ws=connect(source,port)?;
     if source>=2{
