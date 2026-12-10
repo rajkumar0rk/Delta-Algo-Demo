@@ -68,6 +68,48 @@ pub fn read_proof(api:&DemoReader,pid:u64,cid:&str,p:&Value,created:f64)->R<Opti
         need(seen.insert(cursor.clone()),"fills_cursor")?;
     }Err("fills_page_limit".into())
 }
+/// An already-flat position must have a complete chronological authenticated
+/// fill trail. An unknown external close is recorded but hard-halted.
+pub fn flat_exit_proof(api:&DemoReader,pid:u64,active:&Value,p:&Value,created:f64)->R<Value>{
+    let cid=active["entry_cid"].as_str().ok_or("entry_cid")?;
+    let Some(entry)=read_proof(api,pid,cid,p,created)?else{return Err("entry_proof_missing".into());};
+    let oid=id(&entry.order["id"])?;let mut rows=BTreeMap::<String,Value>::new();let mut cursor=String::new();let mut seen=HashSet::new();let mut complete=false;
+    for _ in 0..40{
+        let q=format!("?product_ids={pid}&start_time={}&page_size=50{}",((created-1.)*1e6) as u64,if cursor.is_empty(){String::new()}else{format!("&after={}",urlencoding::encode(&cursor))});
+        let v=api.get("/v2/fills",&q,true)?;let a=v["result"].as_array().ok_or("fills_schema")?;
+        for f in a{need(i(&f["product_id"])?==pid as i64,"fill_product")?;let fid=id(&f["id"])?;if let Some(old)=rows.insert(fid,f.clone()){need(old==*f,"conflicting_fill")?;}}
+        cursor=v["meta"]["after"].as_str().unwrap_or("").to_owned();if cursor.is_empty(){need(a.len()<50,"fills_full_page")?;complete=true;break;}need(seen.insert(cursor.clone()),"fills_cursor")?;
+    }
+    need(complete,"fills_page_limit")?;
+    let proof=flat_sequence(pid,active,&oid,rows.into_values().collect(),created)?;
+    if proof["reason"]=="native_stop_verified"{
+        let stop=id(&active["stop_id"])?;let o=api.get(&format!("/v2/orders/{stop}"),"",false)?;
+        need(owned_stop(&o,active,pid as i64)&&matches!(o["state"].as_str(),Some("closed"|"cancelled"))&&i(&o["size"])?-i(&o["unfilled_size"])?==i(&active["size"])?.abs(),"native_stop_fill_unverified")?;
+    }Ok(proof)
+}
+fn flat_sequence(pid:u64,active:&Value,oid:&str,rows:Vec<Value>,created:f64)->R<Value>{
+    let size=i(&active["size"])?;need(size!=0&&size.unsigned_abs()<=5,"active_size")?;
+    let mut sorted=Vec::new();let mut seen=HashSet::new();
+    for f in rows{need(i(&f["product_id"])?==pid as i64&&seen.insert(id(&f["id"])?),"fill_identity")?;
+        let t=chrono::DateTime::parse_from_rfc3339(f["created_at"].as_str().ok_or("fill_time")?).map_err(|_|"fill_time")?.timestamp_micros();
+        need(t as f64/1e6>=created-1.,"fill_precedes_entry")?;
+        sorted.push((t,f));}
+    sorted.sort_by_key(|r|r.0);
+    let mut opened=0;let mut closed=0;let mut cost=0.;let mut entry_ids=Vec::new();let mut exits=Vec::new();
+    let stop=id(&active["stop_id"]).ok();let mut all_stop=true;let mut liquidation=false;let mut forced=false;
+    for(_,f)in sorted{
+        let q=i(&f["size"])?;let price=n(&f["price"])?;need(q>0&&q<=5&&price>0.&&n(&f["commission"])? >=0.,"fill_values")?;
+        let direction=i64::from(side(&f["side"])?);let order=id(&f["order_id"])?;
+        if order==oid{need(closed==0&&direction==size.signum()&&f["fill_type"]=="normal","entry_sequence")?;opened+=q;cost+=q as f64*price;entry_ids.push(id(&f["id"])?);}
+        else{need(opened==size.abs()&&direction==-size.signum()&&closed+q<=opened,"ambiguous_exit_sequence")?;
+            need(matches!(f["fill_type"].as_str(),Some("normal"|"liquidation"|"adl"|"settlement")),"exit_fill_type")?;
+            liquidation|=f["fill_type"]=="liquidation";forced|=matches!(f["fill_type"].as_str(),Some("adl"|"settlement"));all_stop&=stop.as_ref()==Some(&order)&&f["fill_type"]=="normal";closed+=q;exits.push(f);
+        }
+    }
+    need(opened==size.abs()&&closed==opened&&(cost/opened as f64-n(&active["entry"])?).abs()<=1e-6_f64.max(n(&active["entry"])?*1e-7),"flat_exit_coverage")?;
+    let reason=if liquidation{"liquidation_verified"}else if forced{"exchange_forced_exit_verified"}else if all_stop{"native_stop_verified"}else{"external_close_verified"};
+    Ok(json!({"reason":reason,"entry_cid":active["entry_cid"],"entry_order_id":oid,"entry_fill_ids":entry_ids,"closed_size":closed,"fills":exits}))
+}
 pub fn transition(pid:u64,tick:f64,action:&str,p:&Value,active:&Value,pos:&Value,orders:&[Value],e:&Evidence,age:f64)->R<Outcome>{
     need(tick.is_finite()&&tick>0.&&age.is_finite()&&age>=0.,"risk_terms")?;
     crate::lead_lag_native::validate_payload(pid,p)?;

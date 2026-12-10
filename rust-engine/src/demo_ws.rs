@@ -4,8 +4,8 @@ use crate::demo_read::DemoReader;
 use serde_json::{Value,json};
 use std::{collections::HashMap,io,net::{TcpStream,ToSocketAddrs},path::Path,sync::{Arc,Mutex,atomic::{AtomicU64,Ordering}},time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
 use tungstenite::{Message,WebSocket,stream::MaybeTlsStream,protocol::WebSocketConfig,Error};
-const PUBLIC_HOST:&str="socket-ind-pub.testnet.deltaex.org";
-const PRIVATE_HOST:&str="socket-ind.testnet.deltaex.org";
+pub(crate) const PUBLIC_HOST:&str="socket-ind-pub.testnet.deltaex.org";
+pub(crate) const PRIVATE_HOST:&str="socket-ind.testnet.deltaex.org";
 fn now()->f64{SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_secs_f64()}
 fn n(v:&Value)->Option<f64>{v.as_f64().or_else(||v.as_str()?.parse().ok()).filter(|x|x.is_finite())}
 fn timestamp(v:&Value)->Option<f64>{let t=n(v)?;Some(if t>1e14{t/1e6}else if t>1e11{t/1e3}else{t})}
@@ -34,6 +34,7 @@ impl Quotes{
         let q=self.quotes.get(asset)?;let m=*self.marks.get(asset)?;
         if (0.0..=2.0).contains(&(t-n(&q["timestamp"])?))&&(0.0..=2.0).contains(&(t-m.1)){Some((q,m))}else{None}
     }
+    pub fn mark(&self,asset:&str,t:f64)->Option<(f64,f64)>{let m=*self.marks.get(asset)?;((0.0..=2.0).contains(&(t-m.1))).then_some(m)}
     pub fn clear(&mut self){self.quotes.clear();self.marks.clear();}
 }
 /// Request-start freshness plus generation invalidation: a private event
@@ -51,8 +52,8 @@ impl<T:Clone> ReadCache<T>{
         if *g!=self.generation.load(Ordering::Acquire)||*start<=after||!(0.0..=2.0).contains(&(t-*start)){None}else{Some(v.clone())}
     }
 }
-type Ws=WebSocket<MaybeTlsStream<TcpStream>>;
-fn connect(host:&str)->Result<Ws,String>{
+pub(crate) type Ws=WebSocket<MaybeTlsStream<TcpStream>>;
+pub(crate) fn connect(host:&str)->Result<Ws,String>{
     if host!=PUBLIC_HOST&&host!=PRIVATE_HOST{return Err("host_forbidden".into());}
     let addr=(host,443).to_socket_addrs().map_err(|_|"dns")?.next().ok_or("dns_empty")?;
     let tcp=TcpStream::connect_timeout(&addr,Duration::from_secs(4)).map_err(|_|"connect")?;
@@ -64,8 +65,8 @@ fn connect(host:&str)->Result<Ws,String>{
         Ok((ws,_))=>Ok(ws),Err(tungstenite::HandshakeError::Failure(Error::Http(r)))=>Err(format!("HTTP_{}",r.status().as_u16())),Err(_)=>Err("ws_handshake".into())
     }
 }
-fn send(ws:&mut Ws,v:Value)->Result<(),String>{ws.send(Message::Text(v.to_string().into())).map_err(|_|"ws_send".into())}
-fn next(ws:&mut Ws)->Result<Option<Value>,String>{
+pub(crate) fn send(ws:&mut Ws,v:Value)->Result<(),String>{ws.send(Message::Text(v.to_string().into())).map_err(|_|"ws_send".into())}
+pub(crate) fn next(ws:&mut Ws)->Result<Option<Value>,String>{
     match ws.read(){
         Ok(Message::Text(s))=>serde_json::from_str(&s).map(Some).map_err(|_|"ws_json".into()),
         Ok(Message::Close(_))=>Err("ws_closed".into()),Ok(_)=>Ok(None),

@@ -11,6 +11,11 @@ fn main(){
             };
             if let Err(e)=result{eprintln!("XAUT_RUNTIME_FAILURE {e}");std::process::exit(1);}
         },
+        Some("lead-demo-run")=>{
+            let mut a=std::env::args().skip(2);let root=std::path::PathBuf::from(a.next().expect("application root"));
+            if a.next().as_deref()!=Some("--enable-demo-orders"){eprintln!("explicit Demo-only flag required");std::process::exit(2);}
+            if let Err(e)=delta_rust_engine::lead_lag_native::run(&root){eprintln!("LEAD_NATIVE_RUNTIME_FAILED {e}");std::process::exit(1);}
+        },
         Some("lead-native-shadow")=>{
             let root=std::path::PathBuf::from(std::env::args().nth(2).expect("root"));
             if let Err(e)=delta_rust_engine::lead_lag_native::shadow(&root){eprintln!("LEAD_NATIVE_SHADOW_FAILED {e}");std::process::exit(1);}

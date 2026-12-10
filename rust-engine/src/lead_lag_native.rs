@@ -6,7 +6,7 @@ use crate::{Asset,Action,lead_lag_execution::{decision,bounded_entry,owned_stop,
 use rusqlite::{Connection,OpenFlags,params,OptionalExtension};
 use serde_json::{Value,json};
 use fs2::FileExt;
-use std::{path::Path,fs::{File,OpenOptions},time::{Duration,SystemTime,UNIX_EPOCH},os::unix::fs::OpenOptionsExt};
+use std::{sync::{Arc,Mutex,atomic::{AtomicBool,AtomicU64,Ordering}},path::Path,fs::{File,OpenOptions},time::{Duration,SystemTime,UNIX_EPOCH},os::unix::fs::OpenOptionsExt};
 type R<T>=Result<T,String>;
 fn now()->f64{SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_secs_f64()}
 fn need(ok:bool,r:&str)->R<()>{if ok{Ok(())}else{Err(r.into())}}
@@ -180,7 +180,7 @@ impl Journal{
 /// Native authenticated mutation session. Must be constructed only after
 /// both existing BTC/ETH owner locks have been obtained. No CLI invokes it
 /// yet: full native runtime and protective exit reconciliation are separate.
-pub struct Writer{api:DemoReader,products:[Product;2],journals:[Journal;2],_locks:Vec<File>}
+pub struct Writer{api:DemoReader,products:[Product;2],journals:[Journal;2],_locks:Vec<File>,generation:Arc<AtomicU64>}
 fn lock(path:&Path)->R<File>{
     let f=OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(path).map_err(|_|"owner_lock_open")?;
     f.try_lock_exclusive().map_err(|_|"owner_lock_busy")?;Ok(f)
@@ -203,7 +203,7 @@ impl Writer{
         let(api,uid)=identity(root)?;let products=products(&api)?;
         for a in ["btc","eth"]{locks.push(lock(&root.join("shared/state/demo").join(format!("account_{uid}_{a}usd_runner.lock")))?);}
         let journals=[Journal::open(&dir.join("BTC.sqlite3"),&uid,products[0].pid,false)?,Journal::open(&dir.join("ETH.sqlite3"),&uid,products[1].pid,false)?];
-        Ok(Self{api,products,journals,_locks:locks})
+        Ok(Self{api,products,journals,_locks:locks,generation:Arc::new(AtomicU64::new(0))})
     }
     /// Protective lifecycle. No deployed CLI invokes this method yet.
     pub fn protect_current(&mut self,asset:Asset,mark:Option<(f64,f64)>)->R<&'static str>{
@@ -211,14 +211,37 @@ impl Writer{
         let p=self.products[i];let j=&self.journals[i];
         if j.pending()?>0{return Ok("reconcile_pending_first");}
         let active=j.state("active")?;
-        let snap=read_account(&self.api,p)?;let t=now();
+        let g=self.generation.load(Ordering::Acquire);let snap=read_account(&self.api,p)?;let t=now();
+        need(g==self.generation.load(Ordering::Acquire),"private_event_during_read")?;
         need(snap.valid(t),"stale_protection_snapshot")?;
         let size=snap.size()?;
         if active.is_null(){
             if size!=0||!snap.orders.is_empty(){j.store("halted",&json!("foreign_position_or_orders"))?;return Ok("halted_foreign");}
             return Ok("flat");
         }
-        if size==0{return Ok("await_flat_exit_proof");}
+        if size==0{
+            let cid=active["entry_cid"].as_str().ok_or("entry_identity")?;
+            let row:(String,String,f64)=sql(j.db.query_row("SELECT action,payload,created FROM intents WHERE cid=? AND status='reconciled'",[cid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))))?;
+            let payload=parse(&row.1)?;
+            let proof=crate::lead_reconcile::flat_exit_proof(&self.api,p.pid,&active,&payload,row.2)?;
+            let g=self.generation.load(Ordering::Acquire);let fresh=read_account(&self.api,p)?;
+            need(g==self.generation.load(Ordering::Acquire)&&fresh.valid(now())&&fresh.size()?==0,"flat_exit_changed")?;
+            if !fresh.orders.is_empty(){
+                if fresh.orders.len()!=1||!owned_stop(&fresh.orders[0],&active,p.pid as i64){j.store("halted",&json!("foreign_order_after_flat"))?;return Ok("halted_foreign");}
+                let oid=u64::try_from(int(&fresh.orders[0]["id"])?).map_err(|_|"stop_id")?;
+                if j.reserve_stop_mutation("rust_stop_cancel_attempt",&active,oid,None,now())?{
+                    need(g==self.generation.load(Ordering::Acquire)&&fresh.valid(now()),"stop_cancel_expired")?;
+                    let _=self.api.stop_mutation_once(p.pid,oid,None);
+                }
+                return Ok("verify_flat_stop_cancel");
+            }
+            let tx=sql(j.db.unchecked_transaction())?;
+            sql(tx.execute_batch("CREATE TABLE IF NOT EXISTS exit_evidence(entry_cid TEXT PRIMARY KEY,payload TEXT NOT NULL);"))?;
+            sql(tx.execute("INSERT OR REPLACE INTO exit_evidence VALUES(?,?)",params![cid,proof.to_string()]))?;
+            sql(tx.execute("INSERT OR REPLACE INTO lane_state VALUES('active','null')",[]))?;
+            if proof["reason"]!="native_stop_verified"{sql(tx.execute("INSERT OR REPLACE INTO lane_state VALUES('halted',?)",[proof["reason"].to_string()]))?;}
+            sql(tx.commit())?;return Ok("flat_exit_reconciled");
+        }
         if int(&active["size"])?!=size||n(&snap.position["entry_price"])?!=n(&active["entry"])?{j.store("halted",&json!("owned_position_changed"))?;return Ok("halted_foreign");}
         let tried=j.state("stop_amend_attempt")?["entry_cid"]==active["entry_cid"];
         let price=mark.filter(|(v,a)|v.is_finite()&&*v>0.&&age(t,*a,2.)).map(|x|x.0);
@@ -236,17 +259,17 @@ impl Writer{
                 let oid=u64::try_from(int(&active["stop_id"])?).map_err(|_|"stop_id")?;
                 need(mark.is_some_and(|(m,a)|age(now(),a,2.)&&(m-desired)*size.signum() as f64>0.)&&snap.valid(now()),"stale_stop_amend_evidence")?;
                 if !j.reserve_stop_mutation("stop_amend_attempt",&active,oid,Some(desired),now())?{return Ok("verify_previous_stop_attempt");}
-                need(snap.valid(now())&&mark.is_some_and(|(_,a)|age(now(),a,2.)),"stop_amend_expired_after_commit")?;
+                need(g==self.generation.load(Ordering::Acquire)&&snap.valid(now())&&mark.is_some_and(|(_,a)|age(now(),a,2.)),"stop_amend_expired_after_commit")?;
                 let _=self.api.stop_mutation_once(p.pid,oid,Some(desired));
                 Ok("verify_stop_amend")
             },
             Protection::ReduceOnlyExit=>{
-                let fresh=read_account(&self.api,p)?;
-                need(fresh.valid(now())&&fresh.size()?==size&&n(&fresh.position["entry_price"])?==n(&active["entry"])?,"emergency_position_changed")?;
+                let g=self.generation.load(Ordering::Acquire);let fresh=read_account(&self.api,p)?;
+                need(g==self.generation.load(Ordering::Acquire)&&fresh.valid(now())&&fresh.size()?==size&&n(&fresh.position["entry_price"])?==n(&active["entry"])?,"emergency_position_changed")?;
                 let cid=format!("llb-{}",&uuid::Uuid::new_v4().simple().to_string()[..24]);
                 let payload=json!({"product_id":p.pid,"size":size.unsigned_abs(),"side":if size>0{"sell"}else{"buy"},"order_type":"market_order","reduce_only":true,"client_order_id":cid});
                 j.prepare_emergency(&active,&payload,"protective_stop_unverified",now())?;
-                need(fresh.valid(now()),"emergency_evidence_expired_after_commit")?;
+                need(g==self.generation.load(Ordering::Acquire)&&fresh.valid(now()),"emergency_evidence_expired_after_commit")?;
                 self.api.post_lead_once(p.pid,&payload)?;
                 Ok("reconcile_emergency_close")
             }
@@ -263,8 +286,8 @@ impl Writer{
         let Some((cid,action,payload,created))=j.pending_row()?else{return Ok(Outcome::NoIntent);};
         let active=j.state("active")?;
         let Some(proof)=read_proof(&self.api,p.pid,&cid,&payload,created)?else{return Ok(Outcome::AwaitEvidence);};
-        let snapshot=read_account(&self.api,p)?;
-        need(snapshot.valid(now()),"stale_reconciliation_snapshot")?;
+        let g=self.generation.load(Ordering::Acquire);let snapshot=read_account(&self.api,p)?;
+        need(g==self.generation.load(Ordering::Acquire)&&snapshot.valid(now()),"stale_reconciliation_snapshot")?;
         let outcome=transition(p.pid,p.tick,&action,&payload,&active,&snapshot.position,&snapshot.orders,&proof,now()-created)?;
         match &outcome{
             Outcome::Settle{active,halt_after_close}=>{
@@ -273,11 +296,11 @@ impl Writer{
                 j.settle_with_halt(&cid,active.clone(),*halt_after_close)?;
             },
             Outcome::CancelOwnedStop{order_id}=>{
-                let fresh=read_account(&self.api,p)?;
-                need(fresh.valid(now())&&fresh.size()?==0&&fresh.orders.len()==1&&owned_stop(&fresh.orders[0],&active,p.pid as i64)&&int(&fresh.orders[0]["id"])?==*order_id,"stop_cancel_ownership")?;
+                let g=self.generation.load(Ordering::Acquire);let fresh=read_account(&self.api,p)?;
+                need(g==self.generation.load(Ordering::Acquire)&&fresh.valid(now())&&fresh.size()?==0&&fresh.orders.len()==1&&owned_stop(&fresh.orders[0],&active,p.pid as i64)&&int(&fresh.orders[0]["id"])?==*order_id,"stop_cancel_ownership")?;
                 let oid=u64::try_from(*order_id).map_err(|_|"stop_id")?;
                 if j.reserve_stop_mutation("rust_stop_cancel_attempt",&active,oid,None,now())?{
-                    need(fresh.valid(now()),"stop_cancel_expired_after_commit")?;
+                    need(g==self.generation.load(Ordering::Acquire)&&fresh.valid(now()),"stop_cancel_expired_after_commit")?;
                     let _=self.api.stop_mutation_once(p.pid,oid,None);
                 }
             },
@@ -290,19 +313,25 @@ impl Writer{
     /// A valid strategy signal must still be current after the REST reads.
     /// The existing live service is not replaced by this API.
     pub fn submit_current(&mut self,asset:Asset,health:&Value,quote:&Value,mark:(f64,f64))->R<bool>{
+        self.submit_refresh(asset,||Some((health.clone(),quote.clone(),mark)))
+    }
+    /// Re-read the latest market evidence AFTER private REST has completed.
+    fn submit_refresh(&mut self,asset:Asset,latest:impl Fn()->Option<(Value,Value,(f64,f64))>)->R<bool>{
         let i=match asset{Asset::Btc=>0,Asset::Eth=>1,_=>return Err("asset".into())};
         let j=&self.journals[i];let p=self.products[i];
         need(j.pending()?==0,"unresolved_intent")?;
         // Keep a full lane reservation for any unknown/active other position.
         let other=&self.journals[1-i];let reserve=if other.pending()?>0||!other.state("active")?.is_null(){100.}else{0.};
-        let s=read_account(&self.api,p)?;
-        let Some(plan)=make_plan(p,&s,&j.state("active")?,health,quote,mark,reserve,now())?else{return Ok(false);};
+        let g=self.generation.load(Ordering::Acquire);let s=read_account(&self.api,p)?;
+        need(g==self.generation.load(Ordering::Acquire),"private_event_during_read")?;
+        let Some((health,quote,mark))=latest()else{return Ok(false);};
+        let Some(plan)=make_plan(p,&s,&j.state("active")?,&health,&quote,mark,reserve,now())?else{return Ok(false);};
         need(plan.reserve.is_finite(),"reservation")?;
         j.prepare(&plan,now())?;
         // A crash or expiry after durable intent is reconcile-only; do not
         // silently remove the record and do not transmit stale evidence.
-        need(now()<=plan.expires,"intent_expired_after_commit")?;
-        self.api.post_lead_once(p.pid,&plan.payload)?;Ok(true)
+        need(g==self.generation.load(Ordering::Acquire)&&now()<=plan.expires,"intent_expired_after_commit")?;
+        self.api.post_lead_once(p.pid,&plan.payload)?;self.generation.fetch_add(1,Ordering::AcqRel);Ok(true)
     }
 }
 pub fn shadow(root:&Path)->R<()>{
@@ -358,4 +387,111 @@ pub fn shadow(root:&Path)->R<()>{
             j.settle(cid,json!({"size":2,"entry":80001.,"stop_id":11,"entry_cid":cid})).unwrap();assert_eq!(j.pending().unwrap(),0);
         }std::fs::remove_dir_all(dir).unwrap();
     }
+}
+
+// Continuous Demo-only orchestration. Public/private transport threads only
+// publish evidence, never send orders. One owner serializes account mutations.
+use crate::{demo_ws::{self,Quotes},signal_transport::{self,Instrument}};
+use std::{time::Instant,io};
+type SignalCache=Arc<Mutex<signal_transport::Cache>>;
+type QuoteCache=Arc<Mutex<Quotes>>;
+fn backoff(stop:&AtomicBool,seconds:u64){for _ in 0..seconds*10{if stop.load(Ordering::Acquire){break;}std::thread::sleep(Duration::from_millis(100));}}
+fn quotes_worker(q:QuoteCache,stop:Arc<AtomicBool>){
+    let mut delay=1;
+    while !stop.load(Ordering::Acquire){
+        let result=(||->R<()>{
+            let mut ws=demo_ws::connect(demo_ws::PUBLIC_HOST)?;
+            demo_ws::send(&mut ws,json!({"type":"subscribe","payload":{"channels":[{"name":"ob_l1","symbols":["BTCUSD","ETHUSD"]},{"name":"mark_price","symbols":["MARK:BTCUSD","MARK:ETHUSD"]}]}}))?;
+            let mut last=Instant::now();
+            while !stop.load(Ordering::Acquire){
+                if let Some(v)=demo_ws::next(&mut ws)?{
+                    if v["type"]=="error"||v["success"]==false{return Err("subscription_rejected".into());}
+                    if q.lock().map_err(|_|"quote_lock")?.accept(&v,now()){last=Instant::now();delay=1;}
+                }
+                if last.elapsed()>Duration::from_secs(10){return Err("quote_silence".into());}
+            }let _=ws.close(None);Ok(())
+        })();
+        if let Ok(mut q)=q.lock(){q.clear();}
+        let e=result.err().unwrap_or_else(||"ended".into());
+        backoff(&stop,if matches!(e.as_str(),"HTTP_403"|"HTTP_429"|"subscription_rejected"){120}else{delay});delay=(delay*2).min(30);
+    }
+}
+fn private_worker(root:std::path::PathBuf,g:Arc<AtomicU64>,stop:Arc<AtomicBool>,ready:Arc<AtomicBool>){
+    let mut delay=1;
+    while !stop.load(Ordering::Acquire){
+        ready.store(false,Ordering::Release);g.fetch_add(1,Ordering::AcqRel);
+        let result=(||->R<()>{
+            let api=DemoReader::open(&root.join("shared/lane-env/multi_btc_a.env"))?;api.identity()?;
+            let mut ws=demo_ws::connect(demo_ws::PRIVATE_HOST)?;demo_ws::send(&mut ws,api.private_ws_auth()?)?;
+            let mut auth=false;let mut last=Instant::now();
+            while !stop.load(Ordering::Acquire){
+                if let Some(v)=demo_ws::next(&mut ws)?{
+                    if v["type"]=="error"||v["success"]==false{return Err("private_rejected".into());}
+                    match v["type"].as_str(){
+                        Some("key-auth") if v["success"]==true&&!auth=>{auth=true;demo_ws::send(&mut ws,json!({"type":"subscribe","payload":{"channels":[{"name":"positions","symbols":["all"]},{"name":"orders","symbols":["BTCUSD","ETHUSD"]},{"name":"margins"},{"name":"v2/user_trades","symbols":["BTCUSD","ETHUSD"]}]}}))?;demo_ws::send(&mut ws,json!({"type":"enable_heartbeat"}))?;},
+                        Some("heartbeat") if auth=>{last=Instant::now();ready.store(true,Ordering::Release);delay=1;},
+                        Some("positions"|"orders"|"margins"|"v2/user_trades") if auth=>{g.fetch_add(1,Ordering::AcqRel);},
+                        _=>{}
+                    }
+                }
+                if last.elapsed()>Duration::from_secs(35){return Err("private_heartbeat_missing".into());}
+            }let _=ws.close(None);Ok(())
+        })();
+        ready.store(false,Ordering::Release);g.fetch_add(1,Ordering::AcqRel);
+        let e=result.err().unwrap_or_else(||"ended".into());eprintln!("LEAD_PRIVATE_FEED {e}");
+        backoff(&stop,if matches!(e.as_str(),"HTTP_403"|"HTTP_429"|"private_rejected"){120}else{delay});delay=(delay*2).min(30);
+    }
+}
+fn market_latest(asset:Asset,s:&SignalCache,q:&QuoteCache)->Option<(Value,Value,(f64,f64))>{
+    let t=now();let i=if asset==Asset::Btc{Instrument::Btc}else{Instrument::Eth};
+    let h=s.lock().ok()?.health(i,t);if h["latest_live"].is_null(){return None;}
+    let q=q.lock().ok()?;let(v,m)=q.snapshot(asset_name(asset).ok()?,t)?;Some((h,v.clone(),m))
+}
+fn health_file(dir:&Path,v:&Value)->R<()>{let p=dir.join("rust-health.tmp");std::fs::write(&p,v.to_string()).map_err(|_|"health_write")?;std::fs::rename(p,dir.join("health.json")).map_err(|_|"health_rename")?;Ok(())}
+pub fn run(root:&Path)->R<()>{
+    // No workflow activates this command. Only an explicit future cutover
+    // may start it after the Python owner has stopped and released its socket.
+    let mut w=Writer::open(root)?;
+    let dir=root.join("shared/lead-lag-subaccount1");
+    let receiver=signal_transport::Receiver::bind(&dir.join("production-signals.sock")).map_err(|_|"signal_socket_bind")?;
+    let stop=Arc::new(AtomicBool::new(false));let flag=stop.clone();ctrlc::set_handler(move||flag.store(true,Ordering::Release)).map_err(|_|"shutdown_handler")?;
+    let signals=Arc::new(Mutex::new(signal_transport::Cache::default()));let quotes=Arc::new(Mutex::new(Quotes::default()));let private=Arc::new(AtomicBool::new(false));
+    let receiver_alive=Arc::new(AtomicBool::new(true));
+    {let s=signals.clone();let stop=stop.clone();let alive=receiver_alive.clone();std::thread::spawn(move||{
+        while !stop.load(Ordering::Acquire){
+            match receiver.receive(){Ok(Some(v))=>{if let Ok(mut s)=s.lock(){s.accept(v,now());}else{break;}},Ok(None)=>{},Err(e) if matches!(e.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::TimedOut|io::ErrorKind::Interrupted)=>{},Err(_)=>break}
+        }alive.store(false,Ordering::Release);
+    });}
+    {let q=quotes.clone();let s=stop.clone();std::thread::spawn(move||quotes_worker(q,s));}
+    {let root=root.to_path_buf();let g=w.generation.clone();let s=stop.clone();let ready=private.clone();std::thread::spawn(move||private_worker(root,g,s,ready));}
+    let mut last=[String::new(),String::new()];let mut lanes=[Value::Null,Value::Null];let mut next=[Instant::now(),Instant::now()];
+    while !stop.load(Ordering::Acquire){
+        for(i,a)in [Asset::Btc,Asset::Eth].into_iter().enumerate(){
+            if Instant::now()<next[i]{continue;}
+            let name=asset_name(a)?;
+            let result=(||->R<String>{
+                if w.journals[i].pending()?>0{return Ok(format!("reconcile:{:?}",match w.reconcile_current(a)?{
+                    crate::lead_reconcile::Outcome::NoIntent=>"no_intent",crate::lead_reconcile::Outcome::AwaitEvidence=>"await_evidence",crate::lead_reconcile::Outcome::AwaitBracket=>"await_bracket",crate::lead_reconcile::Outcome::CancelOwnedStop{..}=>"cancel_owned_stop",crate::lead_reconcile::Outcome::Halt{..}=>"halt",crate::lead_reconcile::Outcome::Settle{..}=>"settled"}));}
+                let mark=quotes.lock().ok().and_then(|q|q.mark(name,now()));
+                let risk=w.protect_current(a,mark)?;
+                if !matches!(risk,"flat"|"protection_verified"){return Ok(risk.into());}
+                let j=&w.journals[i];
+                if !j.state("halted")?.is_null()||!j.state("halt_after_close")?.is_null()||!j.state("auto_recovery")?.is_null(){return Ok("halted".into());}
+                if !receiver_alive.load(Ordering::Acquire)||!private.load(Ordering::Acquire){return Ok("transport_unverified".into());}
+                let Some((h,q,_))=market_latest(a,&signals,&quotes)else{return Ok("signal_unavailable".into());};
+                let active=j.state("active")?;let size=if active.is_null(){0}else{int(&active["size"])?};
+                if decision(a,&h,&q,size,now())==Action::Hold{return Ok("ready_no_intent".into());}
+                let did=w.submit_refresh(a,||if private.load(Ordering::Acquire)&&receiver_alive.load(Ordering::Acquire){market_latest(a,&signals,&quotes)}else{None})?;
+                Ok(if did{"submitted_reconcile"}else{"ready_no_intent"}.into())
+            })();
+            let (status,error)=match result{Ok(s)=>(s,None),Err(e)=>{if e.starts_with("journal_"){return Err(e);}("blocked".into(),Some(e))}};
+            if last[i]!=status{eprintln!("LEAD_RUNTIME {name} {status}");last[i]=status.clone();}
+            let j=&w.journals[i];let active=j.state("active")?;let pending=j.pending()?>0;
+            lanes[i]=json!({"status":status,"error":error,"owned_size":if active.is_null(){0}else{int(&active["size"])?},"pending":pending,"worker_alive":true,"halted":!j.state("halted")?.is_null(),"actual_fills_verified":false,"demo_quote_age":quotes.lock().ok().and_then(|q|q.snapshot(name,now()).and_then(|(v,_)|number(&v["timestamp"]).map(|x|now()-x)))});
+            next[i]=Instant::now()+Duration::from_millis(if lanes[i]["status"]=="blocked"{1500}else{750});
+        }
+        health_file(&dir,&json!({"at":now(),"mode":"demo","runtime":"rust","order_writing_enabled":true,"account":"Subaccount 1","signal_source":"binance_delta_production_l1","demo_quote_role":"execution_safety_only","streaming_execution":true,"shared_signal_stream":true,"signal_revision":12,"signal_receiver_alive":receiver_alive.load(Ordering::Acquire),"private_authenticated_heartbeat":private.load(Ordering::Acquire),"signal_interval_ms":50,"account_read_interval_ms":750,"lanes":{"BTC":lanes[0],"ETH":lanes[1]}}))?;
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    health_file(&dir,&json!({"at":now(),"mode":"demo","runtime":"rust","order_writing_enabled":false,"account":"Subaccount 1","status":"stopped","lanes":{"BTC":lanes[0],"ETH":lanes[1]}}))?;Ok(())
 }
