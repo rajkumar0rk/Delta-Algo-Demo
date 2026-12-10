@@ -1,0 +1,131 @@
+//! Native BTC/ETH pending-order reconciliation. Every decision is tied to
+//! actual terminal order and fills, never a POST acknowledgement or flat alone.
+//! Remediation is an explicit result; this module never sends an order.
+use crate::{demo_read::{DemoReader,number},reconcile::{Expected,Terminal,Fill,verify},lead_lag_execution::owned_stop};
+use serde_json::{Value,json};
+use std::collections::{BTreeMap,HashSet};
+type R<T>=Result<T,String>;
+fn need(ok:bool,r:&str)->R<()>{if ok{Ok(())}else{Err(r.into())}}
+fn n(v:&Value)->R<f64>{number(v).ok_or("reconciliation_number".into())}
+fn i(v:&Value)->R<i64>{let x=n(v)?;need(x.fract()==0.&&x.abs()<9e15,"reconciliation_integer")?;Ok(x as i64)}
+fn side(v:&Value)->R<i8>{match v.as_str(){Some("buy")=>Ok(1),Some("sell")=>Ok(-1),_=>Err("reconciliation_side".into())}}
+fn id(v:&Value)->R<String>{v.as_u64().map(|n|n.to_string()).or_else(||v.as_str().filter(|s|!s.is_empty()&&s.len()<=128&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')).map(str::to_owned)).ok_or("reconciliation_id".into())}
+#[derive(Clone,Debug,PartialEq)]
+pub enum Outcome{
+    NoIntent,AwaitEvidence,AwaitBracket,CancelOwnedStop{order_id:i64},Halt{reason:&'static str},
+    Settle{active:Value,halt_after_close:Option<&'static str>}
+}
+#[derive(Clone,Debug)]
+pub struct Evidence{pub order:Value,pub fills:Vec<Value>}
+fn match_order(o:&Value,pid:u64,cid:&str,p:&Value)->R<()>{
+    need(o["client_order_id"]==cid&&i(&o["product_id"])?==pid as i64&&o["side"]==p["side"]&&i(&o["size"])?==i(&p["size"])?,"terminal_order_identity")
+}
+fn original(api:&DemoReader,pid:u64,cid:&str,p:&Value,created:f64)->R<Option<Value>>{
+    match api.get(&format!("/v2/orders/client_order_id/{cid}"),"",false){
+        Ok(o)=>{match_order(&o,pid,cid,p)?;return Ok(Some(o));},
+        Err(e) if matches!(e.as_str(),"HTTP_400:/v2/orders/client_order_id/:id:order_not_found"|"HTTP_404:/v2/orders/client_order_id/:id:order_not_found")=>{},
+        Err(e)=>return Err(e)
+    }
+    let mut found=None;let mut cursor=String::new();let mut seen=HashSet::new();
+    for _ in 0..40{
+        let q=format!("?product_ids={pid}&start_time={}&page_size=50{}",((created-10.)*1e6) as u64,if cursor.is_empty(){String::new()}else{format!("&after={}",urlencoding::encode(&cursor))});
+        let r=api.get("/v2/orders/history",&q,true)?;
+        let rows=r["result"].as_array().ok_or("history_schema")?;
+        for o in rows{
+            need(i(&o["product_id"])?==pid as i64,"history_product")?;
+            if o["client_order_id"]==cid{
+                match_order(o,pid,cid,p)?;
+                need(matches!(o["state"].as_str(),Some("closed"|"cancelled")),"history_terminal")?;
+                if let Some(old)=&found{need(old==o,"history_conflicting_order")?;}else{found=Some(o.clone());}
+            }
+        }
+        cursor=r["meta"]["after"].as_str().unwrap_or("").to_owned();
+        if cursor.is_empty(){need(rows.len()<50,"history_full_page")?;return Ok(found);}
+        need(seen.insert(cursor.clone()),"history_cursor")?;
+    }Err("history_page_limit".into())
+}
+pub fn read_proof(api:&DemoReader,pid:u64,cid:&str,p:&Value,created:f64)->R<Option<Evidence>>{
+    crate::lead_lag_native::validate_payload(pid,p)?;
+    need(p["client_order_id"]==cid&&created.is_finite()&&created>10.,"intent_identity")?;
+    let Some(o)=original(api,pid,cid,p,created)?else{return Ok(None);};
+    if !matches!(o["state"].as_str(),Some("closed"|"cancelled")){return Ok(None);}
+    let oid=id(&o["id"])?;
+    let mut cursor=String::new();let mut seen=HashSet::new();let mut found=BTreeMap::<String,Value>::new();
+    for _ in 0..40{
+        let q=format!("?product_ids={pid}&start_time={}&page_size=50{}",((created-10.)*1e6) as u64,if cursor.is_empty(){String::new()}else{format!("&after={}",urlencoding::encode(&cursor))});
+        let r=api.get("/v2/fills",&q,true)?;
+        let rows=r["result"].as_array().ok_or("fills_schema")?;
+        for f in rows{
+            need(i(&f["product_id"])?==pid as i64,"fill_product")?;
+            if id(&f["order_id"]).ok().as_ref()!=Some(&oid){continue;}
+            let at=chrono::DateTime::parse_from_rfc3339(f["created_at"].as_str().ok_or("fill_time")?).map_err(|_|"fill_time")?.timestamp_micros() as f64/1e6;
+            need(at>=created-1.,"fill_precedes_intent")?;
+            let fid=id(&f["id"])?;
+            if let Some(old)=found.insert(fid,f.clone()){need(old==*f,"conflicting_fill")?;}
+        }
+        cursor=r["meta"]["after"].as_str().unwrap_or("").to_owned();
+        if cursor.is_empty(){need(rows.len()<50,"fills_full_page")?;return Ok(Some(Evidence{order:o,fills:found.into_values().collect()}));}
+        need(seen.insert(cursor.clone()),"fills_cursor")?;
+    }Err("fills_page_limit".into())
+}
+pub fn transition(pid:u64,tick:f64,action:&str,p:&Value,active:&Value,pos:&Value,orders:&[Value],e:&Evidence,age:f64)->R<Outcome>{
+    need(tick.is_finite()&&tick>0.&&age.is_finite()&&age>=0.,"risk_terms")?;
+    crate::lead_lag_native::validate_payload(pid,p)?;
+    let cid=p["client_order_id"].as_str().ok_or("cid")?;let d=side(&p["side"])?;
+    match_order(&e.order,pid,cid,p)?;
+    let lots=u32::try_from(i(&p["size"])?).map_err(|_|"lots")?;
+    let before=if active.is_null(){0}else{i(&active["size"])?};let close=p["reduce_only"]==true;
+    need(if close{before!=0&&before.unsigned_abs()==u64::from(lots)&&before.signum()==-i64::from(d)&&action==if d==-1{"CLOSE_LONG"}else{"CLOSE_SHORT"}}else{before==0&&action==if d==1{"OPEN_LONG"}else{"OPEN_SHORT"}},"intent_action_mismatch")?;
+    let size=i(&pos["size"])?;need(size.unsigned_abs()<=5&&(size==0||i(&pos["product_id"])?==pid as i64),"position_identity")?;
+    let oid=id(&e.order["id"])?;let mut ids=Vec::with_capacity(e.fills.len());let mut order_ids=Vec::with_capacity(e.fills.len());
+    for f in &e.fills{ids.push(id(&f["id"])?);order_ids.push(id(&f["order_id"])?);}
+    let mut fills=Vec::with_capacity(e.fills.len());
+    for (k,f) in e.fills.iter().enumerate(){
+        let penalty=number(&f["meta_data"]["liquidation_fee_in_settling_asset"]).unwrap_or(0.);
+        fills.push(Fill{id:&ids[k],order_id:&order_ids[k],product:u64::try_from(i(&f["product_id"])?).map_err(|_|"fill_product")?,side:side(&f["side"])?,size:u32::try_from(i(&f["size"])?).map_err(|_|"fill_size")?,price:n(&f["price"])?,commission:n(&f["commission"])?,normal:f["fill_type"]=="normal"&&penalty==0.});
+    }
+    let unfilled=u32::try_from(i(&e.order["unfilled_size"])?).map_err(|_|"unfilled")?;
+    let Some(proof)=verify(Expected{client_id:cid,product:pid,side:d,lots,before},Terminal{client_id:cid,order_id:&oid,product:pid,side:d,size:lots,unfilled,terminal:matches!(e.order["state"].as_str(),Some("closed"|"cancelled"))},&fills,size)else{return Ok(Outcome::AwaitEvidence);};
+    if close{
+        if size!=0{return Ok(Outcome::Halt{reason:"partial_or_unfilled_close"});}
+        if orders.is_empty(){return Ok(Outcome::Settle{active:Value::Null,halt_after_close:None});}
+        if orders.len()==1&&owned_stop(&orders[0],active,pid as i64){return Ok(Outcome::CancelOwnedStop{order_id:i(&orders[0]["id"])?});}
+        return Ok(Outcome::Halt{reason:"foreign_order_after_close"});
+    }
+    if proof.filled==0{
+        return Ok(if orders.is_empty(){Outcome::Settle{active:Value::Null,halt_after_close:None}}else{Outcome::Halt{reason:"unexpected_order_after_unfilled_entry"}});
+    }
+    let entry=n(&pos["entry_price"])?;
+    let avg=proof.average.ok_or("entry_fill_price")?;
+    need(entry>0.&&(entry-avg).abs()<=1e-6_f64.max(avg*1e-7),"entry_fill_price_mismatch")?;
+    let stop=if orders.len()==1{Some(&orders[0])}else{None};
+    let candidate=json!({"size":size,"entry":entry,"entry_cid":cid,"stop_id":stop.and_then(|o|i(&o["id"]).ok()),"stop_price":n(&p["bracket_stop_loss_price"])?});
+    let valid=stop.is_some_and(|o|owned_stop(o,&candidate,pid as i64)&&number(&o["stop_price"]).is_some_and(|v|v>0.));
+    if !valid{
+        if orders.is_empty()&&age<12.{return Ok(Outcome::AwaitBracket);}
+        let mut emergency=candidate;emergency["stop_id"]=Value::Null;emergency["emergency"]=true.into();
+        return Ok(Outcome::Settle{active:emergency,halt_after_close:Some("unverified_native_bracket")});
+    }
+    let limit=n(&p["limit_price"])?;
+    let bound_violation=f64::from(d)*(entry-limit)>1e-8;
+    Ok(Outcome::Settle{active:candidate,halt_after_close:if bound_violation{Some("entry_price_bound_violated")}else{None}})
+}
+#[cfg(test)]mod tests{use super::*;
+    fn payload(close:bool)->Value{let mut p=json!({"product_id":7,"size":5,"side":if close{"sell"}else{"buy"},"client_order_id":"llb-0123456789abcdef01234567","reduce_only":close,"order_type":if close{"market_order"}else{"limit_order"}});
+        if !close{p["time_in_force"]="ioc".into();p["limit_price"]="80010".into();p["bracket_stop_loss_price"]="73500".into();p["bracket_stop_trigger_method"]="mark_price".into();}p}
+    fn proof(p:&Value,filled:u64)->Evidence{Evidence{order:json!({"id":99,"client_order_id":p["client_order_id"],"product_id":7,"side":p["side"],"size":5,"unfilled_size":5-filled,"state":"closed"}),fills:if filled>0{vec![json!({"id":"f1","order_id":99,"product_id":7,"side":p["side"],"size":filled,"price":"80001","commission":"0.1","fill_type":"normal"})]}else{vec![]}}}
+    fn stop(size:u64)->Value{json!({"id":100,"product_id":7,"side":"sell","size":size,"reduce_only":true,"stop_order_type":"stop_loss_order","stop_trigger_method":"mark_price","stop_price":"73500"})}
+    #[test]fn partial_entry_and_unverified_bracket(){let p=payload(false);let e=proof(&p,2);let pos=json!({"size":2,"product_id":7,"entry_price":"80001"});
+        let a=transition(7,0.5_f64,"OPEN_LONG",&p,&Value::Null,&pos,&[stop(2)],&e,2.).unwrap();
+        assert!(matches!(a,Outcome::Settle{halt_after_close:None,..}));
+        assert_eq!(transition(7,0.5,"OPEN_LONG",&p,&Value::Null,&pos,&[],&e,2.).unwrap(),Outcome::AwaitBracket);
+        assert!(matches!(transition(7,0.5,"OPEN_LONG",&p,&Value::Null,&pos,&[],&e,13.).unwrap(),Outcome::Settle{halt_after_close:Some("unverified_native_bracket"),..}));
+        let mut e2=e;e2.fills.clear();assert_eq!(transition(7,0.5,"OPEN_LONG",&p,&Value::Null,&pos,&[stop(2)],&e2,2.).unwrap(),Outcome::AwaitEvidence);
+    }
+    #[test]fn close_requires_fills_and_owned_stop_cancel(){let p=payload(true);let active=json!({"size":5,"stop_id":100,"entry":80000.,"entry_cid":"entry"});let flat=json!({"size":0});let e=proof(&p,5);
+        assert_eq!(transition(7,0.5,"CLOSE_LONG",&p,&active,&flat,&[stop(5)],&e,1.).unwrap(),Outcome::CancelOwnedStop{order_id:100});
+        assert!(matches!(transition(7,0.5,"CLOSE_LONG",&p,&active,&flat,&[],&e,1.).unwrap(),Outcome::Settle{active:Value::Null,..}));
+        let pos=json!({"size":3,"product_id":7});assert_eq!(transition(7,0.5,"CLOSE_LONG",&p,&active,&pos,&[],&proof(&p,2),1.).unwrap(),Outcome::Halt{reason:"partial_or_unfilled_close"});
+        let mut foreign=stop(5);foreign["id"]=101.into();assert_eq!(transition(7,0.5,"CLOSE_LONG",&p,&active,&flat,&[foreign],&e,1.).unwrap(),Outcome::Halt{reason:"foreign_order_after_close"});
+    }
+}

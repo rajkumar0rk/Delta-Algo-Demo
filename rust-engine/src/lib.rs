@@ -24,6 +24,7 @@ pub mod production_ws;
 pub mod lead_lag_native;
 pub mod eth_paper;
 pub mod paper_runtime;
+pub mod lead_reconcile;
 pub const NS: u64 = 1_000_000_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Asset { Btc, Eth, Xaut }

@@ -34,21 +34,39 @@ impl Snapshot{
 }
 fn read_account(api:&DemoReader,p:Product)->R<Snapshot>{
     let started=now();
-    // Positions, open orders and wallet come from authenticated Demo REST.
-    // This conservative serial shadow read is NOT the final streaming scheduler.
-    let raw=api.get("/v2/positions",&format!("?product_id={}",p.pid),false)?;
-    let position=if let Some(rows)=raw.as_array(){if rows.is_empty(){json!({"size":0})}else{need(rows.len()==1,"position_schema")?;rows[0].clone()}}else{raw};
-    let size=int(&position["size"])?;need(size.unsigned_abs()<=5&&(size==0||int(&position["product_id"])?==p.pid as i64),"position_identity")?;
-    let result=api.get("/v2/orders",&format!("?product_ids={}&states=open%2Cpending&page_size=50",p.pid),true)?;
+    // Independent authenticated read requests share the same bounded TLS
+    // client; age is measured from the oldest request start, not completion.
+    let pos_query=format!("?product_id={}",p.pid);
+    let order_query=format!("?product_ids={}&states=open%2Cpending&page_size=50",p.pid);
+    let lev_path=format!("/v2/products/{}/orders/leverage",p.pid);
+    let (raw,result,wallet,leverage)=std::thread::scope(|scope|->R<(Value,Value,Value,Value)>{
+        let pos=scope.spawn(||api.get("/v2/positions",&pos_query,false));
+        let orders=scope.spawn(||api.get("/v2/orders",&order_query,true));
+        let cash=scope.spawn(||api.get("/v2/wallet/balances","",false));
+        let lev=scope.spawn(||api.get(&lev_path,"",false));
+        Ok((pos.join().map_err(|_|"account_worker")??,orders.join().map_err(|_|"account_worker")??,cash.join().map_err(|_|"account_worker")??,lev.join().map_err(|_|"account_worker")??))
+    })?;
+    let mut position=if let Some(rows)=raw.as_array(){if rows.is_empty(){json!({"size":0})}else{need(rows.len()==1,"position_schema")?;rows[0].clone()}}else{raw};
+    let size=int(&position["size"])?;need(size.unsigned_abs()<=5,"position_identity")?;
+    if size!=0{
+        if position.get("product_id").is_some(){need(int(&position["product_id"])?==p.pid as i64,"position_identity")?;}
+        if position.get("product_id").is_none()||number(&position["liquidation_price"]).is_none(){
+            let all=api.get("/v2/positions/margined","",false)?;
+            let rows=all.as_array().ok_or("margined_position_schema")?;
+            let found:Vec<_>=rows.iter().filter(|r|int(&r["product_id"]).ok()==Some(p.pid as i64)).collect();
+            need(found.len()==1&&int(&found[0]["size"])?==size&&(n(&position["entry_price"])?-n(&found[0]["entry_price"])?).abs()<=1e-6,"margined_position_identity")?;
+            position["product_id"]=json!(p.pid);
+            if number(&position["liquidation_price"]).is_none(){position["liquidation_price"]=found[0]["liquidation_price"].clone();}
+        }
+    }
     let rows=result["result"].as_array().ok_or("orders_schema")?;
     need(result["meta"].as_object().is_some_and(|m|m.contains_key("after")&&m["after"].is_null())&&rows.len()<50,"orders_pagination")?;
     let mut seen=std::collections::HashSet::new();
     for r in rows{need(int(&r["product_id"])?==p.pid as i64&&matches!(r["state"].as_str(),Some("open"|"pending"))&&seen.insert(int(&r["id"])?),"order_identity")?;}
-    let wallet=api.get("/v2/wallet/balances","",false)?;
     let usd:Vec<_>=wallet.as_array().ok_or("wallet_schema")?.iter().filter(|r|r["asset_symbol"]=="USD").collect();
     need(usd.len()==1,"wallet_schema")?;
     let cash=n(&usd[0]["available_balance"])?;need(cash>=0.,"wallet_negative")?;
-    let lev=n(&api.get(&format!("/v2/products/{}/orders/leverage",p.pid),"",false)?["leverage"])?;
+    let lev=n(&leverage["leverage"])?;
     need(lev==10.,"leverage_not_verified")?;
     Ok(Snapshot{started,finished:now(),position,orders:rows.clone(),wallet:cash,leverage:lev})
 }
@@ -103,6 +121,11 @@ impl Journal{
         let row=sql(self.db.query_row("SELECT v FROM lane_state WHERE k=?",[key],|r|r.get::<_,String>(0)).optional())?;
         row.as_deref().map(parse).unwrap_or(Ok(Value::Null))
     }
+    fn pending_row(&self)->R<Option<(String,String,Value,f64)>>{
+        need(self.pending()?<=1,"multiple_unresolved_intents")?;
+        let row=sql(self.db.query_row("SELECT cid,action,payload,created FROM intents WHERE status!='reconciled'",[],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,f64>(3)?))).optional())?;
+        row.map(|(c,a,p,t)|Ok((c,a,parse(&p)?,t))).transpose()
+    }
     fn pending(&self)->R<u64>{sql(self.db.query_row("SELECT count(*) FROM intents WHERE status!='reconciled'",[],|r|r.get(0)))}
     fn prepare(&self,plan:&Plan,t:f64)->R<()>{
         validate_payload(self.pid,&plan.payload)?;
@@ -114,10 +137,12 @@ impl Journal{
         sql(tx.execute("INSERT INTO intents VALUES(?,?,?,?,?)",params![plan.payload["client_order_id"].as_str(),plan.action.name(),plan.payload.to_string(),"submitted_or_unknown",t]))?;
         sql(tx.commit())?;Ok(())
     }
-    fn settle(&self,cid:&str,active:Value)->R<()>{
+    fn settle(&self,cid:&str,active:Value)->R<()>{self.settle_with_halt(cid,active,None)}
+    fn settle_with_halt(&self,cid:&str,active:Value,halt_after:Option<&str>)->R<()>{
         let tx=sql(self.db.unchecked_transaction())?;
         need(sql(tx.execute("UPDATE intents SET status='reconciled' WHERE cid=? AND status='submitted_or_unknown'",[cid]))?==1,"intent_state")?;
         sql(tx.execute("INSERT OR REPLACE INTO lane_state VALUES('active',?)",[active.to_string()]))?;
+        if let Some(reason)=halt_after{sql(tx.execute("INSERT OR REPLACE INTO lane_state VALUES('halt_after_close',?)",[json!(reason).to_string()]))?;}
         sql(tx.commit())?;Ok(())
     }
 }
@@ -148,6 +173,30 @@ impl Writer{
         for a in ["btc","eth"]{locks.push(lock(&root.join("shared/state/demo").join(format!("account_{uid}_{a}usd_runner.lock")))?);}
         let journals=[Journal::open(&dir.join("BTC.sqlite3"),&uid,products[0].pid,false)?,Journal::open(&dir.join("ETH.sqlite3"),&uid,products[1].pid,false)?];
         Ok(Self{api,products,journals,_locks:locks})
+    }
+    /// Reconcile the exact durable intent from authenticated terminal order,
+    /// paginated actual fills and fresh position/stop evidence. No mutation
+    /// is sent from this method. A caller must execute the returned risk
+    /// remediation through a separately guarded order boundary.
+    pub fn reconcile_current(&mut self,asset:Asset)->R<crate::lead_reconcile::Outcome>{
+        use crate::lead_reconcile::{Outcome,transition,read_proof};
+        let i=match asset{Asset::Btc=>0,Asset::Eth=>1,_=>return Err("asset".into())};
+        let j=&self.journals[i];let p=self.products[i];
+        let Some((cid,action,payload,created))=j.pending_row()?else{return Ok(Outcome::NoIntent);};
+        let active=j.state("active")?;
+        let Some(proof)=read_proof(&self.api,p.pid,&cid,&payload,created)?else{return Ok(Outcome::AwaitEvidence);};
+        let snapshot=read_account(&self.api,p)?;
+        need(snapshot.valid(now()),"stale_reconciliation_snapshot")?;
+        let outcome=transition(p.pid,p.tick,&action,&payload,&active,&snapshot.position,&snapshot.orders,&proof,now()-created)?;
+        match &outcome{
+            Outcome::Settle{active,halt_after_close}=>{
+                // Check same journal row under exclusive service owner lock.
+                need(j.pending_row()?.is_some_and(|r|r.0==cid&&r.2==payload),"intent_changed")?;
+                j.settle_with_halt(&cid,active.clone(),*halt_after_close)?;
+            },
+            _=>{}
+        }
+        Ok(outcome)
     }
     /// One-shot native send. Never retry this POST, even on an HTTP rejection.
     /// A valid strategy signal must still be current after the REST reads.
