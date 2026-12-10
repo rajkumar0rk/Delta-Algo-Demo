@@ -126,6 +126,10 @@ impl Journal{
         let row=sql(self.db.query_row("SELECT cid,action,payload,created FROM intents WHERE status!='reconciled'",[],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,f64>(3)?))).optional())?;
         row.map(|(c,a,p,t)|Ok((c,a,parse(&p)?,t))).transpose()
     }
+    fn terminal_proof_count(&self)->R<u64>{
+        let exists=sql(self.db.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='rust_terminal_proofs'",[],|r|r.get::<_,u64>(0)))?;
+        if exists==0{return Ok(0);}sql(self.db.query_row("SELECT count(*) FROM rust_terminal_proofs WHERE json_array_length(json_extract(payload,'$.fills'))>0",[],|r|r.get(0)))
+    }
     fn pending(&self)->R<u64>{sql(self.db.query_row("SELECT count(*) FROM intents WHERE status!='reconciled'",[],|r|r.get(0)))}
     fn prepare(&self,plan:&Plan,t:f64)->R<()>{
         validate_payload(self.pid,&plan.payload)?;
@@ -162,8 +166,13 @@ impl Journal{
         sql(tx.commit())?;Ok(())
     }
     fn settle(&self,cid:&str,active:Value)->R<()>{self.settle_with_halt(cid,active,None)}
-    fn settle_with_halt(&self,cid:&str,active:Value,halt_after:Option<&str>)->R<()>{
+    fn settle_with_halt(&self,cid:&str,active:Value,halt_after:Option<&str>)->R<()>{self.settle_with_proof(cid,active,halt_after,None)}
+    fn settle_with_proof(&self,cid:&str,active:Value,halt_after:Option<&str>,proof:Option<&crate::lead_reconcile::Evidence>)->R<()>{
         let tx=sql(self.db.unchecked_transaction())?;
+        if let Some(proof)=proof{
+            sql(tx.execute_batch("CREATE TABLE IF NOT EXISTS rust_terminal_proofs(cid TEXT PRIMARY KEY, payload TEXT NOT NULL);"))?;
+            sql(tx.execute("INSERT INTO rust_terminal_proofs VALUES(?,?)",params![cid,json!({"order":proof.order,"fills":proof.fills}).to_string()]))?;
+        }
         need(sql(tx.execute("UPDATE intents SET status='reconciled' WHERE cid=? AND status='submitted_or_unknown'",[cid]))?==1,"intent_state")?;
         sql(tx.execute("INSERT OR REPLACE INTO lane_state VALUES('active',?)",[active.to_string()]))?;
         if let Some(reason)=halt_after{sql(tx.execute("INSERT OR REPLACE INTO lane_state VALUES('halt_after_close',?)",[json!(reason).to_string()]))?;}
@@ -293,7 +302,7 @@ impl Writer{
             Outcome::Settle{active,halt_after_close}=>{
                 // Check same journal row under exclusive service owner lock.
                 need(j.pending_row()?.is_some_and(|r|r.0==cid&&r.2==payload),"intent_changed")?;
-                j.settle_with_halt(&cid,active.clone(),*halt_after_close)?;
+                j.settle_with_proof(&cid,active.clone(),*halt_after_close,Some(&proof))?;
             },
             Outcome::CancelOwnedStop{order_id}=>{
                 let g=self.generation.load(Ordering::Acquire);let fresh=read_account(&self.api,p)?;
@@ -358,6 +367,14 @@ pub fn shadow(root:&Path)->R<()>{
         assert_eq!(a.payload["time_in_force"],"ioc");assert_eq!(a.payload["reduce_only"],false);assert!(a.reserve>40.);
         assert!(make_plan(p(),&s,&Value::Null,&h,&q,(80000.,99.8),70.,100.).is_err());
         assert!(make_plan(p(),&s,&Value::Null,&h,&q,(80000.,99.8),0.,102.).is_err());
+    }
+    #[test]fn terminal_fill_proof_is_atomic_with_intent_settlement(){
+        let dir=std::env::temp_dir().join(format!("native-proof-{}",uuid::Uuid::new_v4()));std::fs::create_dir(&dir).unwrap();let path=dir.join("BTC.sqlite3");
+        {let db=Connection::open(&path).unwrap();db.execute_batch("CREATE TABLE identity(uid TEXT,pid INTEGER);INSERT INTO identity VALUES('42',7);CREATE TABLE intents(cid TEXT PRIMARY KEY,action TEXT,payload TEXT,status TEXT,created REAL);CREATE TABLE lane_state(k TEXT PRIMARY KEY,v TEXT);INSERT INTO intents VALUES('cid','OPEN_LONG','{}','submitted_or_unknown',100);").unwrap();}
+        let evidence=crate::lead_reconcile::Evidence{order:json!({"id":99}),fills:vec![json!({"id":"f1","size":2})]};
+        {let j=Journal::open(&path,"42",7,false).unwrap();assert_eq!(j.terminal_proof_count().unwrap(),0);j.settle_with_proof("cid",json!({"size":2}),None,Some(&evidence)).unwrap();assert_eq!(j.pending().unwrap(),0);assert_eq!(j.terminal_proof_count().unwrap(),1);assert!(j.settle_with_proof("missing",Value::Null,None,Some(&evidence)).is_err());assert_eq!(j.terminal_proof_count().unwrap(),1);}
+        {let j=Journal::open(&path,"42",7,false).unwrap();assert_eq!(j.state("active").unwrap()["size"],2);assert_eq!(j.terminal_proof_count().unwrap(),1);}
+        std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]fn protective_mutations_are_durable_and_never_repeat(){
         let dir=std::env::temp_dir().join(format!("native-stop-{}",uuid::Uuid::new_v4()));std::fs::create_dir(&dir).unwrap();
@@ -470,7 +487,7 @@ pub fn run(root:&Path)->R<()>{
             if Instant::now()<next[i]{continue;}
             let name=asset_name(a)?;
             let result=(||->R<String>{
-                if w.journals[i].pending()?>0{return Ok(format!("reconcile:{:?}",match w.reconcile_current(a)?{
+                if w.journals[i].pending()?>0{return Ok(format!("reconcile:{}",match w.reconcile_current(a)?{
                     crate::lead_reconcile::Outcome::NoIntent=>"no_intent",crate::lead_reconcile::Outcome::AwaitEvidence=>"await_evidence",crate::lead_reconcile::Outcome::AwaitBracket=>"await_bracket",crate::lead_reconcile::Outcome::CancelOwnedStop{..}=>"cancel_owned_stop",crate::lead_reconcile::Outcome::Halt{..}=>"halt",crate::lead_reconcile::Outcome::Settle{..}=>"settled"}));}
                 let mark=quotes.lock().ok().and_then(|q|q.mark(name,now()));
                 let risk=w.protect_current(a,mark)?;
@@ -487,7 +504,7 @@ pub fn run(root:&Path)->R<()>{
             let (status,error)=match result{Ok(s)=>(s,None),Err(e)=>{if e.starts_with("journal_"){return Err(e);}("blocked".into(),Some(e))}};
             if last[i]!=status{eprintln!("LEAD_RUNTIME {name} {status}");last[i]=status.clone();}
             let j=&w.journals[i];let active=j.state("active")?;let pending=j.pending()?>0;
-            lanes[i]=json!({"status":status,"error":error,"owned_size":if active.is_null(){0}else{int(&active["size"])?},"pending":pending,"worker_alive":true,"halted":!j.state("halted")?.is_null(),"actual_fills_verified":false,"demo_quote_age":quotes.lock().ok().and_then(|q|q.snapshot(name,now()).and_then(|(v,_)|number(&v["timestamp"]).map(|x|now()-x)))});
+            lanes[i]=json!({"status":status,"error":error,"owned_size":if active.is_null(){0}else{int(&active["size"])?},"pending":pending,"worker_alive":true,"halted":!j.state("halted")?.is_null(),"actual_fills_verified":j.terminal_proof_count()?>0&&!pending,"native_terminal_fill_proofs":j.terminal_proof_count()?,"demo_quote_age":quotes.lock().ok().and_then(|q|q.snapshot(name,now()).and_then(|(v,_)|number(&v["timestamp"]).map(|x|now()-x)))});
             next[i]=Instant::now()+Duration::from_millis(if lanes[i]["status"]=="blocked"{1500}else{750});
         }
         health_file(&dir,&json!({"at":now(),"mode":"demo","runtime":"rust","order_writing_enabled":true,"account":"Subaccount 1","signal_source":"binance_delta_production_l1","demo_quote_role":"execution_safety_only","streaming_execution":true,"shared_signal_stream":true,"signal_revision":12,"signal_receiver_alive":receiver_alive.load(Ordering::Acquire),"private_authenticated_heartbeat":private.load(Ordering::Acquire),"signal_interval_ms":50,"account_read_interval_ms":750,"lanes":{"BTC":lanes[0],"ETH":lanes[1]}}))?;

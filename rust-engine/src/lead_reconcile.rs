@@ -157,6 +157,19 @@ pub fn transition(pid:u64,tick:f64,action:&str,p:&Value,active:&Value,pos:&Value
         if !close{p["time_in_force"]="ioc".into();p["limit_price"]="80010".into();p["bracket_stop_loss_price"]="73500".into();p["bracket_stop_trigger_method"]="mark_price".into();}p}
     fn proof(p:&Value,filled:u64)->Evidence{Evidence{order:json!({"id":99,"client_order_id":p["client_order_id"],"product_id":7,"side":p["side"],"size":5,"unfilled_size":5-filled,"state":"closed"}),fills:if filled>0{vec![json!({"id":"f1","order_id":99,"product_id":7,"side":p["side"],"size":filled,"price":"80001","commission":"0.1","fill_type":"normal"})]}else{vec![]}}}
     fn stop(size:u64)->Value{json!({"id":100,"product_id":7,"side":"sell","size":size,"reduce_only":true,"stop_order_type":"stop_loss_order","stop_trigger_method":"mark_price","stop_price":"73500"})}
+    #[test]fn native_stop_flat_exit_requires_complete_ordered_actual_fills(){
+        let active=json!({"size":2,"entry":80001.,"stop_id":100,"entry_cid":"entry"});
+        let a=json!({"id":"e1","order_id":99,"product_id":7,"side":"buy","size":2,"price":"80001","commission":"0.1","fill_type":"normal","created_at":"2026-12-10T00:00:01Z"});
+        let z=json!({"id":"z1","order_id":100,"product_id":7,"side":"sell","size":2,"price":"73500","commission":"0.1","fill_type":"normal","created_at":"2026-12-10T00:00:02Z"});
+        let created=chrono::DateTime::parse_from_rfc3339("2026-12-10T00:00:00Z").unwrap().timestamp() as f64;
+        let proof=flat_sequence(7,&active,"99",vec![z.clone(),a.clone()],created).unwrap();
+        assert_eq!(proof["reason"],"native_stop_verified");assert_eq!(proof["closed_size"],2);
+        assert!(flat_sequence(7,&active,"99",vec![a.clone()],created).is_err());
+        assert!(flat_sequence(7,&active,"99",vec![z.clone(),z.clone(),a.clone()],created).is_err());
+        let mut foreign=z.clone();foreign["order_id"]=101.into();
+        assert_eq!(flat_sequence(7,&active,"99",vec![a.clone(),foreign],created).unwrap()["reason"],"external_close_verified");
+        let mut wrong=z;wrong["size"]=1.into();assert!(flat_sequence(7,&active,"99",vec![a,wrong],created).is_err());
+    }
     #[test]fn partial_entry_and_unverified_bracket(){let p=payload(false);let e=proof(&p,2);let pos=json!({"size":2,"product_id":7,"entry_price":"80001"});
         let a=transition(7,0.5_f64,"OPEN_LONG",&p,&Value::Null,&pos,&[stop(2)],&e,2.).unwrap();
         assert!(matches!(a,Outcome::Settle{halt_after_close:None,..}));
