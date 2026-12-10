@@ -1,8 +1,5 @@
 name: Native Rust R19 paper runtime validation
 on:
-  push:
-    branches: [rust-engine-migration]
-    paths: ['rust-engine/src/paper_runtime.rs', '.github/workflows/rust-native-paper-shadow.yml']
   workflow_dispatch:
 permissions:
   contents: read

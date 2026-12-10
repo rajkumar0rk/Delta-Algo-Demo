@@ -168,7 +168,9 @@ pub fn shadow(root:&Path,seconds:u64)->R<()>{
         assert_eq!(restored.paper_account.wallet_usd.unwrap().to_bits(),state.paper_account.wallet_usd.unwrap().to_bits());
         assert_eq!(restored.funding_rate.unwrap().1.to_bits(),state.funding_rate.unwrap().1.to_bits());
         assert_eq!(restored.index.unwrap().0,state.index.unwrap().0);
-        let modified=original.replace("99.99753287654321","99.0");
+        let mut changed=state;changed.paper_account.wallet_usd=Some(99.0);
+        let modified=enc(&changed).unwrap();
+        assert_ne!(modified,original);
         assert!(verify_state(&modified,&state).is_err());
     }
     #[test]fn real_book_depth_order_and_journal_restart(){

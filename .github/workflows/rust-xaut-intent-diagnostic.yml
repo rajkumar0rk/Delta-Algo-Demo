@@ -1,8 +1,5 @@
 name: Rust XAUT original intent diagnostic
 on:
-  push:
-    branches: [rust-engine-migration]
-    paths: ['.github/workflows/rust-xaut-intent-diagnostic.yml','rust-engine/tools/diagnose_xaut_intent.py']
   workflow_dispatch:
 permissions:
   contents: read

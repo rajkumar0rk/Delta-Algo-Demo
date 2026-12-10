@@ -1,8 +1,5 @@
 name: Guarded native Rust XAUT Demo cutover
 on:
-  push:
-    branches: [rust-engine-migration]
-    paths: ['rust-engine/activation/xaut-demo-release.json']
   workflow_dispatch:
     inputs:
       activate_demo:
@@ -17,7 +14,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   cutover:
-    if: github.ref_name == 'rust-engine-migration' && (github.event_name == 'push' || inputs.activate_demo)
+    if: github.ref_name == 'rust-engine-migration' && inputs.activate_demo
     runs-on: ubuntu-22.04
     timeout-minutes: 20
     env:

@@ -1,8 +1,5 @@
 name: Rust paired VPS latency baseline
 on:
-  push:
-    branches: [rust-engine-migration]
-    paths: ['rust-engine/tools/baseline.py', '.github/workflows/rust-paired-baseline.yml']
   workflow_dispatch:
 permissions:
   contents: read

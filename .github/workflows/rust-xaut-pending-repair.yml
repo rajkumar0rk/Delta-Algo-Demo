@@ -1,8 +1,12 @@
 name: Guarded XAUT pending reconciliation repair
 on:
-  push:
-    branches: [rust-engine-migration]
-    paths: ['rust-engine/tools/upgrade_xaut_pending.py']
+  workflow_dispatch:
+    inputs:
+      repair_demo:
+        description: 'Explicitly authorize guarded XAUT Demo repair'
+        type: boolean
+        default: false
+        required: true
 permissions:
   contents: read
 concurrency:
@@ -10,6 +14,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   repair:
+    if: github.ref_name == 'rust-engine-migration' && inputs.repair_demo
     runs-on: ubuntu-22.04
     timeout-minutes: 20
     env:

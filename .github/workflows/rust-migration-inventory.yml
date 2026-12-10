@@ -1,8 +1,5 @@
 name: Rust migration read-only VPS baseline
 on:
-  push:
-    branches: [rust-engine-migration]
-    paths: ['.github/workflows/rust-migration-inventory.yml']
   workflow_dispatch:
 permissions:
   contents: read

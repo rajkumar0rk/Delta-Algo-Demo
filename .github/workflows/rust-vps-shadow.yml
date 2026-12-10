@@ -1,8 +1,5 @@
 name: Rust VPS shadow benchmark and Demo read preflight
 on:
-  push:
-    branches: [rust-engine-migration]
-    paths: ['.github/workflows/rust-vps-shadow.yml', 'rust-engine/src/demo_read.rs', 'rust-engine/tools/auth_reference.py', 'rust-engine/src/demo_ws.rs', 'rust-engine/src/signal_transport.rs', 'rust-engine/src/production_ws.rs', 'rust-engine/src/lead_lag_native.rs']
   workflow_dispatch:
 permissions:
   contents: read
