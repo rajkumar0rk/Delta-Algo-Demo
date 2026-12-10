@@ -9,7 +9,7 @@ pub(crate) type Ws=WebSocket<MaybeTlsStream<TcpStream>>;
 fn now()->f64{SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_secs_f64()}
 fn n(v:&Value)->Option<f64>{v.as_f64().or_else(||v.as_str()?.parse().ok()).filter(|x|x.is_finite())}
 fn stamp(v:&Value)->Option<f64>{let x=n(v)?;Some(if x>=1e14{x/1e6}else if x>=1e11{x/1e3}else{x})}
-fn decode(v:&Value,source:usize,t:f64)->Option<(usize,Quote)>{
+pub(crate) fn decode(v:&Value,source:usize,t:f64)->Option<(usize,Quote)>{
     let (asset,at,bid,ask,bs,asz)=if source<2{
         let asset=source;if v["e"]!="bookTicker"||v["s"]!=if asset==0{"BTCUSDT"}else{"ETHUSDT"}{return None;}
         (asset,n(&v["T"])?/1000.,n(&v["b"])?,n(&v["a"])?,n(&v["B"])?,n(&v["A"])?)
