@@ -15,6 +15,11 @@ fn main(){
             let root=std::path::PathBuf::from(std::env::args().nth(2).expect("root"));
             if let Err(e)=delta_rust_engine::lead_lag_native::shadow(&root){eprintln!("LEAD_NATIVE_SHADOW_FAILED {e}");std::process::exit(1);}
         },
+        Some("eth-paper-run")=>{
+            let mut a=std::env::args().skip(2);let root=std::path::PathBuf::from(a.next().expect("application root"));
+            if a.next().as_deref()!=Some("--enable-paper-only"){eprintln!("explicit paper-only flag required");std::process::exit(2);}
+            if let Err(e)=delta_rust_engine::eth_runtime::run(&root){eprintln!("ETH_PAPER_RUNTIME_FAILED {e}");std::process::exit(1);}
+        },
         Some("lead-paper-run")=>{
             let mut a=std::env::args().skip(2);let asset=a.next().expect("BTC or ETH");let dir=std::path::PathBuf::from(a.next().expect("state directory"));
             let root=std::path::PathBuf::from(a.next().expect("application root"));
