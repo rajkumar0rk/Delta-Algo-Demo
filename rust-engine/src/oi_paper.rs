@@ -15,9 +15,9 @@ type Evidence=(Option<Rate>,Option<Index>);
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Profile{XautR6,BtcR8}
 impl Profile{
-    fn name(self)->&'static str{match self{Self::XautR6=>"XAUT-OI-EXPANSION-R6-FROZEN",Self::BtcR8=>"BTC-OI-RETEST-R8-FROZEN"}}
+    pub(crate) fn name(self)->&'static str{match self{Self::XautR6=>"XAUT-OI-EXPANSION-R6-FROZEN",Self::BtcR8=>"BTC-OI-RETEST-R8-FROZEN"}}
     fn fee(self)->f64{if self==Self::XautR6{0.0001*1.18}else{0.0005*1.18}}
-    fn interval(self)->u64{if self==Self::XautR6{14400*NS}else{28800*NS}}
+    pub(crate) fn interval(self)->u64{if self==Self::XautR6{14400*NS}else{28800*NS}}
     fn qty(self)->&'static str{if self==Self::XautR6{"quantity_xaut"}else{"quantity_btc"}}
     fn config(self)->Value{
         let mut v=json!({"starting_capital_usd":100.,"leverage":1,"contracts":1,"margin_mode":"isolated","auto_margin_topup":false,"compounding":false,"max_positions":1,"profile":self.name()});
@@ -43,7 +43,7 @@ pub struct State{
     #[serde(default,skip_serializing_if="Option::is_none")]pub observed_risk:Option<Risk>
 }
 impl State{
-    fn initial(profile:Profile)->Self{Self{profile:profile.name().into(),position:None,pending:None,cool:0,
+    pub(crate) fn initial(profile:Profile)->Self{Self{profile:profile.name().into(),position:None,pending:None,cool:0,
         paper_account:Account{config:profile.config(),wallet_usd:100.,realized_net_usd:0.,trades:0,peak_wallet_usd:100.,max_realized_drawdown_usd:0.},
         funding_rate:None,index:None,last_signal:None,settlement_evidence:None,observed_risk:None}}
 }
@@ -60,7 +60,7 @@ fn event_position(p:&Position,kind:&str)->R<Value>{let mut v=serde_json::to_valu
 fn fresh_before(due:u64,at:u64)->bool{due.checked_sub(at).is_some_and(|d|d>0&&d<=COOL)}
 pub struct Engine{
     profile:Profile,pub state:State,protected:bool,rows:VecDeque<Sample>,ois:VecDeque<Oi>,retest:Retest,
-    last:Option<u64>,last_eval:Option<u64>,last_protection:Option<u64>,last_rest_stamp:u64,
+    last:Option<u64>,last_eval:Option<u64>,last_protection:Option<u64>,last_rest_stamp:u64,quote:Option<(f64,f64)>,pub trade_count:u64,
     pub events:Vec<Value>,pub gaps:u64,pub evaluations:u64
 }
 impl Engine{
@@ -72,9 +72,9 @@ impl Engine{
         if ![state.paper_account.wallet_usd,state.paper_account.realized_net_usd,state.paper_account.peak_wallet_usd,state.paper_account.max_realized_drawdown_usd].iter().all(|v|v.is_finite()){return Err("account_schema");}
         if state.observed_risk.is_none(){state.observed_risk=Some(Risk{peak_equity_usd:state.paper_account.peak_wallet_usd,max_drawdown_fraction:0.,tracking_started_ns:None});}
         if !positive(state.observed_risk.as_ref().unwrap().peak_equity_usd){return Err("risk_schema");}
-        Ok(Self{profile,state,protected,rows:VecDeque::new(),ois:VecDeque::new(),retest:Retest::default(),last:None,last_eval:None,last_protection:None,last_rest_stamp:0,events:Vec::new(),gaps:0,evaluations:0})
+        Ok(Self{profile,state,protected,rows:VecDeque::new(),ois:VecDeque::new(),retest:Retest::default(),last:None,last_eval:None,last_protection:None,last_rest_stamp:0,quote:None,trade_count:0,events:Vec::new(),gaps:0,evaluations:0})
     }
-    fn protection_lost(&mut self,t:u64,reason:&str)->R<()>{
+    pub(crate) fn protection_lost(&mut self,t:u64,reason:&str)->R<()>{
         if self.protected&&self.state.pending.is_none()&&self.last_protection.is_none_or(|last|t.saturating_sub(last)>5*NS){
             if let Some(p)=&self.state.position{
                 self.state.pending=Some((add(t,LAT)?,-p.side,"emergency_protection_lost".into()));
@@ -87,7 +87,7 @@ impl Engine{
         if !self.protected||self.state.position.is_none()||self.state.pending.as_ref().is_some_and(|p|p.2=="entry"){self.state.pending=None;}
         self.protection_lost(t,reason)?;
         if let Some(p)=&mut self.state.position{p.gap=true;p.extras.insert("gap_reason".into(),json!(reason));}
-        self.state.cool=add(t,COOL)?;self.rows.clear();self.last=None;self.last_eval=None;self.gaps+=1;
+        self.state.cool=add(t,COOL)?;self.rows.clear();self.last=None;self.last_eval=None;self.quote=None;self.gaps+=1;
         self.events.push(json!({"kind":"market_data_gap","reason":reason}));Ok(())
     }
     pub fn oi(&mut self,t:u64,value:f64){
@@ -118,6 +118,23 @@ impl Engine{
             p.funding+=amount;p.funding_count+=1;if valid.is_none(){p.funding_estimated_missing+=1;}p.next_funding=add(due,interval)?;
             self.events.push(json!({"kind":"modeled_funding","funding_usd":amount,"adverse_cap":valid.is_none(),"due":due as f64/NS as f64}));
         }Ok(())
+    }
+    pub(crate) fn heartbeat(&self,t:u64)->Value{
+        let fresh=self.last.is_some_and(|x|t>=x&&t-x<=5*NS);
+        let oi=self.ois.back().filter(|x|t>=x.at&&t-x.at<=900*NS);
+        let rate=self.state.funding_rate.filter(|r|t>=r.0&&t-r.0<=300*NS).map(|r|r.1);
+        let index=self.state.index.filter(|r|t>=r.0&&t-r.0<=300*NS).map(|r|r.1);
+        let asset=if self.profile==Profile::XautR6{"XAUT"}else{"BTC"};
+        let p=&self.state.position;let a=&self.state.paper_account;
+        let margin=p.as_ref().map_or(0.,|p|p.initial_margin_usd);
+        let unreal=match(p,self.quote){(None,_)=>Some(0.),(Some(p),Some((b,a)))=>Some(f64::from(p.side)*((if p.side==1{b}else{a})-p.entry)*LOT),_=>None};
+        let equity=match(p,self.quote){(None,_)=>Some(a.wallet_usd),(Some(p),Some((b,ask)))=>unreal.map(|u|a.wallet_usd+u-(p.entry+if p.side==1{b}else{ask})*LOT*self.profile.fee()+p.funding),_=>None};
+        let mut account=serde_json::to_value(a).expect("account");
+        account["margin_used_usd"]=json!(margin);account["available_reserve_usd"]=json!(a.wallet_usd-margin-margin*self.profile.fee());
+        account["unrealized_pnl_usd"]=json!(unreal);account["equity_usd"]=json!(equity);account["funding_verified"]=false.into();account["liquidation_verified"]=false.into();
+        account["observed_drawdown_pct"]=json!(100.*self.state.observed_risk.as_ref().unwrap().max_drawdown_fraction);
+        account["observed_risk_tracking_started_ns"]=json!(self.state.observed_risk.as_ref().unwrap().tracking_started_ns);
+        json!({"now":t as f64/NS as f64,"profile":self.profile.name(),"asset":asset,"symbol":format!("{asset}USD"),"paper":true,"trading_enabled":false,"runtime":"rust","market_data_source":"india_production_public_l2","execution_transport":"websocket","shared_l2_runner":self.profile==Profile::XautR6,"shared_l2_relay":self.profile==Profile::BtcR8,"book_verified":fresh,"protected_gap_recovery":self.protected,"protection_quote_age_s":self.last_protection.map(|x|t.saturating_sub(x) as f64/NS as f64),"sample_count":self.rows.len(),"signal_ready":fresh&&oi.is_some()&&self.ois.len()>=2&&self.rows.front().is_some_and(|x|x.at<=t.saturating_sub(600*NS)),"last_trade_at":self.last.map(|x|x as f64/NS as f64),"last_trade_price":self.quote.map(|(b,a)|(b+a)/2.),"best_bid":self.quote.map(|x|x.0),"best_ask":self.quote.map(|x|x.1),"gaps":self.gaps,"trades_observed":self.trade_count,"oi":oi.map(|x|x.value),"oi_age_s":self.ois.back().map(|x|t.saturating_sub(x.at) as f64/NS as f64),"oi_poll_interval_s":600,"funding_rate":rate,"index_price":index,"funding_interval_s":self.profile.interval()/NS,"market_data_status":if fresh&&oi.is_some()&&rate.is_some()&&index.is_some(){"healthy"}else if fresh{"warming"}else{"degraded"},"paper_account":account})
     }
     fn signal(&mut self,t:u64,spread:f64)->i8{
         if spread>0.0002{self.retest.reset();return 0;}
@@ -151,7 +168,7 @@ impl Engine{
             self.protection_lost(t,"verified_quote_gap")?;
             if self.state.position.as_ref().is_none_or(|p|(if p.side==1{b}else{a}).iter().map(|x|x.1).sum::<f64>()>=f64::from(p.contracts)){self.last_protection=Some(t);}
         }
-        let(bp,ap)=(b[0].0,a[0].0);let mid=(bp+ap)/2.;self.last=Some(t);
+        let(bp,ap)=(b[0].0,a[0].0);let mid=(bp+ap)/2.;self.last=Some(t);self.quote=Some((bp,ap));
         let r=self.state.observed_risk.as_mut().unwrap();if r.tracking_started_ns.is_none(){r.tracking_started_ns=Some(t);}
         let mut sig=0;
         if !risk_only&&self.last_eval.is_none_or(|last|t.saturating_sub(last)>=15*NS){

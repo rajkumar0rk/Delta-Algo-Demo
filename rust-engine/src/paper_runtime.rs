@@ -56,7 +56,7 @@ fn source(root:&Path)->R<(State,u64)>{
     let s:State=serde_json::from_str(&raw).map_err(|_|"source_state_schema")?;
     Ok((s,count))
 }
-struct Journal{db:Connection,path:PathBuf,owner:Option<File>}
+pub(crate) struct Journal{db:Connection,path:PathBuf,owner:Option<File>}
 impl Journal{
     fn new(dir:&Path)->R<Self>{
         fs::DirBuilder::new().mode(0o700).create(dir).map_err(|_|"shadow_directory")?;
@@ -66,7 +66,7 @@ impl Journal{
         sql(db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE state(id INTEGER PRIMARY KEY CHECK(id=1),payload TEXT NOT NULL); CREATE TABLE heartbeat(id INTEGER PRIMARY KEY CHECK(id=1),payload TEXT NOT NULL); CREATE TABLE events(id INTEGER PRIMARY KEY AUTOINCREMENT,observed_at REAL NOT NULL,kind TEXT NOT NULL,payload TEXT NOT NULL);"))?;
         Ok(Self{db,path,owner:None})
     }
-    fn existing(dir:&Path)->R<(Self,Engine)>{
+    pub(crate) fn existing(dir:&Path)->R<(Self,Engine)>{
         // Reuse the original Python journal lock. Do not create a replacement
         // database, reset state, or use an active source while it is owned.
         let owner=OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(dir.join("runner.lock")).map_err(|_|"owner_lock_open")?;
@@ -90,7 +90,7 @@ impl Journal{
         e.gaps=h["gaps"].as_u64().unwrap_or(0);e.trade_count=h["trades_observed"].as_u64().unwrap_or(0);
         Ok((Self{db,path,owner:Some(owner)},e))
     }
-    fn save(&mut self,e:&mut Engine,t:u64)->R<()>{
+    pub(crate) fn save(&mut self,e:&mut Engine,t:u64)->R<()>{
         let tx=sql(self.db.transaction())?;
         sql(tx.execute("INSERT OR REPLACE INTO state VALUES(1,?)",[enc(&e.state)?]))?;
         for v in &e.events{let kind=v["kind"].as_str().ok_or("event_kind")?;
