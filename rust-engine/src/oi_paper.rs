@@ -74,6 +74,7 @@ impl Engine{
         if !positive(state.observed_risk.as_ref().unwrap().peak_equity_usd){return Err("risk_schema");}
         Ok(Self{profile,state,protected,rows:VecDeque::new(),ois:VecDeque::new(),retest:Retest::default(),last:None,last_eval:None,last_protection:None,last_rest_stamp:0,quote:None,trade_count:0,events:Vec::new(),gaps:0,evaluations:0})
     }
+    pub(crate) fn accepts_book_time(&self,t:u64)->bool{!self.protected||self.last_protection.is_none_or(|last|t>last)}
     pub(crate) fn protection_lost(&mut self,t:u64,reason:&str)->R<()>{
         if self.protected&&self.state.pending.is_none()&&self.last_protection.is_none_or(|last|t.saturating_sub(last)>5*NS){
             if let Some(p)=&self.state.position{

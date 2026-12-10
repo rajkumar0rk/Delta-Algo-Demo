@@ -142,7 +142,7 @@ pub fn run(root:&Path,asset:&str)->R<()>{
     let generation=Arc::new(AtomicU64::new(0));let blocked=Arc::new(AtomicU64::new(0));
     let rx=feed(s,stop.clone(),generation.clone(),blocked.clone());
     let mut g=0;let mut book=Book::new(s.symbol,20000);let mut last_book=None;let mut last_commit=Instant::now();
-    let mut oi_job:Option<Receiver<PollResult>>=None;let mut risk_job:Option<Receiver<PollResult>>=None;let mut next_oi=Instant::now();let mut next_risk=Instant::now();let mut rest_block_until=0u64;
+    let mut oi_job:Option<Receiver<PollResult>>=None;let mut risk_job:Option<Receiver<PollResult>>=None;let mut next_oi=Instant::now();let mut next_risk=Instant::now();let mut rest_block_until=0u64;let mut ready_oi:Option<(u64,f64)>=None;
     while !stop.load(Ordering::Acquire){
         let t=ns();let current=generation.load(Ordering::Acquire);
         if current!=g{
@@ -152,10 +152,11 @@ pub fn run(root:&Path,asset:&str)->R<()>{
         }
         if let Some(job)=&oi_job{
             match job.try_recv(){
-                Ok(PollResult::Oi(r))=>{match r{Ok((at,x)) if fresh(t,at,5*NS)=>{engine.oi(at,x);engine.events.push(json!({"kind":"oi_observed","observed_ns":at,"oi":x}));},Err(e)=>{if matches!(e.as_str(),"REST_HTTP_403"|"REST_HTTP_429"){rest_block_until=t+120*NS;}engine.events.push(json!({"kind":"oi_poll_failed","error_type":e}));},_=>{}}oi_job=None;},
+                Ok(PollResult::Oi(r))=>{match r{Ok((at,x)) if fresh(t,at,5*NS)=>{ready_oi=Some((at,x));},Err(e)=>{if matches!(e.as_str(),"REST_HTTP_403"|"REST_HTTP_429"){rest_block_until=t+120*NS;}engine.events.push(json!({"kind":"oi_poll_failed","error_type":e}));},_=>{}}oi_job=None;},
                 Err(std::sync::mpsc::TryRecvError::Disconnected)=>{oi_job=None;},_=>{}
             }
         }
+        if ready_oi.is_some_and(|(at,_)|t.saturating_sub(at)>5*NS){ready_oi=None;engine.events.push(json!({"kind":"oi_poll_failed","error_type":"stale_result"}));}
         let gap=last_book.is_none_or(|at|!fresh(t,at,5*NS));
         if gap&&protected{
             engine.protection_lost(t,"no_reliable_executable_quote").map_err(str::to_owned)?;
@@ -169,7 +170,7 @@ pub fn run(root:&Path,asset:&str)->R<()>{
                 risk_job=Some(launch_risk(client.clone(),s,g));next_risk=Instant::now()+Duration::from_millis(750);
             }
         }else{risk_job=None;}
-        if oi_job.is_none()&&Instant::now()>=next_oi&&t>=rest_block_until&&t>=blocked.load(Ordering::Acquire){
+        if oi_job.is_none()&&ready_oi.is_none()&&Instant::now()>=next_oi&&t>=rest_block_until&&t>=blocked.load(Ordering::Acquire){
             oi_job=Some(launch_oi(client.clone(),s));next_oi=Instant::now()+Duration::from_secs(600);
         }
         match rx.recv_timeout(Duration::from_millis(100)){
@@ -187,7 +188,13 @@ pub fn run(root:&Path,asset:&str)->R<()>{
                         }
                         let(b,a)=book.levels().ok_or("book_depth")?;
                         if verify_book(v,at,ns()).is_err(){generation.fetch_add(1,Ordering::AcqRel);continue;}
-                        engine.book(at,&b,&a,false).map_err(str::to_owned)?;
+                        if let Some((observed,x))=ready_oi.filter(|(observed,_)|*observed<=at){
+                            engine.oi(observed,x);engine.events.push(json!({"kind":"oi_observed","observed_ns":observed,"oi":x}));ready_oi=None;
+                        }
+                        // A REST protection result can be newer than queued WS
+                        // messages. Still validate the shared book and R19, but
+                        // never apply an older executable quote to the OI lane.
+                        if engine.accepts_book_time(at){engine.book(at,&b,&a,false).map_err(str::to_owned)?;}
                         if let Some((_,e))=&mut flow{e.book(at,&b,&a).map_err(str::to_owned)?;}
                         last_book=Some(at);risk_job=None;
                     },
