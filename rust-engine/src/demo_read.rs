@@ -113,6 +113,24 @@ impl DemoReader{
         let data:Value=r.json().map_err(|_|"post_outcome_unknown")?;
         if data["success"]!=true{return Err("post_rejected_reconcile_required".into());}Ok(())
     }
+    /// Exactly one owned stop mutation at the fixed Demo endpoint.
+    /// Caller commits the attempt before calling and verifies independently.
+    pub(crate) fn stop_mutation_once(&self,pid:u64,oid:u64,price:Option<f64>)->Result<(),String>{
+        if pid==0||oid==0||price.is_some_and(|v|!v.is_finite()||v<=0.){return Err("invalid_stop_mutation".into());}
+        let path="/v2/orders";
+        let (method,body)=match price{
+            Some(p)=>("PUT",json!({"id":oid,"product_id":pid,"stop_price":p.to_string()})),
+            None=>("DELETE",json!({"id":oid,"product_id":pid}))
+        };
+        let body=serde_json::to_string(&body).map_err(|_|"order_serialization")?;
+        let ts=SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_|"clock")?.as_secs();
+        let sig=signature(self.creds.secret.as_bytes(),method,ts,path,"",&body);
+        let builder=if price.is_some(){self.http.put(format!("{DEMO_HOST}{path}"))}else{self.http.delete(format!("{DEMO_HOST}{path}"))};
+        let r=builder.header("api-key",&self.creds.key).header("timestamp",ts.to_string()).header("signature",sig).header("Content-Type","application/json").body(body).send().map_err(|_|"stop_mutation_outcome_unknown")?;
+        let status=r.status().as_u16();if status!=200&&status!=201{return Err(format!("stop_mutation_HTTP_{status}"));}
+        let data:Value=r.json().map_err(|_|"stop_mutation_outcome_unknown")?;
+        if data["success"]!=true{return Err("stop_mutation_rejected_verify".into());}Ok(())
+    }
     pub(crate) fn private_ws_auth(&self)->Result<Value,String>{
         let ts=SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_|"clock")?.as_secs();
         Ok(json!({"type":"key-auth","payload":{"api-key":self.creds.key,"timestamp":ts,"signature":signature(self.creds.secret.as_bytes(),"GET",ts,"/live","","")}}))

@@ -2,7 +2,7 @@
 //! This module is not a service activation. The existing Python owner remains
 //! active until the private-read scheduler, protective reconciliation and
 //! native runtime acceptance gates have passed.
-use crate::{Asset,Action,lead_lag_execution::{decision,bounded_entry,owned_stop,protection,Protection},demo_read::{DemoReader,number,id},reconcile::{Expected,Terminal,Fill,verify}};
+use crate::{Asset,Action,lead_lag_execution::{decision,bounded_entry,owned_stop,protection,Protection,actual_required_stop},demo_read::{DemoReader,number,id},reconcile::{Expected,Terminal,Fill,verify}};
 use rusqlite::{Connection,OpenFlags,params,OptionalExtension};
 use serde_json::{Value,json};
 use fs2::FileExt;
@@ -137,12 +137,43 @@ impl Journal{
         sql(tx.execute("INSERT INTO intents VALUES(?,?,?,?,?)",params![plan.payload["client_order_id"].as_str(),plan.action.name(),plan.payload.to_string(),"submitted_or_unknown",t]))?;
         sql(tx.commit())?;Ok(())
     }
+    fn store(&self,key:&str,v:&Value)->R<()>{
+        sql(self.db.execute("INSERT OR REPLACE INTO lane_state VALUES(?,?)",params![key,v.to_string()]))?;Ok(())
+    }
+    // Retain the attempt across restart, even on timeout. Never replay it.
+    fn reserve_stop_mutation(&self,key:&str,active:&Value,oid:u64,price:Option<f64>,t:f64)->R<bool>{
+        need(matches!(key,"stop_amend_attempt"|"rust_stop_cancel_attempt")&&oid>0&&t.is_finite()&&price.is_none_or(|p|p.is_finite()&&p>0.),"stop_attempt_schema")?;
+        need(self.state("active")?==*active&&!active.is_null()&&active["entry_cid"].as_str().is_some()&&int(&active["stop_id"])?==oid as i64,"stop_attempt_ownership")?;
+        let old=self.state(key)?;
+        if old["entry_cid"]==active["entry_cid"]{return Ok(false);}
+        self.store(key,&json!({"entry_cid":active["entry_cid"],"stop_id":oid,"desired":price,"at":t}))?;Ok(true)
+    }
+    fn prepare_emergency(&self,active:&Value,payload:&Value,reason:&str,t:f64)->R<()>{
+        validate_payload(self.pid,payload)?;
+        let size=int(&active["size"])?;
+        need(size!=0&&self.state("active")?==*active&&payload["reduce_only"]==true&&payload["size"].as_u64()==Some(size.unsigned_abs())&&payload["side"]==(if size>0{"sell"}else{"buy"})&&self.pending()?==0,"emergency_ownership")?;
+        let tx=sql(self.db.unchecked_transaction())?;
+        let count:u64=sql(tx.query_row("SELECT count(*) FROM intents WHERE status!='reconciled'",[],|r|r.get(0)))?;
+        need(count==0,"unresolved_intent")?;
+        let prior=self.state("halt_after_close")?;
+        let halt=if prior.is_null(){json!(reason)}else{prior};
+        sql(tx.execute("INSERT OR REPLACE INTO lane_state VALUES('halt_after_close',?)",[halt.to_string()]))?;
+        sql(tx.execute("INSERT INTO intents VALUES(?,?,?,?,?)",params![payload["client_order_id"].as_str(),if size>0{"CLOSE_LONG"}else{"CLOSE_SHORT"},payload.to_string(),"submitted_or_unknown",t]))?;
+        sql(tx.commit())?;Ok(())
+    }
     fn settle(&self,cid:&str,active:Value)->R<()>{self.settle_with_halt(cid,active,None)}
     fn settle_with_halt(&self,cid:&str,active:Value,halt_after:Option<&str>)->R<()>{
         let tx=sql(self.db.unchecked_transaction())?;
         need(sql(tx.execute("UPDATE intents SET status='reconciled' WHERE cid=? AND status='submitted_or_unknown'",[cid]))?==1,"intent_state")?;
         sql(tx.execute("INSERT OR REPLACE INTO lane_state VALUES('active',?)",[active.to_string()]))?;
         if let Some(reason)=halt_after{sql(tx.execute("INSERT OR REPLACE INTO lane_state VALUES('halt_after_close',?)",[json!(reason).to_string()]))?;}
+        if active.is_null(){
+            let halt=self.state("halt_after_close")?;
+            if !halt.is_null(){
+                sql(tx.execute("INSERT OR REPLACE INTO lane_state VALUES('halted',?)",[halt.to_string()]))?;
+                sql(tx.execute("INSERT OR REPLACE INTO lane_state VALUES('halt_after_close','null')",[]))?;
+            }
+        }
         sql(tx.commit())?;Ok(())
     }
 }
@@ -174,6 +205,53 @@ impl Writer{
         let journals=[Journal::open(&dir.join("BTC.sqlite3"),&uid,products[0].pid,false)?,Journal::open(&dir.join("ETH.sqlite3"),&uid,products[1].pid,false)?];
         Ok(Self{api,products,journals,_locks:locks})
     }
+    /// Protective lifecycle. No deployed CLI invokes this method yet.
+    pub fn protect_current(&mut self,asset:Asset,mark:Option<(f64,f64)>)->R<&'static str>{
+        let i=match asset{Asset::Btc=>0,Asset::Eth=>1,_=>return Err("asset".into())};
+        let p=self.products[i];let j=&self.journals[i];
+        if j.pending()?>0{return Ok("reconcile_pending_first");}
+        let active=j.state("active")?;
+        let snap=read_account(&self.api,p)?;let t=now();
+        need(snap.valid(t),"stale_protection_snapshot")?;
+        let size=snap.size()?;
+        if active.is_null(){
+            if size!=0||!snap.orders.is_empty(){j.store("halted",&json!("foreign_position_or_orders"))?;return Ok("halted_foreign");}
+            return Ok("flat");
+        }
+        if size==0{return Ok("await_flat_exit_proof");}
+        if int(&active["size"])?!=size||n(&snap.position["entry_price"])?!=n(&active["entry"])?{j.store("halted",&json!("owned_position_changed"))?;return Ok("halted_foreign");}
+        let tried=j.state("stop_amend_attempt")?["entry_cid"]==active["entry_cid"];
+        let price=mark.filter(|(v,a)|v.is_finite()&&*v>0.&&age(t,*a,2.)).map(|x|x.0);
+        let liq=number(&snap.position["liquidation_price"]);
+        let mut choice=protection(asset,p.pid as i64,&active,size,&snap.orders,liq,price,p.tick,tried);
+        // Emergency entry with no verified bracket: close only the known
+        // owned inventory, never edit or cancel an unowned stop.
+        if active["emergency"]==true||!j.state("halt_after_close")?.is_null(){choice=Protection::ReduceOnlyExit;}
+        match choice{
+            Protection::Verified=>Ok("protection_verified"),
+            Protection::AwaitFlatExitProof=>Ok("await_flat_exit_proof"),
+            Protection::HaltForeign=>{j.store("halted",&json!("unowned_or_changed_stop"))?;Ok("halted_foreign")},
+            Protection::TightenOnce=>{
+                let desired=actual_required_stop(asset,size.signum() as i8,n(&active["entry"])?,liq.ok_or("liquidation_evidence")?,p.tick).ok_or("required_stop")?;
+                let oid=u64::try_from(int(&active["stop_id"])?).map_err(|_|"stop_id")?;
+                need(mark.is_some_and(|(m,a)|age(now(),a,2.)&&(m-desired)*size.signum() as f64>0.)&&snap.valid(now()),"stale_stop_amend_evidence")?;
+                if !j.reserve_stop_mutation("stop_amend_attempt",&active,oid,Some(desired),now())?{return Ok("verify_previous_stop_attempt");}
+                need(snap.valid(now())&&mark.is_some_and(|(_,a)|age(now(),a,2.)),"stop_amend_expired_after_commit")?;
+                let _=self.api.stop_mutation_once(p.pid,oid,Some(desired));
+                Ok("verify_stop_amend")
+            },
+            Protection::ReduceOnlyExit=>{
+                let fresh=read_account(&self.api,p)?;
+                need(fresh.valid(now())&&fresh.size()?==size&&n(&fresh.position["entry_price"])?==n(&active["entry"])?,"emergency_position_changed")?;
+                let cid=format!("llb-{}",&uuid::Uuid::new_v4().simple().to_string()[..24]);
+                let payload=json!({"product_id":p.pid,"size":size.unsigned_abs(),"side":if size>0{"sell"}else{"buy"},"order_type":"market_order","reduce_only":true,"client_order_id":cid});
+                j.prepare_emergency(&active,&payload,"protective_stop_unverified",now())?;
+                need(fresh.valid(now()),"emergency_evidence_expired_after_commit")?;
+                self.api.post_lead_once(p.pid,&payload)?;
+                Ok("reconcile_emergency_close")
+            }
+        }
+    }
     /// Reconcile the exact durable intent from authenticated terminal order,
     /// paginated actual fills and fresh position/stop evidence. No mutation
     /// is sent from this method. A caller must execute the returned risk
@@ -194,6 +272,16 @@ impl Writer{
                 need(j.pending_row()?.is_some_and(|r|r.0==cid&&r.2==payload),"intent_changed")?;
                 j.settle_with_halt(&cid,active.clone(),*halt_after_close)?;
             },
+            Outcome::CancelOwnedStop{order_id}=>{
+                let fresh=read_account(&self.api,p)?;
+                need(fresh.valid(now())&&fresh.size()?==0&&fresh.orders.len()==1&&owned_stop(&fresh.orders[0],&active,p.pid as i64)&&int(&fresh.orders[0]["id"])?==*order_id,"stop_cancel_ownership")?;
+                let oid=u64::try_from(*order_id).map_err(|_|"stop_id")?;
+                if j.reserve_stop_mutation("rust_stop_cancel_attempt",&active,oid,None,now())?{
+                    need(fresh.valid(now()),"stop_cancel_expired_after_commit")?;
+                    let _=self.api.stop_mutation_once(p.pid,oid,None);
+                }
+            },
+            Outcome::Halt{reason}=>{j.store("halted",&json!(reason))?;},
             _=>{}
         }
         Ok(outcome)
@@ -241,6 +329,17 @@ pub fn shadow(root:&Path)->R<()>{
         assert_eq!(a.payload["time_in_force"],"ioc");assert_eq!(a.payload["reduce_only"],false);assert!(a.reserve>40.);
         assert!(make_plan(p(),&s,&Value::Null,&h,&q,(80000.,99.8),70.,100.).is_err());
         assert!(make_plan(p(),&s,&Value::Null,&h,&q,(80000.,99.8),0.,102.).is_err());
+    }
+    #[test]fn protective_mutations_are_durable_and_never_repeat(){
+        let dir=std::env::temp_dir().join(format!("native-stop-{}",uuid::Uuid::new_v4()));std::fs::create_dir(&dir).unwrap();
+        let path=dir.join("BTC.sqlite3");
+        {let db=Connection::open(&path).unwrap();db.execute_batch("CREATE TABLE identity(uid TEXT,pid INTEGER);INSERT INTO identity VALUES('42',7);CREATE TABLE intents(cid TEXT PRIMARY KEY,action TEXT,payload TEXT,status TEXT,created REAL);CREATE TABLE lane_state(k TEXT PRIMARY KEY,v TEXT);").unwrap();}
+        let active=json!({"size":2,"entry":80001.,"stop_id":11,"entry_cid":"entry"});
+        let payload=json!({"product_id":7,"size":2,"side":"sell","order_type":"market_order","reduce_only":true,"client_order_id":"llb-0123456789abcdef01234567"});
+        {let j=Journal::open(&path,"42",7,false).unwrap();j.store("active",&active).unwrap();assert!(j.reserve_stop_mutation("stop_amend_attempt",&active,11,Some(73500.),100.).unwrap());assert!(j.reserve_stop_mutation("stop_amend_attempt",&active,12,Some(73500.),100.).is_err());}
+        {let j=Journal::open(&path,"42",7,false).unwrap();assert!(!j.reserve_stop_mutation("stop_amend_attempt",&active,11,Some(74000.),101.).unwrap());j.prepare_emergency(&active,&payload,"protective_stop_unverified",102.).unwrap();assert!(j.prepare_emergency(&active,&payload,"protective_stop_unverified",103.).is_err());
+            j.settle(payload["client_order_id"].as_str().unwrap(),Value::Null).unwrap();assert_eq!(j.state("halted").unwrap(),"protective_stop_unverified");assert!(j.state("halt_after_close").unwrap().is_null());}
+        std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]fn compatible_journal_intent_is_not_retried(){
         let dir=std::env::temp_dir().join(format!("native-lead-{}",uuid::Uuid::new_v4()));std::fs::create_dir(&dir).unwrap();
