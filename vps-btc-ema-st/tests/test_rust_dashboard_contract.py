@@ -2,7 +2,7 @@ import json,sqlite3
 import pytest
 from dashboard_subaccount1 import snapshot
 from dashboard_subaccount1_integrated import lane_model
-from lead_lag_fill_audit import native_terminal_order,analyze_fills,order_evidence
+from lead_lag_fill_audit import native_terminal_order,analyze_fills,order_evidence,verify_native_terminal_fills,fetch_fills
 
 def test_rust_writer_health_and_audit_are_independent(tmp_path):
     d=tmp_path/"shared/lead-lag-subaccount1";d.mkdir(parents=True)
@@ -33,4 +33,21 @@ def test_native_terminal_proof_does_not_replace_independent_fills():
     assert not analyze_fills([],{"99":"OPEN_LONG"},{"99":2},0,0,.001)["coverage_complete"]
     f["size"]=1;db.execute("UPDATE rust_terminal_proofs SET payload=?",(json.dumps(dict(order=o,fills=[f])),))
     with pytest.raises(ValueError,match="native_terminal_fill_coverage"):native_terminal_order(db,"entry",p,"OPEN_LONG",7)
+    db.close()
+
+def test_native_terminal_proof_requires_exact_fresh_fill():
+    db=sqlite3.connect(":memory:")
+    db.executescript("CREATE TABLE intents(cid TEXT,action TEXT,payload TEXT,status TEXT,created REAL);CREATE TABLE rust_terminal_proofs(cid TEXT,payload TEXT);")
+    p=dict(product_id=7,size=5,side="buy",client_order_id="entry")
+    o=dict(id=99,client_order_id="entry",product_id=7,size=5,unfilled_size=3,side="buy",state="closed")
+    f=dict(id="fill1",order_id=99,product_id=7,side="buy",size=2,price="80001",commission=".1",fill_type="normal",created_at="2026-12-10T00:00:01Z")
+    db.execute("INSERT INTO intents VALUES('entry','OPEN_LONG',?,'reconciled',100)",(json.dumps(p),))
+    db.execute("INSERT INTO rust_terminal_proofs VALUES('entry',?)",(json.dumps(dict(order=o,fills=[f])),))
+    class Source:
+        def fills_page(self,*args):return {"result":[f],"meta":{"after":None}}
+    rows=fetch_fills(Source(),7,0)
+    verify_native_terminal_fills(db,rows,7)
+    wrong=[dict(rows[0],price=80002.)]
+    with pytest.raises(ValueError,match="native_terminal_fresh_fill_mismatch"):verify_native_terminal_fills(db,wrong,7)
+    with pytest.raises(ValueError,match="native_terminal_fresh_fill_mismatch"):verify_native_terminal_fills(db,[],7)
     db.close()

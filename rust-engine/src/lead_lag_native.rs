@@ -139,8 +139,8 @@ impl Journal{
         row.map(|(c,a,p,t)|Ok((c,a,parse(&p)?,t))).transpose()
     }
     fn saved_terminal(&self,uid:&str,asset:&str,path:&Path,cid:&str,payload:&Value,action:&str,qty:i64)->R<Option<Value>>{
-        let status:String=sql(self.db.query_row("SELECT status FROM intents WHERE cid=?",[cid],|r|r.get(0)))?;
-        need(status=="reconciled"&&payload["client_order_id"]==cid&&qty>0&&qty<=int(&payload["size"])?,"historical_intent_identity")?;
+        let (stored_action,stored_payload,status):(String,String,String)=sql(self.db.query_row("SELECT action,payload,status FROM intents WHERE cid=?",[cid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))))?;
+        need(status=="reconciled"&&stored_action==action&&parse(&stored_payload)?==*payload&&payload["client_order_id"]==cid&&qty>0&&qty<=int(&payload["size"])?,"historical_intent_identity")?;
         let valid=|o:&Value|->R<()>{
             need(o["client_order_id"]==cid&&int(&o["product_id"])?==self.pid as i64&&o["side"]==payload["side"]&&o["reduce_only"]==payload["reduce_only"]&&matches!(o["state"].as_str(),Some("closed"|"cancelled"))&&int(&o["size"])?==int(&payload["size"])?&&int(&o["unfilled_size"])? >=0&&int(&o["size"])?-int(&o["unfilled_size"])?==qty&&id(&o["id"]).is_some(),"historical_terminal_identity")
         };
@@ -512,6 +512,22 @@ pub fn shadow(root:&Path)->R<()>{
         assert_eq!(a.payload["time_in_force"],"ioc");assert_eq!(a.payload["reduce_only"],false);assert!(a.reserve>40.);
         assert!(make_plan(p(),&s,&Value::Null,&h,&q,(80000.,99.8),70.,100.).is_err());
         assert!(make_plan(p(),&s,&Value::Null,&h,&q,(80000.,99.8),0.,102.).is_err());
+    }
+    #[test]fn historical_cache_is_bound_to_account_and_reconciled_exact_intent(){
+        let dir=std::env::temp_dir().join(format!("historical-{}",uuid::Uuid::new_v4()));std::fs::create_dir(&dir).unwrap();let dbpath=dir.join("BTC.sqlite3");let path=dir.join("audit-order-cache.json");
+        let ec="llb-0123456789abcdef01234567";
+        let ep=json!({"product_id":7,"size":5,"side":"buy","order_type":"limit_order","reduce_only":false,"client_order_id":ec,"time_in_force":"ioc","limit_price":"80010","bracket_stop_loss_price":"73500","bracket_stop_trigger_method":"mark_price"});
+        {let db=Connection::open(&dbpath).unwrap();db.execute_batch("CREATE TABLE identity(uid TEXT,pid INTEGER);INSERT INTO identity VALUES('42',7);CREATE TABLE intents(cid TEXT PRIMARY KEY,action TEXT,payload TEXT,status TEXT,created REAL);CREATE TABLE lane_state(k TEXT PRIMARY KEY,v TEXT);").unwrap();
+         db.execute("INSERT INTO intents VALUES(?,'OPEN_LONG',?,'reconciled',100)",params![ec,ep.to_string()]).unwrap();}
+        let j=Journal::open(&dbpath,"42",7,false).unwrap();
+        assert!(j.saved_terminal("42","BTC",&path,ec,&ep,"OPEN_LONG",2).unwrap().is_none());
+        let mut cache=json!({"uid":"42","orders":{}});cache["orders"][format!("BTC:{ec}")]=json!({"order_id":"99","state":"closed","filled":2,"size":5,"side":"buy","action":"OPEN_LONG"});
+        std::fs::write(&path,cache.to_string()).unwrap();use std::os::unix::fs::PermissionsExt;std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o600)).unwrap();
+        let v=j.saved_terminal("42","BTC",&path,ec,&ep,"OPEN_LONG",2).unwrap().unwrap();assert_eq!(v["id"],"99");assert_eq!(v["unfilled_size"],3);
+        assert!(j.saved_terminal("43","BTC",&path,ec,&ep,"OPEN_LONG",2).is_err());assert!(j.saved_terminal("42","BTC",&path,ec,&ep,"OPEN_LONG",3).is_err());
+        let mut modified=ep.clone();modified["limit_price"]="80011".into();assert!(j.saved_terminal("42","BTC",&path,ec,&modified,"OPEN_LONG",2).is_err());
+        j.db.execute("UPDATE intents SET status='submitted_or_unknown' WHERE cid=?",[ec]).unwrap();assert!(j.saved_terminal("42","BTC",&path,ec,&ep,"OPEN_LONG",2).is_err());
+        drop(j);std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]fn recovery_lifecycle_preserves_halt_until_verified_close_and_durable_rearm(){
         let dir=std::env::temp_dir().join(format!("native-recovery-{}",uuid::Uuid::new_v4()));std::fs::create_dir(&dir).unwrap();let path=dir.join("BTC.sqlite3");
