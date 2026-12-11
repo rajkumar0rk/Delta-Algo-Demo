@@ -154,10 +154,22 @@ def stale_socket():
             fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
             assert not any(str(p) in line for line in Path("/proc/net/unix").read_text().splitlines()),"socket_still_bound"
             p.unlink()
+# A retry is not an upgrade of the owners already verified in attempt 3.
+prior_accepted_release=root/"releases/7531f70266848f1de8a6ddd56fb04801b5d18ebd/rust-shadow/delta-rust-engine"
+def accepted_owner(group):
+    name,units,kind,paths,env,cmd,port=group
+    if name not in ("BTC_lead_paper","ETH_lead_paper","BTC_ETH_demo","BTC_R8","ETH_15M","XAUT_R6_R19","XAUT_demo"):return False
+    if not active(units[0]):return False
+    current=exe(units[0])
+    if current!=binary.resolve() and current!=prior_accepted_release.resolve():return False
+    if current==prior_accepted_release.resolve() and name not in ("BTC_lead_paper","ETH_lead_paper","BTC_ETH_demo"):return False
+    args=Path(f"/proc/{pid(units[0])}/cmdline").read_bytes().split(b"\0")
+    if args[1:]!=[str(x).encode() for x in cmd]+[b""]:return False
+    return True
 def cutover(group):
     name,units,kind,paths,env,cmd,port=group
     primary=units[0]
-    if active(primary) and exe(primary)==binary.resolve():
+    if accepted_owner(group):
         wait_health(kind,paths,port,0,[primary],limit=180 if kind=="lead" else 65)
         emit("CUTOVER_ALREADY_ACTIVE",group=name);return
     # Do not touch existing owners if a scratch compatibility test fails.
@@ -227,11 +239,32 @@ groups.append(grp("ETH_15M",ids,"eth",[eth(i) for i in ids],dict(paper,RUST_ETH_
 # public endpoint cannot prevent migration of unrelated healthy paper lanes.
 failed=[];ready=[]
 for g in groups:
-    try:shadow(g);ready.append(g)
+    try:
+        if not accepted_owner(g):shadow(g)
+        ready.append(g)
     except Exception as e:emit("CUTOVER_SCRATCH_FAIL",group=g[0],reason=str(e)[:160]);failed.append(g[0])
-for g in ready:
-    try:cutover(g)
-    except Exception as e:emit("CUTOVER_FAILED",group=g[0],reason=str(e)[:160]);failed.append(g[0])
+# Let existing paper strategies complete naturally; no forced closes,
+# no state edits and no stop while waiting. Recheck each group separately.
+deadline=time.monotonic()+600
+pending=ready[:]
+while pending:
+    deferred=[]
+    for g in pending:
+        try:
+            if not accepted_owner(g) and not all(record(root/r,k)[1] for r,k in g[3]):
+                deferred.append(g);continue
+            cutover(g)
+        except Exception as e:
+            if str(e) in ("owned_or_unresolved_inventory","inventory_changed_during_stop"):
+                deferred.append(g)
+            else:
+                emit("CUTOVER_FAILED",group=g[0],reason=str(e)[:160]);failed.append(g[0])
+    if not deferred:break
+    if time.monotonic()>=deadline:
+        for g in deferred:emit("CUTOVER_DEFERRED",group=g[0],reason="paper_position_not_flat_no_forced_exit");failed.append(g[0])
+        break
+    emit("CUTOVER_WAIT_NATURAL_FLAT",groups=[g[0] for g in deferred])
+    pending=deferred;time.sleep(10)
 if failed:emit("CUTOVER_PAPER_INCOMPLETE",groups=failed)
 # Writers are gated by their actual signal publishers and the existing
 # account-wide flat/ownership checks in cutover().
@@ -242,5 +275,14 @@ for g,dependencies in ((writer,{"BTC_lead_paper","ETH_lead_paper"}),(xaut,{"XAUT
         emit("CUTOVER_WRITER_BLOCKED",group=g[0],reason="dependent_paper_runtime_not_verified");failed.append(g[0]);continue
     try:cutover(g)
     except Exception as e:emit("CUTOVER_FAILED",group=g[0],reason=str(e)[:160]);failed.append(g[0])
+# Verify real native fills even when unrelated paper migration is blocked.
+actual=False
+try:
+    rows=checked("lead-native-fill-audit",root)
+    for row in rows:emit("NATIVE_FILL_AUDIT",**row)
+    actual=len(rows)==2 and all(r.get("verified_entry_orders",0)>0 and r.get("verified_exit_orders",0)>0 for r in rows)
+except Exception as e:emit("NATIVE_FILL_AUDIT_BLOCKED",reason=str(e)[:120])
+if not actual:emit("M12_PENDING",reason="both_native_entry_and_exit_fills_not_yet_verified")
 if failed:sys.exit(3)
-emit("CUTOVER_ALL_NATIVE_OWNERS_ACTIVE",paper_lanes=8,demo_lanes=3,actual_btc_eth_fills_verified=False)
+emit("CUTOVER_ALL_NATIVE_OWNERS_ACTIVE",paper_lanes=8,demo_lanes=3,actual_btc_eth_fills_verified=actual)
+if not actual:sys.exit(4)

@@ -488,6 +488,45 @@ impl Writer{
         self.api.post_lead_once(p.pid,&plan.payload)?;self.generation.fetch_add(1,Ordering::AcqRel);Ok(true)
     }
 }
+/// Read-only acceptance audit of previously executed native orders. Compare
+/// journal terminal evidence with fresh authenticated exchange fills.
+pub fn native_fill_audit(root:&Path)->R<()>{
+    use crate::lead_reconcile::{all_fills,normalize_fill};
+    let(api,uid)=identity(root)?;let pp=products(&api)?;let dir=root.join("shared/lead-lag-subaccount1");
+    for (i,name) in ["BTC","ETH"].iter().enumerate(){
+        let j=Journal::open(&dir.join(format!("{name}.sqlite3")),&uid,pp[i].pid,true)?;
+        let exists:u64=sql(j.db.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='rust_terminal_proofs'",[],|r|r.get(0)))?;
+        let mut records=Vec::new();
+        if exists>0{
+            let mut q=sql(j.db.prepare("SELECT i.cid,i.action,i.payload,i.created,p.payload FROM intents i JOIN rust_terminal_proofs p ON p.cid=i.cid WHERE i.status='reconciled' ORDER BY i.created DESC LIMIT 100"))?;
+            for row in sql(q.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,f64>(3)?,r.get::<_,String>(4)?))))?{
+                let(cid,action,payload,at,proof)=sql(row)?;records.push((cid,action,parse(&payload)?,at,parse(&proof)?));
+            }
+        }
+        let(mut entries,mut exits,mut fills)=(0,0,0);
+        if let Some(first)=records.iter().map(|r|r.3).reduce(f64::min){
+            let rows=all_fills(&api,pp[i].pid,first)?;
+            let mut used=std::collections::HashSet::new();
+            for (cid,action,payload,_,proof) in &records{
+                validate_payload(pp[i].pid,payload)?;
+                let o=&proof["order"];
+                need(o["client_order_id"]==*cid&&int(&o["product_id"])?==pp[i].pid as i64&&o["side"]==payload["side"]&&int(&o["size"])?==int(&payload["size"])?&&matches!(o["state"].as_str(),Some("closed"|"cancelled")),"audit_terminal_identity")?;
+                let oid=id(&o["id"]).ok_or("audit_order_id")?;
+                need(used.insert(oid.clone()),"audit_duplicate_order")?;
+                let mut fresh=Vec::new();
+                for f in &rows{if id(&f["order_id"]).as_ref()==Some(&oid){fresh.push(normalize_fill(f)?);}}
+                let mut saved=Vec::new();for f in proof["fills"].as_array().ok_or("audit_fills_schema")?{saved.push(normalize_fill(f)?);}
+                let sort=|a:&Value,b:&Value|a["fill_id"].as_str().cmp(&b["fill_id"].as_str());
+                fresh.sort_by(sort);saved.sort_by(sort);
+                need(fresh==saved,"native_fill_audit_mismatch")?;
+                let mut qty=0;for f in &fresh{need(f["side"]==payload["side"]&&f["fill_type"]=="normal","audit_fill_side")?;qty+=int(&f["size"])?;}
+                need(qty==int(&o["size"])?-int(&o["unfilled_size"])?,"audit_fill_coverage")?;
+                if qty>0{fills+=fresh.len();match action.as_str(){"OPEN_LONG"|"OPEN_SHORT"=>entries+=1,"CLOSE_LONG"|"CLOSE_SHORT"=>exits+=1,_=>return Err("audit_action".into())}}
+            }
+        }
+        println!("{}",json!({"asset":name,"verified_entry_orders":entries,"verified_exit_orders":exits,"verified_fills":fills,"native_reconciled_records":records.len(),"fresh_exchange_fills":true,"read_only":true,"orders_enabled":false}));
+    }Ok(())
+}
 pub fn shadow(root:&Path)->R<()>{
     let(api,uid)=identity(root)?;let p=products(&api)?;let dir=root.join("shared/lead-lag-subaccount1");
     for (i,name) in ["BTC","ETH"].iter().enumerate(){
