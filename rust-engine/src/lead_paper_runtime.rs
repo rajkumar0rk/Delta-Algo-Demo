@@ -163,7 +163,8 @@ fn respond(mut stream:TcpStream,health:&Value,db:&Connection,s:Spec){
 pub fn run(dir:&Path,root:&Path,asset:&str)->R<()>{
     if std::env::var("RUST_LEAD_PAPER").as_deref()!=Ok("explicit_paper")||std::env::var("TRADING_ENABLED").as_deref()!=Ok("false"){return Err("explicit_paper_only".into());}
     let s=Spec::new(asset)?;let(mut j,mut e)=Journal::open(dir,s)?;
-    let listener=TcpListener::bind(("127.0.0.1",s.port)).map_err(|_|"health_bind")?;listener.set_nonblocking(true).map_err(|_|"health_nonblocking")?;
+    let port=match std::env::var("RUST_PAPER_SHADOW_PORT"){Ok(v) if root.starts_with("/tmp")=>v.parse::<u16>().map_err(|_|"shadow_port")?,Ok(_)=>return Err("shadow_root_required".into()),Err(_)=>s.port};
+    let listener=TcpListener::bind(("127.0.0.1",port)).map_err(|_|"health_bind")?;listener.set_nonblocking(true).map_err(|_|"health_nonblocking")?;
     let sock=UnixDatagram::unbound().map_err(|_|"signal_socket")?;sock.set_nonblocking(true).map_err(|_|"signal_nonblocking")?;
     let signal_path=root.join("shared/lead-lag-subaccount1/production-signals.sock");
     let mut market=Market::default();market.settlements=j.settlements(now())?;let m=Arc::new(Mutex::new(market));
