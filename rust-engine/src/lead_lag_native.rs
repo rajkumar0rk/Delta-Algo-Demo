@@ -3,6 +3,7 @@
 //! active until the private-read scheduler, protective reconciliation and
 //! native runtime acceptance gates have passed.
 use crate::{Asset,Action,lead_lag_execution::{decision,bounded_entry,owned_stop,protection,Protection,actual_required_stop},demo_read::{DemoReader,number,id},reconcile::{Expected,Terminal,Fill,verify}};
+use crate::lead_recovery::{self,Probes,Intent};
 use rusqlite::{Connection,OpenFlags,params,OptionalExtension};
 use serde_json::{Value,json};
 use fs2::FileExt;
@@ -27,7 +28,7 @@ impl Product{
         Ok(Self{asset,pid:pid as u64,tick,maintenance,lot})
     }
 }
-#[derive(Clone,Debug)]pub struct Snapshot{started:f64,finished:f64,position:Value,orders:Vec<Value>,wallet:f64,leverage:f64}
+#[derive(Clone,Debug)]pub struct Snapshot{started:f64,finished:f64,position:Value,orders:Vec<Value>,wallet:f64,leverage:f64,liq_transient:bool}
 impl Snapshot{
     fn size(&self)->R<i64>{let size=int(&self.position["size"])?;need(size.unsigned_abs()<=5,"foreign_inventory")?;Ok(size)}
     fn valid(&self,t:f64)->bool{age(t,self.started,2.)&&self.started<=self.finished&&self.finished<=t}
@@ -48,15 +49,26 @@ fn read_account(api:&DemoReader,p:Product)->R<Snapshot>{
     })?;
     let mut position=if let Some(rows)=raw.as_array(){if rows.is_empty(){json!({"size":0})}else{need(rows.len()==1,"position_schema")?;rows[0].clone()}}else{raw};
     let size=int(&position["size"])?;need(size.unsigned_abs()<=5,"position_identity")?;
+    let mut liq_transient=false;
     if size!=0{
         if position.get("product_id").is_some(){need(int(&position["product_id"])?==p.pid as i64,"position_identity")?;}
-        if position.get("product_id").is_none()||number(&position["liquidation_price"]).is_none(){
-            let all=api.get("/v2/positions/margined","",false)?;
-            let rows=all.as_array().ok_or("margined_position_schema")?;
-            let found:Vec<_>=rows.iter().filter(|r|int(&r["product_id"]).ok()==Some(p.pid as i64)).collect();
-            need(found.len()==1&&int(&found[0]["size"])?==size&&(n(&position["entry_price"])?-n(&found[0]["entry_price"])?).abs()<=1e-6,"margined_position_identity")?;
-            position["product_id"]=json!(p.pid);
-            if number(&position["liquidation_price"]).is_none(){position["liquidation_price"]=found[0]["liquidation_price"].clone();}
+        let missing=|v:&Value|v.is_null()||v.as_str()==Some("");
+        let explicit=position.get("product_id").is_some();
+        if !explicit||missing(&position["liquidation_price"]){
+            match api.get("/v2/positions/margined","",false){
+                Ok(all)=>{
+                    let rows=all.as_array().ok_or("margined_position_schema")?;
+                    let found:Vec<_>=rows.iter().filter(|r|int(&r["product_id"]).ok()==Some(p.pid as i64)).collect();
+                    if found.is_empty()&&explicit&&missing(&position["liquidation_price"]){liq_transient=true;}
+                    else{
+                        need(found.len()==1&&int(&found[0]["size"])?==size&&(n(&position["entry_price"])?-n(&found[0]["entry_price"])?).abs()<=1e-6,"margined_position_identity")?;
+                        position["product_id"]=json!(p.pid);
+                        if missing(&position["liquidation_price"]){position["liquidation_price"]=found[0]["liquidation_price"].clone();liq_transient=missing(&position["liquidation_price"]);}
+                    }
+                },
+                Err(e) if explicit&&missing(&position["liquidation_price"])&&lead_recovery::transient(&e)=>{liq_transient=true;},
+                Err(e)=>return Err(e)
+            }
         }
     }
     let rows=result["result"].as_array().ok_or("orders_schema")?;
@@ -68,7 +80,7 @@ fn read_account(api:&DemoReader,p:Product)->R<Snapshot>{
     let cash=n(&usd[0]["available_balance"])?;need(cash>=0.,"wallet_negative")?;
     let lev=n(&leverage["leverage"])?;
     need(lev==10.,"leverage_not_verified")?;
-    Ok(Snapshot{started,finished:now(),position,orders:rows.clone(),wallet:cash,leverage:lev})
+    Ok(Snapshot{started,finished:now(),position,orders:rows.clone(),wallet:cash,leverage:lev,liq_transient})
 }
 #[derive(Clone,Debug)]pub struct Plan{action:Action,payload:Value,expires:f64,reserve:f64,before:i64}
 pub(crate) fn validate_payload(pid:u64,p:&Value)->R<()>{
@@ -126,6 +138,37 @@ impl Journal{
         let row=sql(self.db.query_row("SELECT cid,action,payload,created FROM intents WHERE status!='reconciled'",[],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,f64>(3)?))).optional())?;
         row.map(|(c,a,p,t)|Ok((c,a,parse(&p)?,t))).transpose()
     }
+    fn recovery_pair(&self,plan:&Value)->R<(Intent,Intent)>{
+        let mut q=sql(self.db.prepare("SELECT cid,action,payload,status,created FROM intents ORDER BY created DESC LIMIT 2"))?;
+        let rows=sql(q.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,f64>(4)?))))?;
+        let mut intents=Vec::new();for row in rows{let(cid,action,payload,status,at)=sql(row)?;intents.push(Intent{cid,action,payload:parse(&payload)?,status,at});}
+        need(intents.len()==2,"recovery_pair_missing")?;
+        let close=intents.remove(0);let entry=intents.remove(0);
+        // Legacy Python temporary-recovery plans do not contain these IDs.
+        // In that case bind only to the exact latest reconciled pair.
+        need((plan["entry_cid"].is_null()||plan["entry_cid"]==entry.cid)&&(plan["close_cid"].is_null()||plan["close_cid"]==close.cid),"recovery_pair_changed")?;
+        Ok((entry,close))
+    }
+    fn recovery_guard(&self,close:&str,t:f64)->R<()>{
+        let exists=sql(self.db.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='auto_recovery_events'",[],|r|r.get::<_,u64>(0)))?;
+        if exists>0{
+            let n=sql(self.db.query_row("SELECT count(*) FROM auto_recovery_events WHERE close_cid=? OR at>?",params![close,t-lead_recovery::REPEAT_WINDOW],|r|r.get::<_,u64>(0)))?;
+            need(n==0,"recovery_repeat_circuit_breaker")?;
+        }Ok(())
+    }
+    fn resume_verified(&self,plan:&Value,proof:&Value,t:f64)->R<()>{
+        need(self.state("auto_recovery")?==*plan&&self.state("halted")?=="protective_stop_unverified"&&self.state("active")?.is_null()&&self.state("halt_after_close")?.is_null()&&self.pending()?==0,"recovery_state_changed")?;
+        let close=proof["close_cid"].as_str().ok_or("recovery_close_id")?;
+        let(entry,c)=self.recovery_pair(plan)?;
+        need(c.cid==close&&proof["entry_cid"]==entry.cid,"recovery_pair_changed")?;
+        self.recovery_guard(close,t)?;
+        let tx=sql(self.db.unchecked_transaction())?;
+        sql(tx.execute_batch("CREATE TABLE IF NOT EXISTS auto_recovery_events(close_cid TEXT PRIMARY KEY,at REAL NOT NULL,reason TEXT NOT NULL,proof TEXT NOT NULL);"))?;
+        sql(tx.execute("INSERT INTO auto_recovery_events VALUES(?,?,?,?)",params![close,t,lead_recovery::REASON,proof.to_string()]))?;
+        sql(tx.execute("INSERT OR REPLACE INTO lane_state VALUES('auto_recovery','null')",[]))?;
+        sql(tx.execute("INSERT OR REPLACE INTO lane_state VALUES('halted','null')",[]))?;
+        sql(tx.commit())?;Ok(())
+    }
     fn terminal_proof_count(&self)->R<u64>{
         let exists=sql(self.db.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='rust_terminal_proofs'",[],|r|r.get::<_,u64>(0)))?;
         if exists==0{return Ok(0);}sql(self.db.query_row("SELECT count(*) FROM rust_terminal_proofs WHERE json_array_length(json_extract(payload,'$.fills'))>0",[],|r|r.get(0)))
@@ -152,7 +195,8 @@ impl Journal{
         if old["entry_cid"]==active["entry_cid"]{return Ok(false);}
         self.store(key,&json!({"entry_cid":active["entry_cid"],"stop_id":oid,"desired":price,"at":t}))?;Ok(true)
     }
-    fn prepare_emergency(&self,active:&Value,payload:&Value,reason:&str,t:f64)->R<()>{
+    fn prepare_emergency(&self,active:&Value,payload:&Value,reason:&str,t:f64)->R<()>{self.prepare_emergency_policy(active,payload,reason,t,false)}
+    fn prepare_emergency_policy(&self,active:&Value,payload:&Value,reason:&str,t:f64,recoverable:bool)->R<()>{
         validate_payload(self.pid,payload)?;
         let size=int(&active["size"])?;
         need(size!=0&&self.state("active")?==*active&&payload["reduce_only"]==true&&payload["size"].as_u64()==Some(size.unsigned_abs())&&payload["side"]==(if size>0{"sell"}else{"buy"})&&self.pending()?==0,"emergency_ownership")?;
@@ -160,8 +204,12 @@ impl Journal{
         let count:u64=sql(tx.query_row("SELECT count(*) FROM intents WHERE status!='reconciled'",[],|r|r.get(0)))?;
         need(count==0,"unresolved_intent")?;
         let prior=self.state("halt_after_close")?;
-        let halt=if prior.is_null(){json!(reason)}else{prior};
+        let halt=if prior.is_null(){json!(reason)}else{prior.clone()};
         sql(tx.execute("INSERT OR REPLACE INTO lane_state VALUES('halt_after_close',?)",[halt.to_string()]))?;
+        let recovery=if recoverable&&prior.is_null()&&reason=="protective_stop_unverified"&&self.state("halted")?.is_null(){
+            json!({"reason":lead_recovery::REASON,"eligible_at":t+lead_recovery::COOLDOWN,"entry_cid":active["entry_cid"],"close_cid":payload["client_order_id"]})
+        }else{Value::Null};
+        sql(tx.execute("INSERT OR REPLACE INTO lane_state VALUES('auto_recovery',?)",[recovery.to_string()]))?;
         sql(tx.execute("INSERT INTO intents VALUES(?,?,?,?,?)",params![payload["client_order_id"].as_str(),if size>0{"CLOSE_LONG"}else{"CLOSE_SHORT"},payload.to_string(),"submitted_or_unknown",t]))?;
         sql(tx.commit())?;Ok(())
     }
@@ -181,6 +229,13 @@ impl Journal{
             if !halt.is_null(){
                 sql(tx.execute("INSERT OR REPLACE INTO lane_state VALUES('halted',?)",[halt.to_string()]))?;
                 sql(tx.execute("INSERT OR REPLACE INTO lane_state VALUES('halt_after_close','null')",[]))?;
+                let mut plan=self.state("auto_recovery")?;
+                if plan["reason"]==lead_recovery::REASON&&plan["close_cid"]==cid&&halt=="protective_stop_unverified"&&proof.is_some(){
+                    plan["eligible_at"]=json!(now()+lead_recovery::COOLDOWN);
+                    sql(tx.execute("INSERT OR REPLACE INTO lane_state VALUES('auto_recovery',?)",[plan.to_string()]))?;
+                }else if !plan.is_null(){
+                    sql(tx.execute("INSERT OR REPLACE INTO lane_state VALUES('auto_recovery','null')",[]))?;
+                }
             }
         }
         sql(tx.commit())?;Ok(())
@@ -189,7 +244,7 @@ impl Journal{
 /// Native authenticated mutation session. Must be constructed only after
 /// both existing BTC/ETH owner locks have been obtained. No CLI invokes it
 /// yet: full native runtime and protective exit reconciliation are separate.
-pub struct Writer{api:DemoReader,products:[Product;2],journals:[Journal;2],_locks:Vec<File>,generation:Arc<AtomicU64>}
+pub struct Writer{api:DemoReader,products:[Product;2],journals:[Journal;2],_locks:Vec<File>,generation:Arc<AtomicU64>,recovery:[Probes;2]}
 fn lock(path:&Path)->R<File>{
     let f=OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(path).map_err(|_|"owner_lock_open")?;
     f.try_lock_exclusive().map_err(|_|"owner_lock_busy")?;Ok(f)
@@ -212,7 +267,48 @@ impl Writer{
         let(api,uid)=identity(root)?;let products=products(&api)?;
         for a in ["btc","eth"]{locks.push(lock(&root.join("shared/state/demo").join(format!("account_{uid}_{a}usd_runner.lock")))?);}
         let journals=[Journal::open(&dir.join("BTC.sqlite3"),&uid,products[0].pid,false)?,Journal::open(&dir.join("ETH.sqlite3"),&uid,products[1].pid,false)?];
-        Ok(Self{api,products,journals,_locks:locks,generation:Arc::new(AtomicU64::new(0))})
+        Ok(Self{api,products,journals,_locks:locks,generation:Arc::new(AtomicU64::new(0)),recovery:std::array::from_fn(|_|Probes::default())})
+    }
+    /// Three independent authenticated probes, spaced by five seconds.
+    /// Nothing is transmitted on recovery; even successful rearm returns
+    /// before strategy admission, forcing a new snapshot on the next cycle.
+    fn recover_current(&mut self,i:usize,transport_ready:bool)->R<&'static str>{
+        let j=&self.journals[i];let p=self.products[i];let plan=j.state("auto_recovery")?;
+        if plan.is_null(){self.recovery[i].reset();return Ok("no_recovery");}
+        if j.state("halted")?!="protective_stop_unverified"||plan["reason"]!=lead_recovery::REASON||!j.state("active")?.is_null()||!j.state("halt_after_close")?.is_null()||j.pending()?>0{
+            self.recovery[i].reset();return Ok("halted_recovery_ineligible");
+        }
+        let eligible=n(&plan["eligible_at"])?;
+        let t=now();
+        if !transport_ready{self.recovery[i].failed();return Ok("recovery_transport_unavailable");}
+        if !self.recovery[i].due(t,eligible){return Ok("recovery_cooldown_or_probe_wait");}
+        self.recovery[i].start(t);
+        let result=(||->R<(Value,u64,Snapshot)>{
+            let(entry,close)=j.recovery_pair(&plan)?;j.recovery_guard(&close.cid,t)?;
+            let g=self.generation.load(Ordering::Acquire);
+            self.api.identity()?;
+            let rows=self.api.get("/v2/positions/margined","",false)?;
+            for row in rows.as_array().ok_or("recovery_margined_schema")?{
+                if int(&row["product_id"])?==p.pid as i64{need(int(&row["size"])?==0,"recovery_foreign_position")?;}
+            }
+            let proof=lead_recovery::read_pair(&self.api,p.pid,&entry,&close)?;
+            // Final scoped snapshot after history reads, not before them.
+            let s=read_account(&self.api,p)?;
+            need(g==self.generation.load(Ordering::Acquire)&&s.valid(now()),"recovery_stale_snapshot")?;
+            need(s.size()?==0&&s.orders.is_empty(),"recovery_foreign_position_or_orders")?;
+            Ok((proof,g,s))
+        })();
+        let(proof,g,s)=match result{Ok(v)=>v,Err(e)=>{
+            self.recovery[i].failed();
+            if e.starts_with("journal_"){return Err(e);}
+            if lead_recovery::transient(&e){return Ok("recovery_read_retry");}
+            j.store("halted",&json!("auto_recovery_integrity_failure"))?;
+            j.store("last_failure",&json!({"at":now(),"reason":e}))?;
+            return Ok("halted_recovery_integrity");
+        }};
+        if !self.recovery[i].success(proof.clone()){return Ok("recovery_probe_verified");}
+        if g!=self.generation.load(Ordering::Acquire)||!s.valid(now()){self.recovery[i].failed();return Ok("recovery_stale_snapshot");}
+        j.resume_verified(&plan,&proof,now())?;self.recovery[i].reset();Ok("recovery_resumed")
     }
     /// Protective lifecycle. No deployed CLI invokes this method yet.
     pub fn protect_current(&mut self,asset:Asset,mark:Option<(f64,f64)>)->R<&'static str>{
@@ -277,7 +373,18 @@ impl Writer{
                 need(g==self.generation.load(Ordering::Acquire)&&fresh.valid(now())&&fresh.size()?==size&&n(&fresh.position["entry_price"])?==n(&active["entry"])?,"emergency_position_changed")?;
                 let cid=format!("llb-{}",&uuid::Uuid::new_v4().simple().to_string()[..24]);
                 let payload=json!({"product_id":p.pid,"size":size.unsigned_abs(),"side":if size>0{"sell"}else{"buy"},"order_type":"market_order","reduce_only":true,"client_order_id":cid});
-                j.prepare_emergency(&active,&payload,"protective_stop_unverified",now())?;
+                // Only absent liquidation evidence, not malformed/unsafe
+                // stops or foreign inventory, qualifies for automatic rearm.
+                let recoverable=snap.liq_transient&&fresh.liq_transient&&liq.is_none()
+                    &&active["emergency"]!=true&&j.state("halt_after_close")?.is_null()
+                    &&snap.orders.len()==1&&owned_stop(&snap.orders[0],&active,p.pid as i64)
+                    &&fresh.orders.len()==1&&owned_stop(&fresh.orders[0],&active,p.pid as i64)
+                    &&number(&fresh.orders[0]["stop_price"]).is_some_and(|x|x>0.);
+                // If liquidation evidence has recovered, run protection again
+                // rather than sending the obsolete missing-evidence exit.
+                if snap.liq_transient&&!fresh.liq_transient{return Ok("recheck_recovered_liquidation_evidence");}
+                if fresh.orders.len()>1||fresh.orders.first().is_some_and(|o|!owned_stop(o,&active,p.pid as i64)){j.store("halted",&json!("foreign_order_before_emergency"))?;return Ok("halted_foreign");}
+                j.prepare_emergency_policy(&active,&payload,"protective_stop_unverified",now(),recoverable)?;
                 need(g==self.generation.load(Ordering::Acquire)&&fresh.valid(now()),"emergency_evidence_expired_after_commit")?;
                 self.api.post_lead_once(p.pid,&payload)?;
                 Ok("reconcile_emergency_close")
@@ -358,7 +465,7 @@ pub fn shadow(root:&Path)->R<()>{
 #[cfg(test)]mod tests{use super::*;
     fn p()->Product{Product{asset:Asset::Btc,pid:7,tick:0.5,maintenance:0.5,lot:0.001}}
     fn inputs()->(Snapshot,Value,Value){
-        let s=Snapshot{started:99.5,finished:99.8,position:json!({"size":0}),orders:vec![],wallet:100.,leverage:10.};
+        let s=Snapshot{started:99.5,finished:99.8,position:json!({"size":0}),orders:vec![],wallet:100.,leverage:10.,liq_transient:false};
         let h=json!({"latest_live":{"mode":"synchronized_l1","binance_bid":80151.,"binance_ask":80152.,"delta_bid":80000.,"delta_ask":80001.,"signal_observed_at":99.8,"skew_s":0.},"connected":{"binance_book":true,"delta":true},"loop_age_s":0.1,"binance_book_age_s":0.2,"market":{"quote_age_s":0.2}});
         let q=json!({"bid":80000.,"ask":80001.,"bid_size":5.,"ask_size":5.,"timestamp":99.8});(s,h,q)
     }
@@ -491,7 +598,10 @@ pub fn run(root:&Path)->R<()>{
                     crate::lead_reconcile::Outcome::NoIntent=>"no_intent",crate::lead_reconcile::Outcome::AwaitEvidence=>"await_evidence",crate::lead_reconcile::Outcome::AwaitBracket=>"await_bracket",crate::lead_reconcile::Outcome::CancelOwnedStop{..}=>"cancel_owned_stop",crate::lead_reconcile::Outcome::Halt{..}=>"halt",crate::lead_reconcile::Outcome::Settle{..}=>"settled"}));}
                 let mark=quotes.lock().ok().and_then(|q|q.mark(name,now()));
                 let risk=w.protect_current(a,mark)?;
-                if !matches!(risk,"flat"|"protection_verified"){return Ok(risk.into());}
+                if !matches!(risk,"flat"|"protection_verified"){w.recovery[i].failed();return Ok(risk.into());}
+                if !w.journals[i].state("auto_recovery")?.is_null(){
+                    return Ok(w.recover_current(i,private.load(Ordering::Acquire)&&receiver_alive.load(Ordering::Acquire))?.into());
+                }
                 let j=&w.journals[i];
                 if !j.state("halted")?.is_null()||!j.state("halt_after_close")?.is_null()||!j.state("auto_recovery")?.is_null(){return Ok("halted".into());}
                 if !receiver_alive.load(Ordering::Acquire)||!private.load(Ordering::Acquire){return Ok("transport_unverified".into());}
@@ -501,10 +611,10 @@ pub fn run(root:&Path)->R<()>{
                 let did=w.submit_refresh(a,||if private.load(Ordering::Acquire)&&receiver_alive.load(Ordering::Acquire){market_latest(a,&signals,&quotes)}else{None})?;
                 Ok(if did{"submitted_reconcile"}else{"ready_no_intent"}.into())
             })();
-            let (status,error)=match result{Ok(s)=>(s,None),Err(e)=>{if e.starts_with("journal_"){return Err(e);}("blocked".into(),Some(e))}};
+            let (status,error)=match result{Ok(s)=>(s,None),Err(e)=>{w.recovery[i].failed();if e.starts_with("journal_"){return Err(e);}("blocked".into(),Some(e))}};
             if last[i]!=status{eprintln!("LEAD_RUNTIME {name} {status}");last[i]=status.clone();}
             let j=&w.journals[i];let active=j.state("active")?;let pending=j.pending()?>0;
-            lanes[i]=json!({"status":status,"error":error,"owned_size":if active.is_null(){0}else{int(&active["size"])?},"pending":pending,"worker_alive":true,"halted":!j.state("halted")?.is_null(),"actual_fills_verified":j.terminal_proof_count()?>0&&!pending,"native_terminal_fill_proofs":j.terminal_proof_count()?,"demo_quote_age":quotes.lock().ok().and_then(|q|q.snapshot(name,now()).and_then(|(v,_)|number(&v["timestamp"]).map(|x|now()-x)))});
+            lanes[i]=json!({"status":status,"error":error,"owned_size":if active.is_null(){0}else{int(&active["size"])?},"pending":pending,"worker_alive":true,"halted":!j.state("halted")?.is_null(),"actual_fills_verified":j.terminal_proof_count()?>0&&!pending,"native_terminal_fill_proofs":j.terminal_proof_count()?,"recovery_probes":w.recovery[i].count,"recovery_eligible_at":j.state("auto_recovery")?["eligible_at"],"demo_quote_age":quotes.lock().ok().and_then(|q|q.snapshot(name,now()).and_then(|(v,_)|number(&v["timestamp"]).map(|x|now()-x)))});
             next[i]=Instant::now()+Duration::from_millis(if lanes[i]["status"]=="blocked"{1500}else{750});
         }
         health_file(&dir,&json!({"at":now(),"mode":"demo","runtime":"rust","order_writing_enabled":true,"account":"Subaccount 1","signal_source":"binance_delta_production_l1","demo_quote_role":"execution_safety_only","streaming_execution":true,"shared_signal_stream":true,"signal_revision":12,"signal_receiver_alive":receiver_alive.load(Ordering::Acquire),"private_authenticated_heartbeat":private.load(Ordering::Acquire),"signal_interval_ms":50,"account_read_interval_ms":750,"lanes":{"BTC":lanes[0],"ETH":lanes[1]}}))?;

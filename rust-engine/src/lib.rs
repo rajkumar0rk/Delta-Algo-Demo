@@ -184,3 +184,5 @@ mod tests{
 pub mod lead_paper_runtime;
 
 pub mod eth_runtime;
+
+pub mod lead_recovery;

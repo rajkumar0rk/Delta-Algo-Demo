@@ -20,7 +20,7 @@ pub struct Evidence{pub order:Value,pub fills:Vec<Value>}
 fn match_order(o:&Value,pid:u64,cid:&str,p:&Value)->R<()>{
     need(o["client_order_id"]==cid&&i(&o["product_id"])?==pid as i64&&o["side"]==p["side"]&&i(&o["size"])?==i(&p["size"])?,"terminal_order_identity")
 }
-fn original(api:&DemoReader,pid:u64,cid:&str,p:&Value,created:f64)->R<Option<Value>>{
+pub(crate) fn original(api:&DemoReader,pid:u64,cid:&str,p:&Value,created:f64)->R<Option<Value>>{
     match api.get(&format!("/v2/orders/client_order_id/{cid}"),"",false){
         Ok(o)=>{match_order(&o,pid,cid,p)?;return Ok(Some(o));},
         Err(e) if matches!(e.as_str(),"HTTP_400:/v2/orders/client_order_id/:id:order_not_found"|"HTTP_404:/v2/orders/client_order_id/:id:order_not_found")=>{},
@@ -68,20 +68,25 @@ pub fn read_proof(api:&DemoReader,pid:u64,cid:&str,p:&Value,created:f64)->R<Opti
         need(seen.insert(cursor.clone()),"fills_cursor")?;
     }Err("fills_page_limit".into())
 }
+pub(crate) fn all_fills(api:&DemoReader,pid:u64,created:f64)->R<Vec<Value>>{
+    let mut rows=BTreeMap::<String,Value>::new();let mut cursor=String::new();let mut seen=HashSet::new();let mut complete=false;
+    for _ in 0..40{
+        let q=format!("?product_ids={pid}&start_time={}&page_size=50{}",((created-1.)*1e6) as u64,if cursor.is_empty(){String::new()}else{format!("&after={}",urlencoding::encode(&cursor))});
+        let v=api.get("/v2/fills",&q,true)?;let a=v["result"].as_array().ok_or("fills_schema")?;
+        for f in a{need(i(&f["product_id"])?==pid as i64,"fill_product")?;let fid=id(&f["id"])?;if let Some(old)=rows.insert(fid,f.clone()){need(old==*f,"conflicting_fill")?;}}
+        need(v["meta"].as_object().is_some_and(|m|m.contains_key("after")),"fills_pagination_schema")?;
+        cursor=match &v["meta"]["after"]{Value::Null=>String::new(),Value::String(s) if !s.is_empty()=>s.clone(),_=>return Err("fills_cursor_schema".into())};if cursor.is_empty(){need(a.len()<50,"fills_full_page")?;complete=true;break;}need(seen.insert(cursor.clone()),"fills_cursor")?;
+    }
+    need(complete,"fills_page_limit")?;
+    Ok(rows.into_values().collect())
+}
 /// An already-flat position must have a complete chronological authenticated
 /// fill trail. An unknown external close is recorded but hard-halted.
 pub fn flat_exit_proof(api:&DemoReader,pid:u64,active:&Value,p:&Value,created:f64)->R<Value>{
     let cid=active["entry_cid"].as_str().ok_or("entry_cid")?;
     let Some(entry)=read_proof(api,pid,cid,p,created)?else{return Err("entry_proof_missing".into());};
-    let oid=id(&entry.order["id"])?;let mut rows=BTreeMap::<String,Value>::new();let mut cursor=String::new();let mut seen=HashSet::new();let mut complete=false;
-    for _ in 0..40{
-        let q=format!("?product_ids={pid}&start_time={}&page_size=50{}",((created-1.)*1e6) as u64,if cursor.is_empty(){String::new()}else{format!("&after={}",urlencoding::encode(&cursor))});
-        let v=api.get("/v2/fills",&q,true)?;let a=v["result"].as_array().ok_or("fills_schema")?;
-        for f in a{need(i(&f["product_id"])?==pid as i64,"fill_product")?;let fid=id(&f["id"])?;if let Some(old)=rows.insert(fid,f.clone()){need(old==*f,"conflicting_fill")?;}}
-        cursor=v["meta"]["after"].as_str().unwrap_or("").to_owned();if cursor.is_empty(){need(a.len()<50,"fills_full_page")?;complete=true;break;}need(seen.insert(cursor.clone()),"fills_cursor")?;
-    }
-    need(complete,"fills_page_limit")?;
-    let proof=flat_sequence(pid,active,&oid,rows.into_values().collect(),created)?;
+    let oid=id(&entry.order["id"])?;let rows=all_fills(api,pid,created)?;
+    let proof=flat_sequence(pid,active,&oid,rows,created)?;
     if proof["reason"]=="native_stop_verified"{
         let stop=id(&active["stop_id"])?;let o=api.get(&format!("/v2/orders/{stop}"),"",false)?;
         need(owned_stop(&o,active,pid as i64)&&matches!(o["state"].as_str(),Some("closed"|"cancelled"))&&i(&o["size"])?-i(&o["unfilled_size"])?==i(&active["size"])?.abs(),"native_stop_fill_unverified")?;
