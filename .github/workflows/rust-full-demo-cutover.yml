@@ -22,7 +22,7 @@ jobs:
       - name: Verify explicit request and build tested release
         working-directory: rust-engine
         run: |
-          python3 -c 'import json; assert json.load(open("activation/full-demo-20261211.json"))=={"activate":True,"mode":"demo","paper":True,"validated_source":"6cf360c925bfbfe0e7e848b02a0495ab95580c40","attempt":2}'
+          python3 -c 'import json; assert json.load(open("activation/full-demo-20261211.json"))=={"activate":True,"mode":"demo","paper":True,"validated_source":"6cf360c925bfbfe0e7e848b02a0495ab95580c40","attempt":3}'
           python3 -m py_compile tools/full_cutover.py
           cargo test
           cargo build --release

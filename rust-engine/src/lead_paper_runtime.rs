@@ -50,7 +50,7 @@ impl Journal{
         sql(tx.commit())?;e.events.clear();Ok(())
     }
 }
-#[derive(Default)]struct Market{quote:Option<Quote>,binance:Option<Quote>,mark:Option<(f64,f64)>,marks:VecDeque<(f64,f64)>,rates:BTreeMap<String,Value>,latest_rate:Option<Value>,settlements:BTreeMap<String,Value>,product:Option<(f64,Value)>}
+#[derive(Default)]struct Market{quote:Option<Quote>,binance:Option<Quote>,mark:Option<(f64,f64)>,marks:VecDeque<(f64,f64)>,rates:BTreeMap<String,Value>,latest_rate:Option<Value>,settlements:BTreeMap<String,Value>,product:Option<(f64,Value)>,funding_subscribed:bool,funding_heartbeats:u64,funding_accepted:u64,funding_rejected:u64,funding_seen:u64,funding_last_reject_age:Option<f64>,funding_last_error:Option<String>}
 impl Market{
     fn accept(&mut self,s:Spec,v:&Value,t:f64,source:usize)->bool{
         if source==s.source||source==2{
@@ -75,7 +75,7 @@ impl Market{
             if self.latest_rate.as_ref().and_then(|v|n(&v["rate_at"])).is_none_or(|old|at>=old){self.latest_rate=Some(r);}return true;
         }false
     }
-    fn disconnect(&mut self,source:usize,s:Spec){if source==s.source{self.binance=None;}else if source==2{self.quote=None;self.mark=None;self.marks.clear();}else{self.latest_rate=None;}}
+    fn disconnect(&mut self,source:usize,s:Spec){if source==s.source{self.binance=None;}else if source==2{self.quote=None;self.mark=None;self.marks.clear();}else{self.latest_rate=None;self.funding_subscribed=false;}}
     fn settle(&mut self,t:f64)->Vec<(String,Value)>{
         let due:Vec<_>=self.rates.iter().filter(|(_,r)|n(&r["due"]).is_some_and(|d|t>=d)).map(|(k,_)|k.clone()).collect();
         let mut out=Vec::new();
@@ -95,7 +95,7 @@ impl Market{
             if 0.<m&&m<im&&im<1.&&(0.0..0.01).contains(&fee)&&mark.is_some_and(|v|v*qty>0.&&v*qty<=th){Some(json!({"maintenance":m,"initial":im,"threshold":th,"fee":fee}))}else{None}
         });
         let rate=self.latest_rate.as_ref().unwrap_or(&Value::Null);
-        json!({"terms":terms,"interval":rate["interval"],"next_due":rate["due"],"rate_at":rate["rate_at"],"mark":mark,"mark_at":self.mark.map(|x|x.0),"product_at":self.product.as_ref().map(|x|x.0),"settlements":self.settlements})
+        json!({"terms":terms,"interval":rate["interval"],"next_due":rate["due"],"rate_at":rate["rate_at"],"mark":mark,"mark_at":self.mark.map(|x|x.0),"product_at":self.product.as_ref().map(|x|x.0),"settlements":self.settlements,"funding_stream":{"subscribed":self.funding_subscribed,"heartbeats":self.funding_heartbeats,"accepted":self.funding_accepted,"rejected":self.funding_rejected,"messages":self.funding_seen,"last_reject_age_s":self.funding_last_reject_age,"last_error":self.funding_last_error}})
     }
 }
 fn live(s:Spec,b:Option<Quote>,d:Option<Quote>,t:f64)->Value{
@@ -111,31 +111,41 @@ fn feed(s:Spec,source:usize,market:Arc<Mutex<Market>>,stop:Arc<AtomicBool>){
             let mut ws=production_ws::connect(source,ports[idx])?;
             if source>=2{
                 let channels=if source==2{json!([{"name":"ob_l1","symbols":[s.symbol]},{"name":"mark_price","symbols":[format!("MARK:{}",s.symbol)]}])}else{json!([{"name":"funding_rate","symbols":[s.symbol]}])};
-                production_ws::send(&mut ws,json!({"type":"subscribe","payload":{"channels":channels}}))?;
                 if ports[idx]==443{production_ws::send(&mut ws,json!({"type":"enable_heartbeat"}))?;}
+                production_ws::send(&mut ws,json!({"type":"subscribe","payload":{"channels":channels}}))?;
             }
-            let mut last=Instant::now();let mut heartbeat=Instant::now();let mut subscribed=source!=3;
+            let mut last=Instant::now();let mut heartbeat=Instant::now();let ack_deadline=Instant::now()+Duration::from_secs(35);let mut subscribed=source!=3;
             while !stop.load(Ordering::Acquire){
                 match ws.read(){
                     Ok(Message::Text(raw))=>{let t=now();let v:Value=serde_json::from_str(&raw).map_err(|_|"ws_json")?;
                         if v["type"]=="error"||v["success"]==false{return Err("subscription_rejected".into());}
                         if source==3{
-                            if v["type"]=="heartbeat"{heartbeat=Instant::now();}
+                            if v["type"]=="heartbeat"{heartbeat=Instant::now();let mut m=market.lock().map_err(|_|"market_lock")?;m.funding_heartbeats+=1;}
                             if v["type"]=="subscriptions"{
                                 subscribed=v["channels"].as_array().is_some_and(|a|a.iter().any(|c|c["name"]=="funding_rate"&&(c["error"].is_null()||c["error"]==false||c["error"]=="")&&c["symbols"].as_array().is_some_and(|z|z.iter().any(|x|x==s.symbol))));
                                 if !subscribed{return Err("funding_subscription_rejected".into());}
+                                let mut m=market.lock().map_err(|_|"market_lock")?;m.funding_subscribed=true;m.funding_last_error=None;
                             }
                         }
-                        if subscribed&&market.lock().map_err(|_|"market_lock")?.accept(s,&v,t,source){last=Instant::now();delay=1;}
+                        if subscribed{
+                            let mut m=market.lock().map_err(|_|"market_lock")?;
+                            let accepted=m.accept(s,&v,t,source);
+                            if source==3&&v["type"]=="funding_rate"&&v["sy"]==s.symbol{
+                                m.funding_seen+=1;
+                                if accepted{m.funding_accepted+=1;}else{m.funding_rejected+=1;m.funding_last_reject_age=stamp(&v["ts"]).map(|a|t-a);}
+                            }
+                            if accepted{last=Instant::now();delay=1;}
+                        }
                     },Ok(Message::Close(_))=>return Err("closed".into()),Ok(_)=>{},
                     Err(Error::Io(e)) if matches!(e.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::TimedOut)=>{},Err(_)=>return Err("read_failed".into())
                 }
+                if source==3&&!subscribed&&Instant::now()>=ack_deadline{return Err("funding_subscription_unconfirmed".into());}
                 if (source==3&&heartbeat.elapsed()>Duration::from_secs(35))||(source!=3&&last.elapsed()>Duration::from_secs(10)){return Err("feed_silence".into());}
             }let _=ws.close(None);Ok(())
         })();
         if let Ok(mut m)=market.lock(){m.disconnect(source,s);}
         if stop.load(Ordering::Acquire){break;}
-        let reason=result.err().unwrap_or_else(||"feed_ended".into());eprintln!("LEAD_PAPER_FEED {reason}");
+        let reason=result.err().unwrap_or_else(||"feed_ended".into());if source==3{if let Ok(mut m)=market.lock(){m.funding_last_error=Some(reason.clone());}}eprintln!("LEAD_PAPER_FEED {reason}");
         let denied=matches!(reason.as_str(),"HTTP_403"|"HTTP_429"|"subscription_rejected"|"funding_subscription_rejected");if !denied{idx=(idx+1)%ports.len();}
         for _ in 0..if denied{1200}else{delay*10}{if stop.load(Ordering::Acquire){break;}std::thread::sleep(Duration::from_millis(100));}delay=(delay*2).min(30);
     }
@@ -190,7 +200,7 @@ pub fn run(dir:&Path,root:&Path,asset:&str)->R<()>{
         let packet=json!({"v":1,"asset":s.name,"epoch":epoch,"seq":seq,"published_at":now(),"evaluated_at":t,"live":l,"binance_at":if valid{b.map(|q|q.at)}else{None},"delta_at":if valid{d.map(|q|q.at)}else{None},"connected":connected});
         if sock.send_to(packet.to_string().as_bytes(),&signal_path).is_ok(){sent+=1;}else{dropped+=1;}
         let mut lane=serde_json::to_value(&e.state).map_err(|_|"state_encode")?;lane["id"]=s.id.into();
-        let health=json!({"service":format!("{}-cross-exchange-lead-lag",s.name),"runtime":"rust","paper_only":true,"trading_enabled":false,"model":"observed_executable_l1","actual_exchange_fills":false,"actual_exchange_funding":false,"actual_exchange_liquidation":false,"positions":usize::from(e.state.position.is_some()),"reserved_margin_usd":e.state.position.as_ref().map_or(0.,|p|p.margin),"lanes":[lane],"latest_live":l,"connected":connected,"errors":{},"loop_age_s":0.,"binance_book_age_s":b.map(|q|t-q.at),"market":{"quote_age_s":d.map(|q|t-q.at),"mark_age_s":n(&ev["mark_at"]).map(|x|t-x),"funding_age_s":n(&ev["rate_at"]).map(|x|t-x),"product_age_s":n(&ev["product_at"]).map(|x|t-x)},"shared_signal_stream":{"version":1,"sequence":seq,"sent":sent,"dropped":dropped,"last_publish_at":t},"entry_spread":if s.asset==Asset::Btc{100.}else{0.00125},"exit_spread":if s.asset==Asset::Btc{25.}else{0.0003125}});
+        let health=json!({"service":format!("{}-cross-exchange-lead-lag",s.name),"runtime":"rust","paper_only":true,"trading_enabled":false,"model":"observed_executable_l1","actual_exchange_fills":false,"actual_exchange_funding":false,"actual_exchange_liquidation":false,"positions":usize::from(e.state.position.is_some()),"reserved_margin_usd":e.state.position.as_ref().map_or(0.,|p|p.margin),"lanes":[lane],"latest_live":l,"connected":connected,"errors":{},"funding_stream":ev["funding_stream"],"loop_age_s":0.,"binance_book_age_s":b.map(|q|t-q.at),"market":{"quote_age_s":d.map(|q|t-q.at),"mark_age_s":n(&ev["mark_at"]).map(|x|t-x),"funding_age_s":n(&ev["rate_at"]).map(|x|t-x),"product_age_s":n(&ev["product_at"]).map(|x|t-x)},"shared_signal_stream":{"version":1,"sequence":seq,"sent":sent,"dropped":dropped,"last_publish_at":t},"entry_spread":if s.asset==Asset::Btc{100.}else{0.00125},"exit_spread":if s.asset==Asset::Btc{25.}else{0.0003125}});
         if let Ok((stream,_))=listener.accept(){respond(stream,&health,&j.db,s);}
         std::thread::sleep(Duration::from_millis(50).saturating_sub(started.elapsed()));
     }Ok(())

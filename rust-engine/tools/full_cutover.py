@@ -123,7 +123,7 @@ def shadow(group):
         proc=subprocess.Popen(args,env=e,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,text=True)
         ok=False
         try:
-            end=time.monotonic()+45
+            end=time.monotonic()+(180 if kind=="lead" else 60)
             while time.monotonic()<end and proc.poll() is None:
                 try:
                     if verify_health(kind,paths,checkport,started,scratch):ok=True;break
@@ -132,7 +132,7 @@ def shadow(group):
         finally:
             if not ok and kind=="lead":
                 try:
-                    h=http(checkport);emit("CUTOVER_SCRATCH_HEALTH",group=name,connected=h.get("connected"),market=h.get("market"))
+                    h=http(checkport);emit("CUTOVER_SCRATCH_HEALTH",group=name,connected=h.get("connected"),market=h.get("market"),funding_stream=h.get("funding_stream"))
                 except Exception:pass
             if proc.poll() is None:proc.terminate()
             try:_,err=proc.communicate(timeout=12)
@@ -158,6 +158,7 @@ def cutover(group):
     name,units,kind,paths,env,cmd,port=group
     primary=units[0]
     if active(primary) and exe(primary)==binary.resolve():
+        wait_health(kind,paths,port,0,[primary],limit=180 if kind=="lead" else 65)
         emit("CUTOVER_ALREADY_ACTIVE",group=name);return
     # Do not touch existing owners if a scratch compatibility test fails.
     if kind in ("writer","xaut"):
@@ -181,7 +182,7 @@ def cutover(group):
         ctl("daemon-reload")
         assert str(binary) in ctl("show",primary,"-p","ExecStart","--value")
         started=time.time();activated=True;ctl("start",primary)
-        wait_health(kind,paths,port,started,[primary])
+        wait_health(kind,paths,port,started,[primary],limit=180 if kind=="lead" else 65)
         assert exe(primary)==binary.resolve(),"wrong_binary"
         assert all(record(root/p,k)[0]>=b[0] for (p,k),b in zip(paths,before)),"history_loss"
         for other in units[1:]:assert not active(other),"duplicate_owner"
@@ -222,22 +223,23 @@ ids=["ETH_futures_paper15m","ETH_futures_paper15m_3atr_2r","ETH_futures_paper15m
 mode=env_value(find_unit(lanes,ids[0]),"MARGIN_MODE")
 assert mode in ("isolated","portfolio"),"legacy_margin_mode_unverified"
 groups.append(grp("ETH_15M",ids,"eth",[eth(i) for i in ids],dict(paper,RUST_ETH_PAPER="explicit_paper",MARGIN_MODE=mode),["eth-paper-run",root,"--enable-paper-only"]))
-# Require all paper copies to pass before stopping any authoritative owner.
-failed=[]
+# Validate each independent paper owner before changing it. A denied
+# public endpoint cannot prevent migration of unrelated healthy paper lanes.
+failed=[];ready=[]
 for g in groups:
-    try:shadow(g)
+    try:shadow(g);ready.append(g)
     except Exception as e:emit("CUTOVER_SCRATCH_FAIL",group=g[0],reason=str(e)[:160]);failed.append(g[0])
-if failed:
-    emit("CUTOVER_BLOCKED",groups=failed,services_changed=False);sys.exit(3)
-for g in groups:
+for g in ready:
     try:cutover(g)
     except Exception as e:emit("CUTOVER_FAILED",group=g[0],reason=str(e)[:160]);failed.append(g[0])
-if failed:
-    emit("CUTOVER_PAPER_INCOMPLETE",groups=failed);sys.exit(3)
-# Activate writers last; all production publishers have passed.
+if failed:emit("CUTOVER_PAPER_INCOMPLETE",groups=failed)
+# Writers are gated by their actual signal publishers and the existing
+# account-wide flat/ownership checks in cutover().
 writer=("BTC_ETH_demo",["delta-algo-demo-lead-lag-subaccount1.service"],"writer",[(f"shared/lead-lag-subaccount1/{a}.sqlite3","writer") for a in ("BTC","ETH")],dict(MODE="demo",RUST_LEAD_WRITER="explicit_demo"),["lead-demo-run",root,"--enable-demo-orders"],None)
 xaut=("XAUT_demo",["delta-algo-demo-xaut-r19-subaccount1.service"],"xaut",[("shared/xaut-r19-subaccount1/XAUT.sqlite3","xaut")],dict(MODE="demo",RUST_XAUT_ORDER_WRITER="explicit_demo"),["xaut-demo",root,"--enable-demo-orders"],None)
-for g in (writer,xaut):
+for g,dependencies in ((writer,{"BTC_lead_paper","ETH_lead_paper"}),(xaut,{"XAUT_R6_R19"})):
+    if dependencies.intersection(failed):
+        emit("CUTOVER_WRITER_BLOCKED",group=g[0],reason="dependent_paper_runtime_not_verified");failed.append(g[0]);continue
     try:cutover(g)
     except Exception as e:emit("CUTOVER_FAILED",group=g[0],reason=str(e)[:160]);failed.append(g[0])
 if failed:sys.exit(3)
