@@ -81,7 +81,7 @@ def lane_model(root,active,now):
         pos=dict(symbol="XAUTUSD",size=a["side"],contracts=1,side="buy" if a["side"]==1 else "sell",entry=a["price"])
     return dict(id=ID,label="XAUT · Flow Reversal R19 · Subaccount 1",asset="XAUT",market="futures",timeframe="15s",
         execution="futures_order",paper=False,order_writes=True,account="Subaccount 1",service=UNIT,
-        service_state="active" if active else "inactive",service_substate=status,state=state,heartbeat_age_seconds=age,
+        service_state="active" if active else "inactive",service_substate=status,state=state,runtime=h.get("runtime","python") if h else None,heartbeat_age_seconds=age,
         last_heartbeat_utc=stamp(now-age) if age is not None else None,profile=PROFILE,
         config={"MODE":"demo","ASSET":"XAUT","MARKET":"futures","TRADING_ENABLED":True,"FUTURES_PAPER_ENABLED":False,
                 "MARGIN_MODE":"isolated","LEVERAGE":1,"FIXED_LOTS":1,"PORTFOLIO_BUDGET_USD":100,"PRELIQ_STOP_ENABLED":False},
