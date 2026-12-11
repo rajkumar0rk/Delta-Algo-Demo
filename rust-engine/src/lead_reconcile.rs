@@ -44,6 +44,18 @@ pub(crate) fn original(api:&DemoReader,pid:u64,cid:&str,p:&Value,created:f64)->R
         need(seen.insert(cursor.clone()),"history_cursor")?;
     }Err("history_page_limit".into())
 }
+/// Historical fallback is permitted only for a previously reconciled
+/// immutable terminal mapping (caller verifies the journal/account).
+/// Never use it to resolve an unknown pending submission.
+pub(crate) fn historical_terminal(api:&DemoReader,pid:u64,cid:&str,p:&Value,created:f64,saved:Option<&Value>)->R<Option<Value>>{
+    let result=original(api,pid,cid,p,created);
+    match result{
+        Ok(Some(o))=>Ok(Some(o)),
+        Ok(None)=>Ok(saved.cloned()),
+        Err(e) if e=="HTTP_409:/v2/orders/history:api_error_unclassified"&&saved.is_some()=>Ok(saved.cloned()),
+        Err(e)=>Err(e)
+    }
+}
 pub fn read_proof(api:&DemoReader,pid:u64,cid:&str,p:&Value,created:f64)->R<Option<Evidence>>{
     crate::lead_lag_native::validate_payload(pid,p)?;
     need(p["client_order_id"]==cid&&created.is_finite()&&created>10.,"intent_identity")?;
@@ -97,9 +109,11 @@ pub(crate) fn all_fills(api:&DemoReader,pid:u64,created:f64)->R<Vec<Value>>{
 }
 /// An already-flat position must have a complete chronological authenticated
 /// fill trail. An unknown external close is recorded but hard-halted.
-pub fn flat_exit_proof(api:&DemoReader,pid:u64,active:&Value,p:&Value,created:f64)->R<Value>{
+pub fn flat_exit_proof(api:&DemoReader,pid:u64,active:&Value,p:&Value,created:f64,saved:Option<&Value>)->R<Value>{
     let cid=active["entry_cid"].as_str().ok_or("entry_cid")?;
-    let entry=original(api,pid,cid,p,created)?.ok_or("entry_proof_missing")?;
+    crate::lead_lag_native::validate_payload(pid,p)?;
+    let entry=historical_terminal(api,pid,cid,p,created,saved)?.ok_or("entry_proof_missing")?;
+    match_order(&entry,pid,cid,p)?;
     need(matches!(entry["state"].as_str(),Some("closed"|"cancelled"))&&i(&entry["size"])?-i(&entry["unfilled_size"])?==i(&active["size"])?.abs(),"entry_terminal_quantity")?;
     let oid=id(&entry["id"])?;let rows=all_fills(api,pid,created)?;
     let proof=flat_sequence(pid,active,&oid,rows,created)?;
@@ -119,12 +133,13 @@ fn flat_sequence(pid:u64,active:&Value,oid:&str,rows:Vec<Value>,created:f64)->R<
     let mut opened=0;let mut closed=0;let mut cost=0.;let mut entry_ids=Vec::new();let mut exits=Vec::new();
     let stop=id(&active["stop_id"]).ok();let mut all_stop=true;let mut liquidation=false;let mut forced=false;
     for(_,f)in sorted{
+        let normalized=normalize_fill(&f)?;
         let q=i(&f["size"])?;let price=n(&f["price"])?;need(q>0&&q<=5&&price>0.&&n(&f["commission"])? >=0.,"fill_values")?;
         let direction=i64::from(side(&f["side"])?);let order=id(&f["order_id"])?;
-        if order==oid{need(closed==0&&direction==size.signum()&&f["fill_type"]=="normal","entry_sequence")?;opened+=q;cost+=q as f64*price;entry_ids.push(id(&f["id"])?);}
+        if order==oid{need(closed==0&&direction==size.signum()&&f["fill_type"]=="normal"&&normalized["liquidation_charge"]==0.,"entry_sequence")?;opened+=q;cost+=q as f64*price;entry_ids.push(id(&f["id"])?);}
         else{need(opened==size.abs()&&direction==-size.signum()&&closed+q<=opened,"ambiguous_exit_sequence")?;
             need(matches!(f["fill_type"].as_str(),Some("normal"|"liquidation"|"adl"|"settlement")),"exit_fill_type")?;
-            liquidation|=f["fill_type"]=="liquidation";forced|=matches!(f["fill_type"].as_str(),Some("adl"|"settlement"));all_stop&=stop.as_ref()==Some(&order)&&f["fill_type"]=="normal";closed+=q;exits.push(normalize_fill(&f)?);
+            liquidation|=f["fill_type"]=="liquidation";forced|=matches!(f["fill_type"].as_str(),Some("adl"|"settlement"));all_stop&=stop.as_ref()==Some(&order)&&f["fill_type"]=="normal";closed+=q;exits.push(normalized);
         }
     }
     need(opened==size.abs()&&closed==opened&&(cost/opened as f64-n(&active["entry"])?).abs()<=1e-6_f64.max(n(&active["entry"])?*1e-7),"flat_exit_coverage")?;

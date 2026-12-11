@@ -1,6 +1,6 @@
 //! Conservative, read-only automatic rearm policy for a temporary
 //! liquidation-evidence failure. Never retry a write or infer a fill from flat.
-use crate::{demo_read::{DemoReader,number},lead_reconcile::{original,all_fills},lead_lag_native::validate_payload};
+use crate::{demo_read::{DemoReader,number},lead_reconcile::{historical_terminal,all_fills},lead_lag_native::validate_payload};
 use serde_json::{Value,json};
 use std::collections::HashSet;
 type R<T>=Result<T,String>;
@@ -56,10 +56,10 @@ pub fn pair(pid:u64,e:&Intent,c:&Intent,eo:&Value,co:&Value,rows:Vec<Value>)->R<
     need(opened==qty&&closed==qty,"recovery_fill_coverage")?;
     Ok(json!({"entry_cid":e.cid,"close_cid":c.cid,"entry_order_id":ei,"close_order_id":ci,"entry_fill_ids":opens,"exit_fills":exits,"contracts":qty}))
 }
-pub fn read_pair(api:&DemoReader,pid:u64,e:&Intent,c:&Intent)->R<Value>{
+pub fn read_pair(api:&DemoReader,pid:u64,e:&Intent,c:&Intent,saved_entry:Option<&Value>,saved_close:Option<&Value>)->R<Value>{
     direction(pid,e,c)?;
-    let eo=original(api,pid,&e.cid,&e.payload,e.at)?.ok_or("recovery_order_unavailable")?;
-    let co=original(api,pid,&c.cid,&c.payload,c.at)?.ok_or("recovery_order_unavailable")?;
+    let eo=historical_terminal(api,pid,&e.cid,&e.payload,e.at,saved_entry)?.ok_or("recovery_order_unavailable")?;
+    let co=historical_terminal(api,pid,&c.cid,&c.payload,c.at,saved_close)?.ok_or("recovery_order_unavailable")?;
     pair(pid,e,c,&eo,&co,all_fills(api,pid,e.at)?)
 }
 /// In-memory consecutive evidence. Restart always resets probes, while the

@@ -138,6 +138,35 @@ impl Journal{
         let row=sql(self.db.query_row("SELECT cid,action,payload,created FROM intents WHERE status!='reconciled'",[],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,f64>(3)?))).optional())?;
         row.map(|(c,a,p,t)|Ok((c,a,parse(&p)?,t))).transpose()
     }
+    fn saved_terminal(&self,uid:&str,asset:&str,path:&Path,cid:&str,payload:&Value,action:&str,qty:i64)->R<Option<Value>>{
+        let status:String=sql(self.db.query_row("SELECT status FROM intents WHERE cid=?",[cid],|r|r.get(0)))?;
+        need(status=="reconciled"&&payload["client_order_id"]==cid&&qty>0&&qty<=int(&payload["size"])?,"historical_intent_identity")?;
+        let valid=|o:&Value|->R<()>{
+            need(o["client_order_id"]==cid&&int(&o["product_id"])?==self.pid as i64&&o["side"]==payload["side"]&&o["reduce_only"]==payload["reduce_only"]&&matches!(o["state"].as_str(),Some("closed"|"cancelled"))&&int(&o["size"])?==int(&payload["size"])?&&int(&o["unfilled_size"])? >=0&&int(&o["size"])?-int(&o["unfilled_size"])?==qty&&id(&o["id"]).is_some(),"historical_terminal_identity")
+        };
+        let table:u64=sql(self.db.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='rust_terminal_proofs'",[],|r|r.get(0)))?;
+        if table>0{
+            let raw:Option<String>=sql(self.db.query_row("SELECT payload FROM rust_terminal_proofs WHERE cid=?",[cid],|r|r.get(0)).optional())?;
+            if let Some(raw)=raw{let v=parse(&raw)?;let o=v["order"].clone();valid(&o)?;return Ok(Some(o));}
+        }
+        // Existing Python audit cache is a private immutable order mapping,
+        // bound to the same account and exact reconciled intent. Actual
+        // fresh complete fills are still mandatory for every transition.
+        use std::os::unix::fs::{MetadataExt,PermissionsExt};
+        let f=match OpenOptions::new().read(true).custom_flags(nix::libc::O_NOFOLLOW|nix::libc::O_NONBLOCK).open(path){
+            Ok(f)=>f,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(None),Err(_)=>return Err("audit_cache_unavailable".into())
+        };
+        let meta=f.metadata().map_err(|_|"audit_cache_metadata")?;
+        need(meta.is_file()&&meta.uid()==nix::unistd::getuid().as_raw()&&meta.permissions().mode()&0o077==0&&meta.len()<=16*1024*1024,"audit_cache_permissions")?;
+        let mut reader=std::io::Read::take(f,16*1024*1024+1);let mut raw=String::new();std::io::Read::read_to_string(&mut reader,&mut raw).map_err(|_|"audit_cache_read")?;
+        need(raw.len()<=16*1024*1024,"audit_cache_bound")?;
+        let cache=parse(&raw)?;
+        need(cache["uid"]==uid,"audit_cache_identity_mismatch")?;
+        let o=&cache["orders"][format!("{asset}:{cid}")];if o.is_null(){return Ok(None);}
+        need(o["action"]==action&&o["side"]==payload["side"]&&int(&o["size"])?==int(&payload["size"])?&&int(&o["filled"])?==qty,"audit_cache_order_identity")?;
+        let o=json!({"id":o["order_id"],"client_order_id":cid,"product_id":self.pid,"side":o["side"],"size":o["size"],"unfilled_size":int(&o["size"])?-qty,"reduce_only":payload["reduce_only"],"state":o["state"]});
+        valid(&o)?;Ok(Some(o))
+    }
     fn recovery_pair(&self,plan:&Value)->R<(Intent,Intent)>{
         let mut q=sql(self.db.prepare("SELECT cid,action,payload,status,created FROM intents ORDER BY created DESC LIMIT 2"))?;
         let rows=sql(q.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,f64>(4)?))))?;
@@ -244,7 +273,7 @@ impl Journal{
 /// Native authenticated mutation session. Must be constructed only after
 /// both existing BTC/ETH owner locks have been obtained. No CLI invokes it
 /// yet: full native runtime and protective exit reconciliation are separate.
-pub struct Writer{api:DemoReader,products:[Product;2],journals:[Journal;2],_locks:Vec<File>,generation:Arc<AtomicU64>,recovery:[Probes;2],uid:String,identity_at:Instant}
+pub struct Writer{api:DemoReader,products:[Product;2],journals:[Journal;2],_locks:Vec<File>,generation:Arc<AtomicU64>,recovery:[Probes;2],uid:String,identity_at:Instant,audit_cache:std::path::PathBuf}
 fn lock(path:&Path)->R<File>{
     let f=OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(path).map_err(|_|"owner_lock_open")?;
     f.try_lock_exclusive().map_err(|_|"owner_lock_busy")?;Ok(f)
@@ -261,7 +290,7 @@ impl Writer{
         let(api,uid)=identity(root)?;let products=products(&api)?;
         for a in ["btc","eth"]{locks.push(lock(&root.join("shared/state/demo").join(format!("account_{uid}_{a}usd_runner.lock")))?);}
         let journals=[Journal::open(&dir.join("BTC.sqlite3"),&uid,products[0].pid,false)?,Journal::open(&dir.join("ETH.sqlite3"),&uid,products[1].pid,false)?];
-        Ok(Self{api,products,journals,_locks:locks,generation:Arc::new(AtomicU64::new(0)),recovery:std::array::from_fn(|_|Probes::default()),uid,identity_at:Instant::now()})
+        Ok(Self{api,products,journals,_locks:locks,generation:Arc::new(AtomicU64::new(0)),recovery:std::array::from_fn(|_|Probes::default()),uid,identity_at:Instant::now(),audit_cache:dir.join("audit-order-cache.json")})
     }
     fn refresh_identity(&mut self,root:&Path)->R<()>{
         if self.identity_at.elapsed()<Duration::from_secs(60){return Ok(());}
@@ -287,7 +316,11 @@ impl Writer{
             let(entry,close)=j.recovery_pair(&plan)?;j.recovery_guard(&close.cid,t)?;
             let g=self.generation.load(Ordering::Acquire);
             self.api.identity()?;
-            let proof=lead_recovery::read_pair(&self.api,p.pid,&entry,&close)?;
+            let qty=int(&close.payload["size"])?;
+            let asset=asset_name(p.asset)?;
+            let saved_entry=j.saved_terminal(&self.uid,asset,&self.audit_cache,&entry.cid,&entry.payload,&entry.action,qty)?;
+            let saved_close=j.saved_terminal(&self.uid,asset,&self.audit_cache,&close.cid,&close.payload,&close.action,qty)?;
+            let proof=lead_recovery::read_pair(&self.api,p.pid,&entry,&close,saved_entry.as_ref(),saved_close.as_ref())?;
             // Fresh independent scoped and margined reads AFTER history.
             let start=now();let api=&self.api;
             let (s,rows)=std::thread::scope(|scope|->R<(Snapshot,Value)>{
@@ -332,7 +365,8 @@ impl Writer{
             let cid=active["entry_cid"].as_str().ok_or("entry_identity")?;
             let row:(String,String,f64)=sql(j.db.query_row("SELECT action,payload,created FROM intents WHERE cid=? AND status='reconciled'",[cid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))))?;
             let payload=parse(&row.1)?;
-            let proof=crate::lead_reconcile::flat_exit_proof(&self.api,p.pid,&active,&payload,row.2)?;
+            let saved=j.saved_terminal(&self.uid,asset_name(asset)?,&self.audit_cache,cid,&payload,&row.0,int(&active["size"])?.abs())?;
+            let proof=crate::lead_reconcile::flat_exit_proof(&self.api,p.pid,&active,&payload,row.2,saved.as_ref())?;
             let g=self.generation.load(Ordering::Acquire);let fresh=read_account(&self.api,p)?;
             need(g==self.generation.load(Ordering::Acquire)&&fresh.valid(now())&&fresh.size()?==0,"flat_exit_changed")?;
             if !fresh.orders.is_empty(){

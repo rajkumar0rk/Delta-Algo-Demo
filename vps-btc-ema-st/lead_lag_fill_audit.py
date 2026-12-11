@@ -101,6 +101,24 @@ def order_evidence(api,db,cache,asset,pid):
         if k.startswith(asset+":stop:"):owned[v["order_id"]]="NATIVE_STOP"
     return owned,expected,timeline,unknown
 
+def verify_native_terminal_fills(db,fresh,pid):
+    """Require immutable native terminal fill records to match the fresh
+    independent exchange response, not merely an aggregate quantity."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='rust_terminal_proofs'").fetchone():return
+    by_id={f["fill_id"]:f for f in fresh}
+    require(len(by_id)==len(fresh),"native_duplicate_exchange_fill")
+    for cid,raw in db.execute("SELECT cid,payload FROM rust_terminal_proofs"):
+        row=db.execute("SELECT action,payload,status FROM intents WHERE cid=?",(cid,)).fetchone()
+        require(row is not None and row[2]=="reconciled","native_terminal_not_reconciled")
+        order=native_terminal_order(db,cid,json.loads(row[1]),row[0],pid)
+        proof=json.loads(raw)
+        class Source:
+            def fills_page(self,*args):
+                return {"result":proof["fills"],"meta":{"after":None}}
+        normalized=fetch_fills(Source(),pid,0)
+        require(all(by_id.get(f["fill_id"])==f for f in normalized),"native_terminal_fresh_fill_mismatch")
+        require({f["fill_id"] for f in normalized}=={f["fill_id"] for f in fresh if f["order_id"]==order["order_id"]},"native_terminal_extra_fill")
+
 def read_exit_proofs(db):
     """Read only the durable, previously reconciled exit evidence."""
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='exit_evidence'").fetchone():return []
@@ -214,6 +232,9 @@ def audit(root):
                 proofs=read_exit_proofs(db)
             db.close()
             fills=fetch_fills(api,pid,min(start,float(first)) if first is not None else start)
+            with connect_read(state/(asset+".sqlite3")) as db:
+                verify_native_terminal_fills(db,fills,pid)
+            db.close()
             pos=api.position(pid)
             if isinstance(pos,list):require(len(pos)<=1,"position_schema");pos=pos[0] if pos else {"size":0}
             size=float(pos["size"]);require(math.isfinite(size),"invalid_position")
