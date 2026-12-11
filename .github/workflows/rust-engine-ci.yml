@@ -42,4 +42,6 @@ jobs:
           python3 -m pytest -q tests/test_rust_dashboard_contract.py tests/test_lead_lag_fill_audit.py tests/test_dashboard_subaccount1_integrated.py tests/test_dashboard_lead_lag.py tests/test_dashboard_r19.py
           node --check dashboard_subaccount1.js
       - name: In-memory latency benchmark
-        run: rust-engine/target/release/delta-rust-engine bench
+        run: |
+          rust-engine/target/release/delta-rust-engine bench
+          rust-engine/target/release/delta-rust-engine depth-bench

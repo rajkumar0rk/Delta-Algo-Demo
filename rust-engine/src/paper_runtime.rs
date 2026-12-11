@@ -102,17 +102,17 @@ impl Journal{
         sql(tx.commit())?;e.events.clear();Ok(())
     }
 }
-fn message(e:&mut Engine,book:&mut Book,v:&Value,t:u64)->R<bool>{
+fn message(e:&mut Engine,book:&mut Book,b:&mut Vec<(f64,f64)>,a:&mut Vec<(f64,f64)>,v:&Value,t:u64)->R<bool>{
     match v["type"].as_str(){
         Some("ob_updates") if v["sy"]=="XAUTUSD"=>{
             let stamp=integer(&v["ts"]).filter(|x|(1_000_000_000_000_000..10_000_000_000_000_000).contains(x)).ok_or("book_timestamp")?.checked_mul(1000).ok_or("book_timestamp")?;
             if stamp>t.saturating_add(NS)||t.saturating_sub(stamp)>5*NS{return Err("book_stale".into());}
             if v["action"]=="snapshot"&&book.sequence().is_some(){e.gap("new_snapshot");}
             relay::update(book,v,"XAUTUSD").map_err(str::to_owned)?;
-            let (b,a)=book.levels().ok_or("unverified_depth")?;
+            book.levels_into(b,a).ok_or("unverified_depth")?;
             let processed=ns();
             if processed<t||processed-t>2*NS||processed.saturating_sub(stamp)>5*NS{return Err("book_processing_stale".into());}
-            e.book(t,&b,&a).map_err(str::to_owned)?;Ok(true)
+            e.book(t,b,a).map_err(str::to_owned)?;Ok(true)
         },
         Some("trades") if v["sy"]=="XAUTUSD"=>{
             if let Some(size)=n(&v["s"]){e.trade(size,match v["r"].as_str(){Some("t")=>1,Some("m")=>-1,_=>0});}Ok(false)
@@ -137,7 +137,7 @@ pub fn run(root:&Path)->R<()>{
     e.gap("restart");j.save(&mut e,ns())?;
     let mut delay=1;
     while !stop.load(Ordering::Acquire){
-        let mut book=Book::new("XAUTUSD",20000);
+        let mut book=Book::new("XAUTUSD",20000);let(mut bids,mut asks)=(Vec::new(),Vec::new());
         let result=(||->R<()>{
             let mut ws=production_ws::connect(3,443)?;
             production_ws::send(&mut ws,json!({"type":"subscribe","payload":{"channels":[{"name":"ob_updates","symbols":["XAUTUSD"]},{"name":"trades","symbols":["XAUTUSD"]},{"name":"funding_rate","symbols":["XAUTUSD"]},{"name":"spot_price","symbols":[".DEXAUTUSD"]}]}}))?;
@@ -148,7 +148,7 @@ pub fn run(root:&Path)->R<()>{
                     Ok(Message::Text(raw))=>{
                         let t=ns();let v:Value=serde_json::from_str(&raw).map_err(|_|"invalid_json")?;
                         if v["type"]=="error"||v["success"]==false{return Err("subscription_rejected".into());}
-                        if message(&mut e,&mut book,&v,t)?{last_book=Instant::now();delay=1;ready=true;}
+                        if message(&mut e,&mut book,&mut bids,&mut asks,&v,t)?{last_book=Instant::now();delay=1;ready=true;}
                     },
                     Ok(Message::Close(_))=>return Err("closed".into()),Ok(_)=>{},
                     Err(Error::Io(x)) if matches!(x.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::TimedOut)=>{},
@@ -184,7 +184,7 @@ pub fn shadow(root:&Path,seconds:u64)->R<()>{
     let deadline=Instant::now()+Duration::from_secs(seconds);
     let mut books=0u64;let mut commits=1u64;let mut reconnects=0u64;
     while Instant::now()<deadline{
-        let mut book=Book::new("XAUTUSD",20000);
+        let mut book=Book::new("XAUTUSD",20000);let(mut bids,mut asks)=(Vec::new(),Vec::new());
         let result=(||->R<()>{
             let mut ws=production_ws::connect(3,443)?;
             production_ws::send(&mut ws,json!({"type":"subscribe","payload":{"channels":[{"name":"ob_updates","symbols":["XAUTUSD"]},{"name":"trades","symbols":["XAUTUSD"]},{"name":"funding_rate","symbols":["XAUTUSD"]},{"name":"spot_price","symbols":[".DEXAUTUSD"]}]}}))?;
@@ -195,7 +195,7 @@ pub fn shadow(root:&Path,seconds:u64)->R<()>{
                     Ok(Message::Text(raw))=>{
                         let t=ns();let v:Value=serde_json::from_str(&raw).map_err(|_|"invalid_json")?;
                         if v["type"]=="error"||v["success"]==false{return Err("subscription_rejected".into());}
-                        if message(&mut e,&mut book,&v,t)?{books+=1;last_book=Instant::now();}
+                        if message(&mut e,&mut book,&mut bids,&mut asks,&v,t)?{books+=1;last_book=Instant::now();}
                     },
                     Ok(Message::Close(_))=>return Err("closed".into()),Ok(_)=>{},
                     Err(Error::Io(x)) if matches!(x.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::TimedOut)=>{},

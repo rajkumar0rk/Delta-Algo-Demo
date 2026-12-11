@@ -130,6 +130,7 @@ fn main(){
                 }
             }
         },
+        Some("depth-bench")=>println!("{}",delta_rust_engine::book::Book::benchmark_depth()),
         Some("bench")=>{
             let q=Quote{at:99.,observed:99.1,bid:80000.,ask:80001.,bid_size:5.,ask_size:5.};
             let b=Quote{bid:80101.,ask:80102.,..q};

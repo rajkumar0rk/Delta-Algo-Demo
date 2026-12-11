@@ -141,7 +141,7 @@ pub fn run(root:&Path,asset:&str)->R<()>{
     if let Some((j,e))=&mut flow{e.gap("restart");j.save(e,ns())?;}
     let generation=Arc::new(AtomicU64::new(0));let blocked=Arc::new(AtomicU64::new(0));
     let rx=feed(s,stop.clone(),generation.clone(),blocked.clone());
-    let mut g=0;let mut book=Book::new(s.symbol,20000);let mut last_book=None;let mut last_commit=Instant::now();
+    let mut g=0;let mut book=Book::new(s.symbol,20000);let(mut b,mut a)=(Vec::new(),Vec::new());let mut last_book=None;let mut last_commit=Instant::now();
     let mut oi_job:Option<Receiver<PollResult>>=None;let mut risk_job:Option<Receiver<PollResult>>=None;let mut next_oi=Instant::now();let mut next_risk=Instant::now();let mut rest_block_until=0u64;let mut ready_oi:Option<(u64,f64)>=None;
     while !stop.load(Ordering::Acquire){
         let t=ns();let current=generation.load(Ordering::Acquire);
@@ -186,7 +186,7 @@ pub fn run(root:&Path,asset:&str)->R<()>{
                             engine.gap(at,"new_snapshot").map_err(str::to_owned)?;
                             if let Some((_,e))=&mut flow{e.gap("new_snapshot");}
                         }
-                        let(b,a)=book.levels().ok_or("book_depth")?;
+                        book.levels_into(&mut b,&mut a).ok_or("book_depth")?;
                         if verify_book(v,at,ns()).is_err(){generation.fetch_add(1,Ordering::AcqRel);continue;}
                         if let Some((observed,x))=ready_oi.filter(|(observed,_)|*observed<=at){
                             engine.oi(observed,x);engine.events.push(json!({"kind":"oi_observed","observed_ns":observed,"oi":x}));ready_oi=None;
