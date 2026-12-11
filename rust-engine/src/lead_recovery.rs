@@ -93,6 +93,7 @@ impl Probes{
             let mut a=rows.clone();a[1][key]=val;assert!(pair(7,&e,&c,&eo,&co,a).is_err());
         }
         let mut a=rows.clone();a.push(rows[1].clone());assert!(pair(7,&e,&c,&eo,&co,a).is_err());
+        let mut a=rows.clone();a[1]["meta_data"]=json!({"liquidation_fee_in_settling_asset":"0.01"});assert!(pair(7,&e,&c,&eo,&co,a).is_err());
         let mut o=co.clone();o["reduce_only"]=false.into();assert!(pair(7,&e,&c,&eo,&o,rows).is_err());
     }
     #[test]fn cooldown_three_probes_and_restart(){

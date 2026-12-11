@@ -157,7 +157,7 @@ impl Journal{
         }Ok(())
     }
     fn resume_verified(&self,plan:&Value,proof:&Value,t:f64)->R<()>{
-        need(self.state("auto_recovery")?==*plan&&self.state("halted")?=="protective_stop_unverified"&&self.state("active")?.is_null()&&self.state("halt_after_close")?.is_null()&&self.pending()?==0,"recovery_state_changed")?;
+        need(t.is_finite()&&t>=n(&plan["eligible_at"])?&&plan["reason"]==lead_recovery::REASON&&self.state("auto_recovery")?==*plan&&self.state("halted")?=="protective_stop_unverified"&&self.state("active")?.is_null()&&self.state("halt_after_close")?.is_null()&&self.pending()?==0,"recovery_state_changed")?;
         let close=proof["close_cid"].as_str().ok_or("recovery_close_id")?;
         let(entry,c)=self.recovery_pair(plan)?;
         need(c.cid==close&&proof["entry_cid"]==entry.cid,"recovery_pair_changed")?;
@@ -283,22 +283,26 @@ impl Writer{
         if !transport_ready{self.recovery[i].failed();return Ok("recovery_transport_unavailable");}
         if !self.recovery[i].due(t,eligible){return Ok("recovery_cooldown_or_probe_wait");}
         self.recovery[i].start(t);
-        let result=(||->R<(Value,u64,Snapshot)>{
+        let result=(||->R<(Value,u64,Snapshot,f64)>{
             let(entry,close)=j.recovery_pair(&plan)?;j.recovery_guard(&close.cid,t)?;
             let g=self.generation.load(Ordering::Acquire);
             self.api.identity()?;
-            let rows=self.api.get("/v2/positions/margined","",false)?;
+            let proof=lead_recovery::read_pair(&self.api,p.pid,&entry,&close)?;
+            // Fresh independent scoped and margined reads AFTER history.
+            let start=now();let api=&self.api;
+            let (s,rows)=std::thread::scope(|scope|->R<(Snapshot,Value)>{
+                let a=scope.spawn(||read_account(api,p));
+                let b=scope.spawn(||api.get("/v2/positions/margined","",false));
+                Ok((a.join().map_err(|_|"account_worker")??,b.join().map_err(|_|"account_worker")??))
+            })?;
             for row in rows.as_array().ok_or("recovery_margined_schema")?{
                 if int(&row["product_id"])?==p.pid as i64{need(int(&row["size"])?==0,"recovery_foreign_position")?;}
             }
-            let proof=lead_recovery::read_pair(&self.api,p.pid,&entry,&close)?;
-            // Final scoped snapshot after history reads, not before them.
-            let s=read_account(&self.api,p)?;
-            need(g==self.generation.load(Ordering::Acquire)&&s.valid(now()),"recovery_stale_snapshot")?;
+            need(g==self.generation.load(Ordering::Acquire)&&s.valid(now())&&age(now(),start,2.),"recovery_stale_snapshot")?;
             need(s.size()?==0&&s.orders.is_empty(),"recovery_foreign_position_or_orders")?;
-            Ok((proof,g,s))
+            Ok((proof,g,s,start))
         })();
-        let(proof,g,s)=match result{Ok(v)=>v,Err(e)=>{
+        let(proof,g,s,start)=match result{Ok(v)=>v,Err(e)=>{
             self.recovery[i].failed();
             if e.starts_with("journal_"){return Err(e);}
             if lead_recovery::transient(&e){return Ok("recovery_read_retry");}
@@ -307,7 +311,7 @@ impl Writer{
             return Ok("halted_recovery_integrity");
         }};
         if !self.recovery[i].success(proof.clone()){return Ok("recovery_probe_verified");}
-        if g!=self.generation.load(Ordering::Acquire)||!s.valid(now()){self.recovery[i].failed();return Ok("recovery_stale_snapshot");}
+        if g!=self.generation.load(Ordering::Acquire)||!s.valid(now())||!age(now(),start,2.){self.recovery[i].failed();return Ok("recovery_stale_snapshot");}
         j.resume_verified(&plan,&proof,now())?;self.recovery[i].reset();Ok("recovery_resumed")
     }
     /// Protective lifecycle. No deployed CLI invokes this method yet.
@@ -474,6 +478,32 @@ pub fn shadow(root:&Path)->R<()>{
         assert_eq!(a.payload["time_in_force"],"ioc");assert_eq!(a.payload["reduce_only"],false);assert!(a.reserve>40.);
         assert!(make_plan(p(),&s,&Value::Null,&h,&q,(80000.,99.8),70.,100.).is_err());
         assert!(make_plan(p(),&s,&Value::Null,&h,&q,(80000.,99.8),0.,102.).is_err());
+    }
+    #[test]fn recovery_lifecycle_preserves_halt_until_verified_close_and_durable_rearm(){
+        let dir=std::env::temp_dir().join(format!("native-recovery-{}",uuid::Uuid::new_v4()));std::fs::create_dir(&dir).unwrap();let path=dir.join("BTC.sqlite3");
+        let ec="llb-0123456789abcdef01234567";let cc="llb-1123456789abcdef01234567";let t=now()-60.;
+        let ep=json!({"product_id":7,"size":5,"side":"buy","order_type":"limit_order","reduce_only":false,"client_order_id":ec,"time_in_force":"ioc","limit_price":"80010","bracket_stop_loss_price":"73500","bracket_stop_trigger_method":"mark_price"});
+        let cp=json!({"product_id":7,"size":2,"side":"sell","order_type":"market_order","reduce_only":true,"client_order_id":cc});
+        let active=json!({"size":2,"entry":80001.,"stop_id":11,"entry_cid":ec});
+        {let db=Connection::open(&path).unwrap();db.execute_batch("CREATE TABLE identity(uid TEXT,pid INTEGER);INSERT INTO identity VALUES('42',7);CREATE TABLE intents(cid TEXT PRIMARY KEY,action TEXT,payload TEXT,status TEXT,created REAL);CREATE TABLE lane_state(k TEXT PRIMARY KEY,v TEXT);").unwrap();
+         db.execute("INSERT INTO intents VALUES(?,'OPEN_LONG',?,'reconciled',?)",params![ec,ep.to_string(),t-1.]).unwrap();}
+        let proof=json!({"entry_cid":ec,"close_cid":cc,"contracts":2});
+        let plan;
+        {let j=Journal::open(&path,"42",7,false).unwrap();j.store("active",&active).unwrap();
+         j.prepare_emergency_policy(&active,&cp,"protective_stop_unverified",t,true).unwrap();
+         let pending_plan=j.state("auto_recovery").unwrap();assert_eq!(pending_plan["close_cid"],cc);assert!(j.resume_verified(&pending_plan,&proof,now()).is_err());
+         let e=crate::lead_reconcile::Evidence{order:json!({"id":100}),fills:vec![json!({"id":"f1","size":2})]};
+         let before=now();j.settle_with_proof(cc,Value::Null,None,Some(&e)).unwrap();
+         plan=j.state("auto_recovery").unwrap();assert_eq!(j.state("halted").unwrap(),"protective_stop_unverified");
+         assert!(n(&plan["eligible_at"]).unwrap()>=before+30.);assert_eq!(j.pending().unwrap(),0);
+         assert!(j.resume_verified(&plan,&proof,now()).is_err());}
+        {let j=Journal::open(&path,"42",7,false).unwrap();assert_eq!(j.state("auto_recovery").unwrap(),plan);
+         let t=n(&plan["eligible_at"]).unwrap()+10.;
+         let mut wrong=proof.clone();wrong["close_cid"]="foreign".into();assert!(j.resume_verified(&plan,&wrong,t).is_err());
+         j.resume_verified(&plan,&proof,t).unwrap();assert!(j.state("halted").unwrap().is_null());assert!(j.state("auto_recovery").unwrap().is_null());
+         assert!(j.recovery_guard(cc,t+901.).is_err());assert!(j.recovery_guard("other",t+899.).is_err());assert!(j.recovery_guard("other",t+901.).is_ok());
+         assert!(j.resume_verified(&plan,&proof,t).is_err());}
+        std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]fn terminal_fill_proof_is_atomic_with_intent_settlement(){
         let dir=std::env::temp_dir().join(format!("native-proof-{}",uuid::Uuid::new_v4()));std::fs::create_dir(&dir).unwrap();let path=dir.join("BTC.sqlite3");
