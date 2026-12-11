@@ -50,6 +50,11 @@ fn main(){
             let seconds:u64=a.next().expect("seconds").parse().expect("number");
             if let Err(e)=delta_rust_engine::paper_runtime::shadow(&root,seconds){eprintln!("XAUT_PAPER_SHADOW_FAILED {e}");std::process::exit(1);}
         },
+        Some("production-ws-shadow-capture")=>{
+            let mut a=std::env::args().skip(2);let seconds:u64=a.next().expect("seconds").parse().expect("number");
+            let trace=std::path::PathBuf::from(a.next().expect("fresh scratch trace path"));
+            if let Err(e)=delta_rust_engine::production_ws::shadow_capture(seconds,Some(&trace)){eprintln!("PRODUCTION_WS_SHADOW_FAILED {e}");std::process::exit(1);}
+        },
         Some("production-ws-shadow")=>{
             let seconds:u64=std::env::args().nth(2).expect("seconds").parse().expect("number");
             if let Err(e)=delta_rust_engine::production_ws::shadow(seconds){eprintln!("PRODUCTION_WS_SHADOW_FAILED {e}");std::process::exit(1);}

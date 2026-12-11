@@ -113,18 +113,34 @@ fn worker(source:usize,state:Arc<Mutex<Shared>>,stop:Arc<AtomicBool>){
         delay=(delay*2).min(30);
     }
 }
-pub fn shadow(seconds:u64)->Result<(),String>{
+pub fn shadow(seconds:u64)->Result<(),String>{shadow_capture(seconds,None)}
+pub fn shadow_capture(seconds:u64,trace:Option<&std::path::Path>)->Result<(),String>{
+    use std::io::Write;
+    let mut output=trace.map(|p|std::fs::OpenOptions::new().write(true).create_new(true).open(p).map(std::io::BufWriter::new).map_err(|_|"shadow_trace_open")).transpose()?;
     if !(10..=300).contains(&seconds){return Err("bounded_run".into());}
     let state=Arc::new(Mutex::new(Shared::default()));let stop=Arc::new(AtomicBool::new(false));let mut workers=Vec::new();
     for source in 0..4{let s=state.clone();let f=stop.clone();workers.push(std::thread::spawn(move||worker(source,s,f)));}
     let end=Instant::now()+Duration::from_secs(seconds);let(mut pairs,mut signals,mut xaut) = ([0u64;2],[0u64;2],0u64);let mut polls=0u64;
     while Instant::now()<end{
         polls+=1;
-        {let s=state.lock().map_err(|_|"cache")?;let t=now();
-        for (i,a) in [Asset::Btc,Asset::Eth].into_iter().enumerate(){if let Some((b,d))=s.pair(i,t){pairs[i]+=1;if lead_lag(a,0,b,d,t)!=Action::Hold{signals[i]+=1;}}}
-        if s.xaut.is_some_and(|(at,_,_)|(0.0..=5.0).contains(&(t-at))){xaut+=1;}}
+        let (t,quotes,book_ready)={
+            let s=state.lock().map_err(|_|"cache")?;let t=now();
+            (t,[s.pair(0,t),s.pair(1,t)],s.xaut.is_some_and(|(at,_,_)|(0.0..=5.0).contains(&(t-at))))
+        };
+        for (i,a) in [Asset::Btc,Asset::Eth].into_iter().enumerate(){
+            if let Some((b,d))=quotes[i]{
+                pairs[i]+=1;if lead_lag(a,0,b,d,t)!=Action::Hold{signals[i]+=1;}
+                if let Some(f)=output.as_mut(){
+                    let q=|v:Quote|[v.at,v.observed,v.bid,v.ask,v.bid_size,v.ask_size];
+                    let actions=[-1,0,1].map(|side|lead_lag(a,side,b,d,t).name());
+                    writeln!(f,"{}",json!({"asset":if i==0{"BTC"}else{"ETH"},"at":t,"binance":q(b),"delta":q(d),"actions":actions})).map_err(|_|"shadow_trace_write")?;
+                }
+            }
+        }
+        if book_ready{xaut+=1;}
         std::thread::sleep(Duration::from_millis(50));
     }
+    if let Some(f)=output.as_mut(){f.flush().map_err(|_|"shadow_trace_flush")?;}
     stop.store(true,Ordering::Release);
     for w in workers{w.join().map_err(|_|"worker_panicked")?;}
     let s=state.lock().map_err(|_|"cache")?;
