@@ -39,7 +39,7 @@ pub(crate) fn original(api:&DemoReader,pid:u64,cid:&str,p:&Value,created:f64)->R
                 if let Some(old)=&found{need(old==o,"history_conflicting_order")?;}else{found=Some(o.clone());}
             }
         }
-        cursor=r["meta"]["after"].as_str().unwrap_or("").to_owned();
+        cursor=page_cursor(&r)?;
         if cursor.is_empty(){need(rows.len()<50,"history_full_page")?;return Ok(found);}
         need(seen.insert(cursor.clone()),"history_cursor")?;
     }Err("history_page_limit".into())
@@ -63,10 +63,26 @@ pub fn read_proof(api:&DemoReader,pid:u64,cid:&str,p:&Value,created:f64)->R<Opti
             let fid=id(&f["id"])?;
             if let Some(old)=found.insert(fid,f.clone()){need(old==*f,"conflicting_fill")?;}
         }
-        cursor=r["meta"]["after"].as_str().unwrap_or("").to_owned();
+        cursor=page_cursor(&r)?;
         if cursor.is_empty(){need(rows.len()<50,"fills_full_page")?;return Ok(Some(Evidence{order:o,fills:found.into_values().collect()}));}
         need(seen.insert(cursor.clone()),"fills_cursor")?;
     }Err("fills_page_limit".into())
+}
+pub(crate) fn page_cursor(v:&Value)->R<String>{
+    need(v["meta"].as_object().is_some_and(|m|m.contains_key("after")),"pagination_schema")?;
+    match &v["meta"]["after"]{Value::Null=>Ok(String::new()),Value::String(s) if !s.is_empty()&&s.len()<=4096=>Ok(s.clone()),_=>Err("pagination_cursor_schema".into())}
+}
+/// Wire contract used by the independent Python audit.
+pub(crate) fn normalize_fill(f:&Value)->R<Value>{
+    let t=chrono::DateTime::parse_from_rfc3339(f["created_at"].as_str().ok_or("fill_time")?).map_err(|_|"fill_time")?;
+    let size=n(&f["size"])?;let price=n(&f["price"])?;let commission=n(&f["commission"])?;
+    let raw=&f["meta_data"]["liquidation_fee_in_settling_asset"];
+    let penalty=if raw.is_null()||raw.as_str()==Some(""){0.}else{n(raw)?};
+    need(size>0.&&size.fract()==0.&&price>0.&&commission>=0.&&penalty>=0.&&matches!(f["fill_type"].as_str(),Some("normal"|"liquidation"|"adl"|"settlement")),"fill_values")?;
+    side(&f["side"])?;
+    let t=t.to_utc();
+    let stamp=t.to_rfc3339_opts(if t.timestamp_subsec_micros()==0{chrono::SecondsFormat::Secs}else{chrono::SecondsFormat::Micros},false);
+    Ok(json!({"fill_id":id(&f["id"])?,"order_id":id(&f["order_id"])?,"created_at":stamp,"size":size,"price":price,"side":f["side"],"commission":commission,"liquidation_charge":penalty,"fill_type":f["fill_type"]}))
 }
 pub(crate) fn all_fills(api:&DemoReader,pid:u64,created:f64)->R<Vec<Value>>{
     let mut rows=BTreeMap::<String,Value>::new();let mut cursor=String::new();let mut seen=HashSet::new();let mut complete=false;
@@ -74,8 +90,7 @@ pub(crate) fn all_fills(api:&DemoReader,pid:u64,created:f64)->R<Vec<Value>>{
         let q=format!("?product_ids={pid}&start_time={}&page_size=50{}",((created-1.)*1e6) as u64,if cursor.is_empty(){String::new()}else{format!("&after={}",urlencoding::encode(&cursor))});
         let v=api.get("/v2/fills",&q,true)?;let a=v["result"].as_array().ok_or("fills_schema")?;
         for f in a{need(i(&f["product_id"])?==pid as i64,"fill_product")?;let fid=id(&f["id"])?;if let Some(old)=rows.insert(fid,f.clone()){need(old==*f,"conflicting_fill")?;}}
-        need(v["meta"].as_object().is_some_and(|m|m.contains_key("after")),"fills_pagination_schema")?;
-        cursor=match &v["meta"]["after"]{Value::Null=>String::new(),Value::String(s) if !s.is_empty()=>s.clone(),_=>return Err("fills_cursor_schema".into())};if cursor.is_empty(){need(a.len()<50,"fills_full_page")?;complete=true;break;}need(seen.insert(cursor.clone()),"fills_cursor")?;
+        cursor=page_cursor(&v)?;if cursor.is_empty(){need(a.len()<50,"fills_full_page")?;complete=true;break;}need(seen.insert(cursor.clone()),"fills_cursor")?;
     }
     need(complete,"fills_page_limit")?;
     Ok(rows.into_values().collect())
@@ -84,8 +99,9 @@ pub(crate) fn all_fills(api:&DemoReader,pid:u64,created:f64)->R<Vec<Value>>{
 /// fill trail. An unknown external close is recorded but hard-halted.
 pub fn flat_exit_proof(api:&DemoReader,pid:u64,active:&Value,p:&Value,created:f64)->R<Value>{
     let cid=active["entry_cid"].as_str().ok_or("entry_cid")?;
-    let Some(entry)=read_proof(api,pid,cid,p,created)?else{return Err("entry_proof_missing".into());};
-    let oid=id(&entry.order["id"])?;let rows=all_fills(api,pid,created)?;
+    let entry=original(api,pid,cid,p,created)?.ok_or("entry_proof_missing")?;
+    need(matches!(entry["state"].as_str(),Some("closed"|"cancelled"))&&i(&entry["size"])?-i(&entry["unfilled_size"])?==i(&active["size"])?.abs(),"entry_terminal_quantity")?;
+    let oid=id(&entry["id"])?;let rows=all_fills(api,pid,created)?;
     let proof=flat_sequence(pid,active,&oid,rows,created)?;
     if proof["reason"]=="native_stop_verified"{
         let stop=id(&active["stop_id"])?;let o=api.get(&format!("/v2/orders/{stop}"),"",false)?;
@@ -108,7 +124,7 @@ fn flat_sequence(pid:u64,active:&Value,oid:&str,rows:Vec<Value>,created:f64)->R<
         if order==oid{need(closed==0&&direction==size.signum()&&f["fill_type"]=="normal","entry_sequence")?;opened+=q;cost+=q as f64*price;entry_ids.push(id(&f["id"])?);}
         else{need(opened==size.abs()&&direction==-size.signum()&&closed+q<=opened,"ambiguous_exit_sequence")?;
             need(matches!(f["fill_type"].as_str(),Some("normal"|"liquidation"|"adl"|"settlement")),"exit_fill_type")?;
-            liquidation|=f["fill_type"]=="liquidation";forced|=matches!(f["fill_type"].as_str(),Some("adl"|"settlement"));all_stop&=stop.as_ref()==Some(&order)&&f["fill_type"]=="normal";closed+=q;exits.push(f);
+            liquidation|=f["fill_type"]=="liquidation";forced|=matches!(f["fill_type"].as_str(),Some("adl"|"settlement"));all_stop&=stop.as_ref()==Some(&order)&&f["fill_type"]=="normal";closed+=q;exits.push(normalize_fill(&f)?);
         }
     }
     need(opened==size.abs()&&closed==opened&&(cost/opened as f64-n(&active["entry"])?).abs()<=1e-6_f64.max(n(&active["entry"])?*1e-7),"flat_exit_coverage")?;
@@ -128,7 +144,7 @@ pub fn transition(pid:u64,tick:f64,action:&str,p:&Value,active:&Value,pos:&Value
     for f in &e.fills{ids.push(id(&f["id"])?);order_ids.push(id(&f["order_id"])?);}
     let mut fills=Vec::with_capacity(e.fills.len());
     for (k,f) in e.fills.iter().enumerate(){
-        let penalty=number(&f["meta_data"]["liquidation_fee_in_settling_asset"]).unwrap_or(0.);
+        let raw=&f["meta_data"]["liquidation_fee_in_settling_asset"];let penalty=if raw.is_null()||raw.as_str()==Some(""){0.}else{n(raw)?};
         fills.push(Fill{id:&ids[k],order_id:&order_ids[k],product:u64::try_from(i(&f["product_id"])?).map_err(|_|"fill_product")?,side:side(&f["side"])?,size:u32::try_from(i(&f["size"])?).map_err(|_|"fill_size")?,price:n(&f["price"])?,commission:n(&f["commission"])?,normal:f["fill_type"]=="normal"&&penalty==0.});
     }
     let unfilled=u32::try_from(i(&e.order["unfilled_size"])?).map_err(|_|"unfilled")?;
@@ -162,6 +178,12 @@ pub fn transition(pid:u64,tick:f64,action:&str,p:&Value,active:&Value,pos:&Value
         if !close{p["time_in_force"]="ioc".into();p["limit_price"]="80010".into();p["bracket_stop_loss_price"]="73500".into();p["bracket_stop_trigger_method"]="mark_price".into();}p}
     fn proof(p:&Value,filled:u64)->Evidence{Evidence{order:json!({"id":99,"client_order_id":p["client_order_id"],"product_id":7,"side":p["side"],"size":5,"unfilled_size":5-filled,"state":"closed"}),fills:if filled>0{vec![json!({"id":"f1","order_id":99,"product_id":7,"side":p["side"],"size":filled,"price":"80001","commission":"0.1","fill_type":"normal"})]}else{vec![]}}}
     fn stop(size:u64)->Value{json!({"id":100,"product_id":7,"side":"sell","size":size,"reduce_only":true,"stop_order_type":"stop_loss_order","stop_trigger_method":"mark_price","stop_price":"73500"})}
+    #[test]fn audit_fill_contract_and_cursor_validation(){
+        let f=json!({"id":"f1","order_id":99,"created_at":"2026-12-10T00:00:01.123Z","side":"sell","size":"2","price":"80001","commission":"0.1","fill_type":"normal"});
+        let n=normalize_fill(&f).unwrap();assert_eq!(n,json!({"fill_id":"f1","order_id":"99","created_at":"2026-12-10T00:00:01.123000+00:00","side":"sell","size":2.,"price":80001.,"commission":0.1,"fill_type":"normal","liquidation_charge":0.}));
+        assert!(page_cursor(&json!({"meta":{"after":null}})).unwrap().is_empty());assert!(page_cursor(&json!({"meta":{}})).is_err());assert!(page_cursor(&json!({"meta":{"after":1}})).is_err());
+        let mut f=f;f["meta_data"]=json!({"liquidation_fee_in_settling_asset":"NaN"});assert!(normalize_fill(&f).is_err());
+    }
     #[test]fn native_stop_flat_exit_requires_complete_ordered_actual_fills(){
         let active=json!({"size":2,"entry":80001.,"stop_id":100,"entry_cid":"entry"});
         let a=json!({"id":"e1","order_id":99,"product_id":7,"side":"buy","size":2,"price":"80001","commission":"0.1","fill_type":"normal","created_at":"2026-12-10T00:00:01Z"});

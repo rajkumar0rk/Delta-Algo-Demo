@@ -44,6 +44,23 @@ def fetch_fills(api,pid,start):
         require(cursor not in seen,"repeated_cursor");seen.add(cursor)
     raise ValueError("fill_pagination_limit")
 
+def native_terminal_order(db,cid,payload,action,pid):
+    """Historical terminal identity, not independent fill coverage."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='rust_terminal_proofs'").fetchone():return None
+    row=db.execute("SELECT payload FROM rust_terminal_proofs WHERE cid=?",(cid,)).fetchone()
+    if row is None:return None
+    proof=json.loads(row[0]);o=proof["order"];fills=proof["fills"]
+    require(str(o["client_order_id"])==cid and int(o["product_id"])==pid and o["side"]==payload["side"] and int(o["size"])==int(payload["size"]) and o["state"] in ("closed","cancelled"),"native_terminal_identity")
+    size=int(o["size"]);unfilled=int(o["unfilled_size"]);oid=str(o["id"])
+    require(0<=unfilled<=size and oid.isdigit() and int(oid)>0 and isinstance(fills,list),"native_terminal_quantity")
+    ids=set();total=0
+    for f in fills:
+        fid=str(f["id"]);qty=float(f["size"]);price=float(f["price"]);fee=float(f["commission"])
+        require(fid and fid not in ids and str(f["order_id"])==oid and int(f["product_id"])==pid and f["side"]==payload["side"] and f["fill_type"]=="normal" and all(map(math.isfinite,(qty,price,fee))) and qty>0 and qty.is_integer() and price>0 and fee>=0,"native_terminal_fill")
+        ids.add(fid);total+=qty
+    require(total==size-unfilled,"native_terminal_fill_coverage")
+    return dict(order_id=oid,state=o["state"],filled=size-unfilled,size=size,side=o["side"],action=action)
+
 def order_evidence(api,db,cache,asset,pid):
     rows=db.execute("SELECT cid,action,payload,status,created FROM intents ORDER BY created").fetchall()
     unknown=0;owned={};timeline=[];expected={}
@@ -60,8 +77,15 @@ def order_evidence(api,db,cache,asset,pid):
                 require(0<=unfilled<=size and o.get("id") is not None,"order_size_invalid")
                 order=dict(order_id=str(o["id"]),state=str(o["state"]),filled=size-unfilled,size=size,side=o["side"],action=r["action"])
                 cache[key]=order
-            except Exception:unknown+=1;order=None
+            except Exception as exc:
+                from delta import DeltaOrderNotFound
+                if isinstance(exc,DeltaOrderNotFound) and r["status"]=="reconciled":
+                    order=native_terminal_order(db,cid,payload,r["action"],pid)
+                    if order:cache[key]=order
+                else:order=None
+                if not order:unknown+=1
         if order:
+            require(order.get("side")==payload["side"] and order.get("action")==r["action"] and order.get("size")==int(payload["size"]) and 0<=order.get("filled",-1)<=int(payload["size"]),"cached_order_identity")
             oid=order["order_id"]
             require(oid not in owned,"duplicate_order_id")
             owned[oid]=order["action"];expected[oid]=order["filled"]

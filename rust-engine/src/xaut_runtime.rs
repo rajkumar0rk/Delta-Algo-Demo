@@ -164,7 +164,7 @@ fn original_order(api:&DemoReader,pid:u64,pending:&Value,cid:&str)->R<Option<Val
         let data=api.get("/v2/orders/history",&q,true)?;
         let rows=data["result"].as_array().ok_or("history_schema")?;
         history_match(rows,pid,cid,&pending["payload"],&mut found)?;
-        cursor=data["meta"]["after"].as_str().unwrap_or("").to_owned();
+        cursor=crate::lead_reconcile::page_cursor(&data)?;
         if cursor.is_empty(){need(rows.len()<50,"history_full_page_no_cursor")?;return Ok(found);}
         need(seen.insert(cursor.clone()),"history_repeated_cursor")?;
     }
@@ -201,7 +201,7 @@ fn fill_proof(api:&DemoReader,pid:u64,pending:&Value,current:i64)->R<Option<Valu
             let row=json!({"fill_id":fid,"order_id":oid,"created_at":ts.to_utc().to_rfc3339(),"size":size,"price":price,"side":r["side"],"commission":commission,"liquidation_charge":penalty,"fill_type":"normal"});
             if let Some(old)=fills.insert(fid,row.clone()){need(old==row,"conflicting_fill")?;}
         }
-        cursor=data["meta"]["after"].as_str().unwrap_or("").to_owned();
+        cursor=crate::lead_reconcile::page_cursor(&data)?;
         if cursor.is_empty(){need(rows.len()<50,"full_page_no_cursor")?;complete=true;break;}
         need(seen.insert(cursor.clone()),"repeated_cursor")?;
     }

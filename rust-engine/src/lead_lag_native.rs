@@ -570,12 +570,12 @@ fn quotes_worker(q:QuoteCache,stop:Arc<AtomicBool>){
         backoff(&stop,if matches!(e.as_str(),"HTTP_403"|"HTTP_429"|"subscription_rejected"){120}else{delay});delay=(delay*2).min(30);
     }
 }
-fn private_worker(root:std::path::PathBuf,g:Arc<AtomicU64>,stop:Arc<AtomicBool>,ready:Arc<AtomicBool>){
+fn private_worker(root:std::path::PathBuf,expected:String,g:Arc<AtomicU64>,stop:Arc<AtomicBool>,ready:Arc<AtomicBool>){
     let mut delay=1;
     while !stop.load(Ordering::Acquire){
         ready.store(false,Ordering::Release);g.fetch_add(1,Ordering::AcqRel);
         let result=(||->R<()>{
-            let api=DemoReader::open(&root.join("shared/lane-env/multi_btc_a.env"))?;api.identity()?;
+            let api=DemoReader::open(&root.join("shared/lane-env/multi_btc_a.env"))?;need(api.identity()?==expected,"private_identity_mismatch")?;
             let mut ws=demo_ws::connect(demo_ws::PRIVATE_HOST)?;demo_ws::send(&mut ws,api.private_ws_auth()?)?;
             let mut auth=false;let mut last=Instant::now();
             while !stop.load(Ordering::Acquire){
@@ -617,7 +617,7 @@ pub fn run(root:&Path)->R<()>{
         }alive.store(false,Ordering::Release);
     });}
     {let q=quotes.clone();let s=stop.clone();std::thread::spawn(move||quotes_worker(q,s));}
-    {let root=root.to_path_buf();let g=w.generation.clone();let s=stop.clone();let ready=private.clone();std::thread::spawn(move||private_worker(root,g,s,ready));}
+    {let root=root.to_path_buf();let uid=w.uid.clone();let g=w.generation.clone();let s=stop.clone();let ready=private.clone();std::thread::spawn(move||private_worker(root,uid,g,s,ready));}
     let mut last=[String::new(),String::new()];let mut lanes=[Value::Null,Value::Null];let mut next=[Instant::now(),Instant::now()];
     while !stop.load(Ordering::Acquire){
         for(i,a)in [Asset::Btc,Asset::Eth].into_iter().enumerate(){
