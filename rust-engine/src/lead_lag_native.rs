@@ -244,21 +244,15 @@ impl Journal{
 /// Native authenticated mutation session. Must be constructed only after
 /// both existing BTC/ETH owner locks have been obtained. No CLI invokes it
 /// yet: full native runtime and protective exit reconciliation are separate.
-pub struct Writer{api:DemoReader,products:[Product;2],journals:[Journal;2],_locks:Vec<File>,generation:Arc<AtomicU64>,recovery:[Probes;2]}
+pub struct Writer{api:DemoReader,products:[Product;2],journals:[Journal;2],_locks:Vec<File>,generation:Arc<AtomicU64>,recovery:[Probes;2],uid:String,identity_at:Instant}
 fn lock(path:&Path)->R<File>{
     let f=OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(path).map_err(|_|"owner_lock_open")?;
     f.try_lock_exclusive().map_err(|_|"owner_lock_busy")?;Ok(f)
 }
-fn identity(root:&Path)->R<(DemoReader,String)>{
-    let api=DemoReader::open(&root.join("shared/lane-env/multi_btc_a.env"))?;
-    let other=DemoReader::open(&root.join("shared/lane-env/multi_btc_b.env"))?;
-    let uid=api.identity()?;let uid2=other.identity()?;
-    let owner=parse(&std::fs::read_to_string(root.join("shared/lead-lag-subaccount1/ownership.json")).map_err(|_|"owner_manifest")?)?;
-    let main=id(&owner["main_uid"]).ok_or("main_identity")?;
-    need(uid!=uid2&&uid!=main&&uid2!=main,"account_isolation")?;Ok((api,uid))
-}
+fn identity(root:&Path)->R<(DemoReader,String)>{crate::demo_read::verify_accounts(root)}
 fn products(api:&DemoReader)->R<[Product;2]>{
-    Ok([Product::verified(Asset::Btc,&api.get("/v2/products/BTCUSD","",false)?)?,Product::verified(Asset::Eth,&api.get("/v2/products/ETHUSD","",false)?)?])
+    let p=[Product::verified(Asset::Btc,&api.get("/v2/products/BTCUSD","",false)?)?,Product::verified(Asset::Eth,&api.get("/v2/products/ETHUSD","",false)?)?];
+    need(p[0].pid!=p[1].pid,"duplicate_product_identity")?;Ok(p)
 }
 impl Writer{
     pub fn open(root:&Path)->R<Self>{
@@ -267,7 +261,13 @@ impl Writer{
         let(api,uid)=identity(root)?;let products=products(&api)?;
         for a in ["btc","eth"]{locks.push(lock(&root.join("shared/state/demo").join(format!("account_{uid}_{a}usd_runner.lock")))?);}
         let journals=[Journal::open(&dir.join("BTC.sqlite3"),&uid,products[0].pid,false)?,Journal::open(&dir.join("ETH.sqlite3"),&uid,products[1].pid,false)?];
-        Ok(Self{api,products,journals,_locks:locks,generation:Arc::new(AtomicU64::new(0)),recovery:std::array::from_fn(|_|Probes::default())})
+        Ok(Self{api,products,journals,_locks:locks,generation:Arc::new(AtomicU64::new(0)),recovery:std::array::from_fn(|_|Probes::default()),uid,identity_at:Instant::now()})
+    }
+    fn refresh_identity(&mut self,root:&Path)->R<()>{
+        if self.identity_at.elapsed()<Duration::from_secs(60){return Ok(());}
+        let(_,uid)=identity(root)?;
+        need(uid==self.uid&&self.api.identity()?==self.uid,"identity_unverified")?;
+        self.identity_at=Instant::now();Ok(())
     }
     /// Three independent authenticated probes, spaced by five seconds.
     /// Nothing is transmitted on recovery; even successful rearm returns
@@ -624,6 +624,7 @@ pub fn run(root:&Path)->R<()>{
             if Instant::now()<next[i]{continue;}
             let name=asset_name(a)?;
             let result=(||->R<String>{
+                w.refresh_identity(root)?;
                 if w.journals[i].pending()?>0{return Ok(format!("reconcile:{}",match w.reconcile_current(a)?{
                     crate::lead_reconcile::Outcome::NoIntent=>"no_intent",crate::lead_reconcile::Outcome::AwaitEvidence=>"await_evidence",crate::lead_reconcile::Outcome::AwaitBracket=>"await_bracket",crate::lead_reconcile::Outcome::CancelOwnedStop{..}=>"cancel_owned_stop",crate::lead_reconcile::Outcome::Halt{..}=>"halt",crate::lead_reconcile::Outcome::Settle{..}=>"settled"}));}
                 let mark=quotes.lock().ok().and_then(|q|q.mark(name,now()));

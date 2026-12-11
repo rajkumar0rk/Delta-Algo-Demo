@@ -292,12 +292,7 @@ pub fn run(root:&Path)->R<()>{
     need(std::env::var("MODE").as_deref()==Ok("demo")&&std::env::var("RUST_XAUT_ORDER_WRITER").as_deref()==Ok("explicit_demo"),"explicit_demo_only")?;
     let dir=root.join("shared/xaut-r19-subaccount1");
     let _runner=lock(&dir.join("runner.lock"))?;
-    let api=DemoReader::open(&root.join("shared/lane-env/multi_btc_a.env"))?;
-    let other=DemoReader::open(&root.join("shared/lane-env/multi_btc_b.env"))?;
-    let uid=api.identity()?;let uid2=other.identity()?;
-    let owner=parse(&std::fs::read_to_string(root.join("shared/lead-lag-subaccount1/ownership.json")).map_err(|_|"ownership_read")?)?;
-    let main=id(&owner["main_uid"]).ok_or("main_identity")?;
-    need(uid!=uid2&&uid!=main&&uid2!=main,"account_isolation")?;
+    let(api,uid)=crate::demo_read::verify_accounts(root)?;
     let _symbol=lock(&root.join("shared/state/demo").join(format!("account_{uid}_xautusd_runner.lock")))?;
     let p=api.get("/v2/products/XAUTUSD","",false)?;
     need(p["symbol"]==SYMBOL&&p["trading_status"]=="operational"&&p["contract_type"]=="perpetual_futures"&&p["is_quanto"]==false&&n(&p["contract_value"])?==0.001&&n(&p["tick_size"])?==0.01,"product_mismatch")?;
@@ -312,7 +307,7 @@ pub fn run(root:&Path)->R<()>{
     while !stop.load(Ordering::SeqCst){
         let t=now();let f=read_feed(&r.path,t).ok();
         let result=if identity.elapsed()>=Duration::from_secs(60){
-            match r.api.identity(){Ok(v) if v==uid=>{identity=Instant::now();r.step(f.as_ref(),t)},_=>Err("identity_unverified".into())}
+            match crate::demo_read::verify_accounts(root).and_then(|(_,v)|if r.api.identity()?==v{Ok(v)}else{Err("identity_unverified".into())}){Ok(v) if v==uid=>{identity=Instant::now();r.step(f.as_ref(),t)},_=>Err("identity_unverified".into())}
         }else{r.step(f.as_ref(),t)};
         // A journal I/O failure is process-fatal, not a transient opportunity
         // to submit another intent from a possibly divergent in-memory state.

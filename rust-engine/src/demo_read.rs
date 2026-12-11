@@ -3,15 +3,18 @@
 use crate::signing::{signature,DEMO_HOST};
 use reqwest::blocking::Client;
 use serde_json::{Value,json};
-use std::{io::Read as IoRead,path::Path,time::{Duration,SystemTime,UNIX_EPOCH}};
-use std::os::unix::fs::{MetadataExt,PermissionsExt};
+use std::{fs::OpenOptions,io::Read as IoRead,path::Path,time::{Duration,SystemTime,UNIX_EPOCH}};
+use std::os::unix::fs::{MetadataExt,PermissionsExt,OpenOptionsExt};
 struct Credentials{key:String,secret:String,uid:String}
 fn credentials(path:&Path)->Result<Credentials,&'static str>{
-    let meta=std::fs::symlink_metadata(path).map_err(|_|"credential_unavailable")?;
-    if !meta.is_file()||meta.permissions().mode()&0o077!=0{return Err("credential_permissions");}
-    // Compare owner with the dedicated state directory's owner; no UID or path is logged.
-    if meta.uid()!=std::fs::metadata(path.parent().ok_or("credential_path")?).map_err(|_|"credential_directory")?.uid(){return Err("credential_owner");}
-    let contents=std::fs::read_to_string(path).map_err(|_|"credential_read")?;
+    // Validate the opened inode, without following symlinks.
+    let mut f=OpenOptions::new().read(true).custom_flags(nix::libc::O_NOFOLLOW|nix::libc::O_CLOEXEC|nix::libc::O_NONBLOCK).open(path).map_err(|_|"credential_unavailable")?;
+    let meta=f.metadata().map_err(|_|"credential_metadata")?;
+    if !meta.is_file()||meta.permissions().mode()&0o077!=0||meta.len()>16384{return Err("credential_permissions");}
+    if meta.uid()!=nix::unistd::getuid().as_raw(){return Err("credential_owner");}
+    let mut contents=String::new();
+    (&mut f).take(16385).read_to_string(&mut contents).map_err(|_|"credential_read")?;
+    if contents.len()>16384{return Err("credential_size");}
     let mut result=Credentials{key:String::new(),secret:String::new(),uid:String::new()};
     for line in contents.lines(){
         let Some((k,v))=line.trim().split_once('=') else{continue};
@@ -20,13 +23,35 @@ fn credentials(path:&Path)->Result<Credentials,&'static str>{
         if !dst.is_empty()||v.is_empty()||!v.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'||b==b'-'){return Err("credential_format");}
         *dst=v.to_owned();
     }
-    if result.key.is_empty()||result.secret.is_empty()||result.uid.parse::<u64>().ok().filter(|x|*x>0).is_none(){return Err("credential_missing");}
+    if result.key.is_empty()||result.secret.is_empty()||canonical_uid(&result.uid).is_none(){return Err("credential_missing");}
     Ok(result)
 }
 pub struct DemoReader{http:Client,creds:Credentials}
 #[derive(Clone,Copy)]enum Read{Preferences,Profile,Positions,Orders}
 impl Read{fn route(self)->(&'static str,&'static str){match self{Self::Preferences=>("/v2/users/trading_preferences",""),Self::Profile=>("/v2/profile",""),Self::Positions=>("/v2/positions/margined",""),Self::Orders=>("/v2/orders","?states=open%2Cpending")}}}
-pub(crate) fn id(v:&Value)->Option<String>{v.as_u64().map(|n|n.to_string()).or_else(||v.as_str().filter(|s|s.parse::<u64>().is_ok()).map(str::to_owned))}
+fn canonical_uid(s:&str)->Option<String>{let v=s.parse::<u64>().ok()?;(v>0&&v.to_string()==s).then(||s.to_owned())}
+pub(crate) fn id(v:&Value)->Option<String>{v.as_u64().filter(|n|*n>0).map(|n|n.to_string()).or_else(||canonical_uid(v.as_str()?))}
+pub(crate) fn isolated_identity(pref:&Value,profile:&Value,expected:&str)->Result<String,String>{
+    let u=id(&profile["id"]).ok_or("profile_identity")?;
+    if id(&pref["user_id"]).as_ref()!=Some(&u)||u!=expected||profile["margin_mode"].as_str()!=Some("isolated"){return Err("identity_or_margin_mismatch".into());}
+    Ok(u)
+}
+pub(crate) fn distinct_accounts(a:&str,b:&str,main:&str)->bool{
+    [a,b,main].iter().all(|s|canonical_uid(s).is_some())&&a!=b&&a!=main&&b!=main
+}
+pub(crate) fn verify_accounts(root:&Path)->Result<(DemoReader,String),String>{
+    let owner:Value=serde_json::from_str(&std::fs::read_to_string(root.join("shared/lead-lag-subaccount1/ownership.json")).map_err(|_|"ownership_unavailable")?).map_err(|_|"ownership_invalid")?;
+    let main=id(&owner["main_uid"]).ok_or("main_identity")?;
+    let a=DemoReader::open(&root.join("shared/lane-env/multi_btc_a.env"))?;
+    let b=DemoReader::open(&root.join("shared/lane-env/multi_btc_b.env"))?;
+    let u1=a.identity()?;let u2=b.identity()?;
+    if !distinct_accounts(&u1,&u2,&main){return Err("account_isolation_unverified".into());}
+    Ok((a,u1))
+}
+fn valid_route(path:&str,query:&str)->bool{
+    path.starts_with("/v2/")&&path.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'/'|b'_'|b'-'))&&!path.contains("//")&&
+    (query.is_empty()||(query.starts_with('?')&&query.len()>1&&query[1..].bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'%'|b'&'|b'='|b'_'|b'-'|b'.'|b'~'|b'+'))))
+}
 pub(crate) fn number(v:&Value)->Option<f64>{v.as_f64().or_else(||v.as_str()?.parse().ok()).filter(|v|v.is_finite())}
 impl DemoReader{
     pub(crate) fn open(path:&Path)->Result<Self,String>{
@@ -41,7 +66,8 @@ impl DemoReader{
         self.get(path,query,false)
     }
     pub(crate) fn get(&self,path:&str,query:&str,envelope:bool)->Result<Value,String>{
-        let endpoint=if path.starts_with("/v2/orders/client_order_id/"){"/v2/orders/client_order_id/:id"}else if path.ends_with("/orders/leverage"){"/v2/products/:id/orders/leverage"}else{path};
+        if !valid_route(path,query){return Err("invalid_signed_route".into());}
+        let endpoint=if path.starts_with("/v2/orders/client_order_id/"){"/v2/orders/client_order_id/:id"}else if path.ends_with("/orders/leverage"){"/v2/products/:id/orders/leverage"}else if path.starts_with("/v2/orders/")&&path.rsplit('/').next().is_some_and(|s|s.bytes().all(|b|b.is_ascii_digit())){"/v2/orders/:id"}else{path};
         for attempt in 0..3{
             let ts=SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_|"clock")?.as_secs();
             let sig=signature(self.creds.secret.as_bytes(),"GET",ts,path,query,"");
@@ -71,9 +97,7 @@ impl DemoReader{
     }
     pub(crate) fn identity(&self)->Result<String,String>{
         let pref=self.read(Read::Preferences)?;let profile=self.read(Read::Profile)?;
-        let u=id(&profile["id"]).ok_or("profile_identity")?;
-        if id(&pref["user_id"]).as_ref()!=Some(&u)||u!=self.creds.uid||profile["margin_mode"].as_str()!=Some("isolated"){return Err("identity_or_margin_mismatch".into());}
-        Ok(u)
+        isolated_identity(&pref,&profile,&self.creds.uid)
     }
     /// Private to the crate. Called only after the compatible XAUT journal
     /// commits an intent and while its exclusive owner locks are held.
@@ -144,12 +168,7 @@ impl DemoReader{
     }
 }
 pub fn preflight(root:&Path)->Result<(),String>{
-    let owner:Value=serde_json::from_str(&std::fs::read_to_string(root.join("shared/lead-lag-subaccount1/ownership.json")).map_err(|_|"ownership_unavailable")?).map_err(|_|"ownership_invalid")?;
-    let main=id(&owner["main_uid"]).ok_or("main_identity")?;
-    let a=DemoReader::open(&root.join("shared/lane-env/multi_btc_a.env"))?;
-    let b=DemoReader::open(&root.join("shared/lane-env/multi_btc_b.env"))?;
-    let u1=a.identity().map_err(|e|format!("subaccount1:{e}"))?;let u2=b.identity().map_err(|e|format!("subaccount2:{e}"))?;
-    if u1==u2||main==u1||main==u2{return Err("account_isolation_unverified".into());}
+    let (a,_)=verify_accounts(root)?;
     let (p,o)=a.exposure().map_err(|e|format!("subaccount1_exposure:{e}"))?;
     println!("{}",json!({"event":"rust_demo_read_preflight","subaccount1_verified":true,"subaccount2_verified":true,"distinct_from_recorded_main":true,"margin_mode":"isolated","subaccount1_nonzero_positions":p,"subaccount1_open_orders":o,"orders_enabled":false}));
     Ok(())
@@ -169,7 +188,27 @@ fn classify_error(status:u16,is_json:bool,body:&[u8])->&'static str{
     }
     if status==403&&!is_json{"non_json_forbidden"}else{"unclassified_response"}
 }
-#[cfg(test)]mod tests{use super::*;#[test]fn forbidden_classification(){
+#[cfg(test)]mod tests{use super::*;
+#[test]fn identity_and_signed_route_fail_closed(){
+    let pref=json!({"user_id":42});let profile=json!({"id":"42","margin_mode":"isolated"});
+    assert_eq!(isolated_identity(&pref,&profile,"42").unwrap(),"42");
+    assert!(isolated_identity(&pref,&profile,"43").is_err());
+    assert!(isolated_identity(&pref,&json!({"id":42,"margin_mode":"portfolio"}),"42").is_err());
+    assert!(isolated_identity(&json!({"user_id":"042"}),&profile,"42").is_err());
+    assert!(distinct_accounts("42","43","44"));for b in ["42","0","043","-1",""]{assert!(!distinct_accounts("42",b,"44"));}
+    assert!(valid_route("/v2/orders/history","?product_ids=7&after=a%2Bb%3D"));
+    for p in ["https://evil.test/v2/orders","/v2//orders","/v2/../orders","/v2/orders?x=1","/v2/orders#x","/v2/orders/%2f"]{assert!(!valid_route(p,""));}
+    assert!(!valid_route("/v2/orders","?after=x#y"));
+}
+#[test]fn credential_file_rejects_symlink_and_public_permissions(){
+    use std::os::unix::fs::{symlink,PermissionsExt};
+    let dir=std::env::temp_dir().join(format!("auth-{}",uuid::Uuid::new_v4()));std::fs::create_dir(&dir).unwrap();
+    let p=dir.join("key");std::fs::write(&p,"DELTA_DEMO_API_KEY=fixture\nDELTA_DEMO_API_SECRET=fixture_secret\nEXPECTED_DELTA_ACCOUNT_ID=42\n").unwrap();
+    std::fs::set_permissions(&p,std::fs::Permissions::from_mode(0o644)).unwrap();assert!(credentials(&p).is_err());
+    std::fs::set_permissions(&p,std::fs::Permissions::from_mode(0o600)).unwrap();assert!(credentials(&p).is_ok());
+    symlink(&p,dir.join("link")).unwrap();assert!(credentials(&dir.join("link")).is_err());std::fs::remove_dir_all(dir).unwrap();
+}
+#[test]fn forbidden_classification(){
     assert_eq!(classify_error(400,true,br#"{"error":{"code":"order_not_found"}}"#),"order_not_found");
     assert_ne!(classify_error(400,true,br#"{"error":{"code":"invalid_signature"}}"#),"order_not_found");
     assert_eq!(classify_error(403,false,b"<html>Forbidden</html>"),"non_json_forbidden");
