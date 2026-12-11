@@ -52,10 +52,8 @@ impl Journal{
     }
 }
 fn public(client:&reqwest::blocking::Client,kind:&str,s:Spec)->R<Value>{
-    let r=client.get(format!("https://api.india.delta.exchange/v2/{kind}/{}",s.symbol)).send().map_err(|_|"public_transport")?;
-    let status=r.status().as_u16();if status!=200{return Err(format!("REST_HTTP_{status}"));}
-    let v:Value=r.json().map_err(|_|"public_json")?;
-    if v["success"]!=true||!v["result"].is_object(){return Err("public_schema".into());}Ok(v["result"].clone())
+    let v=crate::public_rest::get(client,&format!("/v2/{kind}/{}",s.symbol)).map_err(|e|e.replace("public_HTTP_","REST_HTTP_"))?;
+    if !v.is_object(){return Err("public_schema".into());}Ok(v)
 }
 fn product(client:&reqwest::blocking::Client,s:Spec)->R<()>{
     let p=public(client,"products",s)?;
@@ -130,7 +128,7 @@ fn launch_risk(c:reqwest::blocking::Client,s:Spec,g:u64)->Receiver<PollResult>{
 pub fn run(root:&Path,asset:&str)->R<()>{
     if std::env::var("RUST_OI_PAPER").as_deref()!=Ok("explicit_paper")||std::env::var("TRADING_ENABLED").as_deref()!=Ok("false"){return Err("explicit_paper_only".into());}
     let s=Spec::for_asset(asset)?;
-    let client=reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(1)).timeout(Duration::from_secs(2)).redirect(reqwest::redirect::Policy::none()).no_proxy().retry(reqwest::retry::never()).build().map_err(|_|"public_client")?;
+    let client=reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(1)).timeout(Duration::from_secs(6)).redirect(reqwest::redirect::Policy::none()).no_proxy().retry(reqwest::retry::never()).build().map_err(|_|"public_client")?;
     product(&client,s)?;
     let dir=root.join("shared/state/demo");
     let (mut journal,mut engine,protected)=Journal::open(&dir.join(s.profile.name()),s)?;

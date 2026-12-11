@@ -122,7 +122,7 @@ fn feed(s:Spec,source:usize,market:Arc<Mutex<Market>>,stop:Arc<AtomicBool>){
                         if source==3{
                             if v["type"]=="heartbeat"{heartbeat=Instant::now();}
                             if v["type"]=="subscriptions"{
-                                subscribed=v["channels"].as_array().is_some_and(|a|a.iter().any(|c|c["name"]=="funding_rate"&&c["error"].is_null()&&c["symbols"].as_array().is_some_and(|z|z.iter().any(|x|x==s.symbol))));
+                                subscribed=v["channels"].as_array().is_some_and(|a|a.iter().any(|c|c["name"]=="funding_rate"&&(c["error"].is_null()||c["error"]==false||c["error"]=="")&&c["symbols"].as_array().is_some_and(|z|z.iter().any(|x|x==s.symbol))));
                                 if !subscribed{return Err("funding_subscription_rejected".into());}
                             }
                         }
@@ -141,13 +141,16 @@ fn feed(s:Spec,source:usize,market:Arc<Mutex<Market>>,stop:Arc<AtomicBool>){
     }
 }
 fn products(s:Spec,m:Arc<Mutex<Market>>,stop:Arc<AtomicBool>)->R<()>{
-    let c=reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(2)).timeout(Duration::from_secs(4)).redirect(reqwest::redirect::Policy::none()).no_proxy().retry(reqwest::retry::never()).build().map_err(|_|"public_client")?;
+    let c=reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(2)).timeout(Duration::from_secs(6)).redirect(reqwest::redirect::Policy::none()).no_proxy().retry(reqwest::retry::never()).build().map_err(|_|"public_client")?;
     while !stop.load(Ordering::Acquire){
-        let r=(||->R<Value>{let r=c.get(format!("https://api.india.delta.exchange/v2/products/{}",s.symbol)).send().map_err(|_|"product_transport")?;
-            if r.status().as_u16()!=200{return Err("product_http".into());}let v:Value=r.json().map_err(|_|"product_json")?;let p=&v["result"];
-            if v["success"]!=true||p["symbol"]!=s.symbol||p["trading_status"]!="operational"||p["contract_type"]!="perpetual_futures"||p["is_quanto"]!=false||n(&p["contract_value"])!=Some(s.lot){return Err("product_identity".into());}Ok(p.clone())})();
+        let r=(||->R<Value>{
+            let p=crate::public_rest::get(&c,&format!("/v2/products/{}",s.symbol))?;
+            if p["symbol"]!=s.symbol||p["trading_status"]!="operational"||p["contract_type"]!="perpetual_futures"||p["is_quanto"]!=false||n(&p["contract_value"])!=Some(s.lot){return Err("product_identity".into());}Ok(p)
+        })();
+        let denied=r.as_ref().err().is_some_and(|e|matches!(e.as_str(),"public_HTTP_403"|"public_HTTP_429"));
+        if let Err(e)=&r{eprintln!("LEAD_PAPER_PRODUCT {e}");}
         m.lock().map_err(|_|"market_lock")?.product=r.ok().map(|p|(now(),p));
-        for _ in 0..600{if stop.load(Ordering::Acquire){break;}std::thread::sleep(Duration::from_millis(100));}
+        for _ in 0..if denied{1200}else{600}{if stop.load(Ordering::Acquire){break;}std::thread::sleep(Duration::from_millis(100));}
     }Ok(())
 }
 fn respond(mut stream:TcpStream,health:&Value,db:&Connection,s:Spec){

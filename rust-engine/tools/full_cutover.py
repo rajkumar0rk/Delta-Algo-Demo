@@ -130,12 +130,17 @@ def shadow(group):
                 except (ValueError,OSError,sqlite3.Error,KeyError):pass
                 time.sleep(2)
         finally:
+            if not ok and kind=="lead":
+                try:
+                    h=http(checkport);emit("CUTOVER_SCRATCH_HEALTH",group=name,connected=h.get("connected"),market=h.get("market"))
+                except Exception:pass
             if proc.poll() is None:proc.terminate()
             try:_,err=proc.communicate(timeout=12)
             except subprocess.TimeoutExpired:proc.kill();_,err=proc.communicate()
         if not ok:
             # Only fixed Rust error categories, not raw state or credentials.
-            matches=re.findall(r"(?:LEAD_PAPER_RUNTIME_FAILED|OI_PAPER_RUNTIME_FAILED|ETH_PAPER_RUNTIME_FAILED) ([a-zA-Z0-9_:-]{1,100})",err)
+            matches=re.findall(r"(?:LEAD_PAPER_RUNTIME_FAILED|OI_PAPER_RUNTIME_FAILED|ETH_PAPER_RUNTIME_FAILED|LEAD_PAPER_PRODUCT|LEAD_PAPER_FEED|ETH_PAPER_CANDLE|ETH_PAPER_REST|ETH_PAPER_FEED) ([a-zA-Z0-9_:-]{1,100})",err)
+            emit("CUTOVER_SCRATCH_CATEGORIES",group=name,categories=sorted(set(matches))[:15])
             raise RuntimeError("scratch_"+name+"_"+(matches[-1] if matches else "health_unverified"))
         for rel,k in paths:record(scratch/rel,k)
         emit("CUTOVER_SCRATCH_PASS",group=name)

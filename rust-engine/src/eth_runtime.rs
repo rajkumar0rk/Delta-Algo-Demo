@@ -61,11 +61,7 @@ fn worker(f:Arc<Mutex<Feed>>,stop:Arc<AtomicBool>){
         for _ in 0..if denied{1200}else{delay*10}{if stop.load(Ordering::Acquire){break;}std::thread::sleep(Duration::from_millis(100));}delay=(delay*2).min(30);
     }
 }
-fn get(c:&reqwest::blocking::Client,path:&str)->R<Value>{
-    let r=c.get(format!("https://api.india.delta.exchange{path}")).send().map_err(|_|"public_transport")?;
-    if r.status().as_u16()!=200{return Err(format!("public_HTTP_{}",r.status().as_u16()));}
-    let v:Value=r.json().map_err(|_|"public_json")?;if v["success"]!=true{return Err("public_rejected".into());}Ok(v["result"].clone())
-}
+fn get(c:&reqwest::blocking::Client,path:&str)->R<Value>{crate::public_rest::get(c,path)}
 fn rest(c:&reqwest::blocking::Client)->R<Snapshot>{
     let v=get(c,"/v2/tickers/ETHUSD")?;if v["symbol"]!="ETHUSD"{return Err("symbol".into());}
     let q=&v["quotes"];let num=|x:&Value|n(x).ok_or("quote_number");let at=timestamp(&v["timestamp"]).ok_or("timestamp")?;
@@ -95,7 +91,7 @@ fn candles(raw:&Value,t:f64)->R<Signal>{
         }prev=Some(at);output=Some(out);
     }result.ok_or("candle_history".into())
 }
-fn fetch_candles(c:&reqwest::blocking::Client)->R<Signal>{let t=now();let start=closed(t)+900-900000;let raw=get(c,&format!("/v2/history/candles?resolution=15m&symbol=ETHUSD&start={start}&end={}",t as i64+1))?;candles(&raw,t)}
+fn fetch_candles(c:&reqwest::blocking::Client)->R<Signal>{let t=now();let start=closed(t)+900-900000;let raw=get(c,&format!("/v2/history/candles?resolution=15m&symbol=ETHUSD&start={start}&end={}",closed(t)+900))?;candles(&raw,t)}
 fn kv(db:&Connection,key:&str)->R<Value>{let r:Option<String>=sql(db.query_row("SELECT value FROM kv WHERE key=?",[key],|r|r.get(0)).optional())?;r.map(|v|serde_json::from_str(&v).map_err(|_|"kv_schema".into())).unwrap_or(Ok(Value::Null))}
 fn set(db:&Connection,k:&str,v:&Value)->R<()>{sql(db.execute("INSERT OR REPLACE INTO kv(key,value) VALUES(?,?)",params![k,enc(v)]))?;Ok(())}
 struct Lane{db:Connection,engine:Engine,id:&'static str}
@@ -159,7 +155,7 @@ pub fn run(root:&Path)->R<()>{
     if std::env::var("RUST_ETH_PAPER").as_deref()!=Ok("explicit_paper")||std::env::var("TRADING_ENABLED").as_deref()!=Ok("false"){return Err("explicit_paper_only".into());}
     let portfolio=match std::env::var("MARGIN_MODE").as_deref(){Ok("portfolio")=>true,Ok("isolated")=>false,_=>return Err("explicit_margin_mode".into())};
     let dir=root.join("shared/state/demo");let _a=lock(&dir.join(IDS[0]).join("runner.lock"))?;let _b=lock(&dir.join(".eth15m-exit-variants.lock"))?;
-    let c=reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(2)).timeout(Duration::from_secs(5)).redirect(reqwest::redirect::Policy::none()).no_proxy().retry(reqwest::retry::never()).build().map_err(|_|"public_client")?;
+    let c=reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(2)).timeout(Duration::from_secs(6)).redirect(reqwest::redirect::Policy::none()).no_proxy().retry(reqwest::retry::never()).build().map_err(|_|"public_client")?;
     let p=get(&c,"/v2/products/ETHUSD")?;
     if p["symbol"]!="ETHUSD"||p["contract_type"]!="perpetual_futures"||p["trading_status"]!="operational"||p["is_quanto"]!=false||n(&p["tick_size"])!=Some(0.05)||n(&p["contract_value"])!=Some(0.01)||n(&p["taker_commission_rate"])!=Some(0.0005){return Err("frozen_product_terms".into());}
     let maint=n(&p["maintenance_margin"]).ok_or("maintenance")?;
@@ -170,8 +166,8 @@ pub fn run(root:&Path)->R<()>{
     while !stop.load(Ordering::Acquire){
         let t=now();let (mut queue,latest,dropped)={let mut f=feed.lock().map_err(|_|"feed_lock")?;let q=std::mem::take(&mut f.queue);let d=std::mem::take(&mut f.dropped);(q,f.latest(t),d)};
         if dropped>0{eprintln!("ETH_PAPER_MARK_BUFFER_GAP {dropped}");}
-        if let Some(r)=take(&mut cj){match r{Ok(b)=>bar=Some(b),Err(e)=>eprintln!("ETH_PAPER_CANDLE {e}")}}
-        if let Some(r)=take(&mut rj){match r{Ok(s)=>backup=Some(s),Err(e)=>eprintln!("ETH_PAPER_REST {e}")}}
+        if let Some(r)=take(&mut cj){match r{Ok(b)=>bar=Some(b),Err(e)=>{if matches!(e.as_str(),"public_HTTP_403"|"public_HTTP_429"){next_c=Instant::now()+Duration::from_secs(120);}eprintln!("ETH_PAPER_CANDLE {e}")}}}
+        if let Some(r)=take(&mut rj){match r{Ok(s)=>backup=Some(s),Err(e)=>{if matches!(e.as_str(),"public_HTTP_403"|"public_HTTP_429"){next_r=Instant::now()+Duration::from_secs(120);}eprintln!("ETH_PAPER_REST {e}")}}}
         if latest.is_none()&&rj.is_none()&&Instant::now()>=next_r{let c=c.clone();rj=Some(job(move||rest(&c)));next_r=Instant::now()+Duration::from_secs(2);}
         let current=latest.or_else(||backup.clone().filter(|s|s.valid(now())));
         if let Some(s)=current.clone(){queue.push_back(s);}
