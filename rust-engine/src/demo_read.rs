@@ -48,6 +48,12 @@ pub(crate) fn verify_accounts(root:&Path)->Result<(DemoReader,String),String>{
     if !distinct_accounts(&u1,&u2,&main){return Err("account_isolation_unverified".into());}
     Ok((a,u1))
 }
+pub fn auth_fixture(v:&Value)->Value{
+    let Some(expected)=v["expected"].as_str()else{return Value::Bool(false);};
+    let Some(main)=v["main"].as_str()else{return Value::Bool(false);};
+    let Some(other)=v["other"].as_str()else{return Value::Bool(false);};
+    Value::Bool(distinct_accounts(expected,other,main)&&isolated_identity(&v["preferences"],&v["profile"],expected).is_ok())
+}
 fn valid_route(path:&str,query:&str)->bool{
     path.starts_with("/v2/")&&path.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'/'|b'_'|b'-'))&&!path.contains("//")&&
     (query.is_empty()||(query.starts_with('?')&&query.len()>1&&query[1..].bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'%'|b'&'|b'='|b'_'|b'-'|b'.'|b'~'|b'+'))))

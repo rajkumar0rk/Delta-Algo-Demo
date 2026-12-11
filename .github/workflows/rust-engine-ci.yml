@@ -2,16 +2,16 @@ name: Rust engine migration - shadow validation
 on:
   push:
     branches: [rust-engine-migration]
-    paths: ['rust-engine/**', '.github/workflows/rust-engine-ci.yml']
+    paths: ['rust-engine/**', '.github/workflows/rust-engine-ci.yml', 'vps-btc-ema-st/**']
   pull_request:
-    paths: ['rust-engine/**', '.github/workflows/rust-engine-ci.yml']
+    paths: ['rust-engine/**', '.github/workflows/rust-engine-ci.yml', 'vps-btc-ema-st/**']
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   shadow:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Rust build and unit tests
@@ -32,5 +32,14 @@ jobs:
         run: python3 rust-engine/lead_paper_parity.py rust-engine/target/release/delta-rust-engine
       - name: ETH legacy and exit-variant paper parity
         run: python3 rust-engine/eth_paper_parity.py rust-engine/target/release/delta-rust-engine
+      - name: Install existing Python reference dependencies
+        run: python3 -m pip install -r vps-btc-ema-st/requirements.txt
+      - name: Auth signing and closed-pair recovery reference parity
+        run: python3 rust-engine/runtime_contract_parity.py rust-engine/target/release/delta-rust-engine
+      - name: Independent audit and dashboard compatibility
+        working-directory: vps-btc-ema-st
+        run: |
+          python3 -m pytest -q tests/test_rust_dashboard_contract.py tests/test_lead_lag_fill_audit.py tests/test_dashboard_subaccount1_integrated.py tests/test_dashboard_lead_lag.py tests/test_dashboard_r19.py
+          node --check dashboard_subaccount1.js
       - name: In-memory latency benchmark
         run: rust-engine/target/release/delta-rust-engine bench

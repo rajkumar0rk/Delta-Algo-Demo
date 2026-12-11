@@ -50,7 +50,7 @@ pub fn pair(pid:u64,e:&Intent,c:&Intent,eo:&Value,co:&Value,rows:Vec<Value>)->R<
         let q=i(&f["size"])?;need(q>0&&q<=qty,"recovery_fill_size")?;
         let fd=match f["side"].as_str(){Some("buy")=>1,Some("sell")=>-1,_=>return Err("recovery_fill_side".into())};let oid=id(&f["order_id"])?;
         if oid==ei&&fd==d&&closed==0&&opened+q<=qty{opened+=q;last_entry=Some(at);opens.push(id(&f["id"])?);}
-        else if oid==ci&&fd==-d&&opened==qty&&closed+q<=qty&&last_entry.is_some_and(|a|at>a)&&at as f64/1e6>=c.at-1.{closed+=q;exits.push(f);}
+        else if oid==ci&&fd==-d&&opened==qty&&closed+q<=qty&&last_entry.is_some_and(|a|at>a)&&at as f64/1e6>=c.at-1.{closed+=q;exits.push(crate::lead_reconcile::normalize_fill(&f)?);}
         else{return Err("recovery_foreign_or_ambiguous_fill".into());}
     }
     need(opened==qty&&closed==qty,"recovery_fill_coverage")?;
@@ -74,6 +74,12 @@ impl Probes{
         if self.proof.as_ref().is_some_and(|old|old!=&p){self.count=0;}
         self.proof=Some(p);self.count=(self.count+1).min(REQUIRED);self.count==REQUIRED
     }
+}
+/// Offline replay only: no credential or network access.
+pub fn fixture(v:&Value)->Value{
+    let read=|a:&Value|->Option<Intent>{Some(Intent{cid:a["cid"].as_str()?.into(),action:a["action"].as_str()?.into(),payload:a["payload"].clone(),status:a["status"].as_str()?.into(),at:a["at"].as_f64()?})};
+    let (Some(e),Some(c),Some(pid),Some(rows))=(read(&v["entry"]),read(&v["close"]),v["pid"].as_u64(),v["rows"].as_array())else{return Value::Null;};
+    pair(pid,&e,&c,&v["entry_order"],&v["close_order"],rows.clone()).unwrap_or(Value::Null)
 }
 #[cfg(test)]mod tests{
     use super::*;

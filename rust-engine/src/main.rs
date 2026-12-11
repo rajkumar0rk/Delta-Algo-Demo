@@ -90,6 +90,18 @@ fn main(){
                 match delta_rust_engine::r19_paper::fixture(&value){Ok(v)=>println!("{v}"),Err(e)=>{eprintln!("R19_PAPER_FIXTURE {e}");std::process::exit(1);}}
             }
         },
+        Some("runtime-contract-parity")=>{
+            for line in io::stdin().lock().lines(){
+                let v:serde_json::Value=serde_json::from_str(&line.expect("stdin")).expect("fixture");
+                let out=match v["kind"].as_str(){
+                    Some("auth")=>delta_rust_engine::demo_read::auth_fixture(&v),
+                    Some("sign")=>serde_json::json!(delta_rust_engine::signing::signature(v["secret"].as_str().expect("secret").as_bytes(),v["method"].as_str().expect("method"),v["timestamp"].as_u64().expect("timestamp"),v["path"].as_str().expect("path"),v["query"].as_str().expect("query"),v["body"].as_str().expect("body"))),
+                    Some("pair")=>delta_rust_engine::lead_recovery::fixture(&v),
+                    Some("fill")=>delta_rust_engine::lead_reconcile::audit_fixture(&v["fill"]),
+                    _=>serde_json::Value::Null
+                };println!("{out}");
+            }
+        },
         Some("execution-parity")=>{
             for line in io::stdin().lock().lines(){
                 let value:serde_json::Value=serde_json::from_str(&line.expect("stdin")).expect("fixture");

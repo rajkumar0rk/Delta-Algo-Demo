@@ -173,6 +173,9 @@ pub fn transition(pid:u64,tick:f64,action:&str,p:&Value,active:&Value,pos:&Value
     let bound_violation=f64::from(d)*(entry-limit)>1e-8;
     Ok(Outcome::Settle{active:candidate,halt_after_close:if bound_violation{Some("entry_price_bound_violated")}else{None}})
 }
+pub fn audit_fixture(v:&Value)->Value{
+    normalize_fill(v).unwrap_or(Value::Null)
+}
 #[cfg(test)]mod tests{use super::*;
     fn payload(close:bool)->Value{let mut p=json!({"product_id":7,"size":5,"side":if close{"sell"}else{"buy"},"client_order_id":"llb-0123456789abcdef01234567","reduce_only":close,"order_type":if close{"market_order"}else{"limit_order"}});
         if !close{p["time_in_force"]="ioc".into();p["limit_price"]="80010".into();p["bracket_stop_loss_price"]="73500".into();p["bracket_stop_trigger_method"]="mark_price".into();}p}
