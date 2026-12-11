@@ -178,7 +178,7 @@ pub fn shadow(root:&Path,seconds:u64)->R<()>{
     if !(10..=60).contains(&seconds){return Err("bounded_shadow_duration".into());}
     let (s,source_events)=source(root)?;
     let before=s.paper_account.trades;
-    let dir=root.join("shared").join(format!("rust-r19-shadow-{}",uuid::Uuid::new_v4()));
+    let dir=std::env::temp_dir().join(format!("rust-r19-shadow-{}",uuid::Uuid::new_v4()));
     let mut j=Journal::new(&dir)?;let mut e=Engine::new(s).map_err(str::to_owned)?;
     e.gap("shadow_restart");j.save(&mut e,ns())?;
     let deadline=Instant::now()+Duration::from_secs(seconds);
@@ -226,6 +226,7 @@ pub fn shadow(root:&Path,seconds:u64)->R<()>{
     if integrity!="ok"{return Err("shadow_integrity_failed".into());}
     let verified=books>0&&restored.paper_account.trades>=before;
     println!("{}",json!({"event":"rust_r19_native_paper_shadow","verified_books":books,"trades_observed":e.trade_count,"evaluations":e.evaluations,"reconnects":reconnects,"durable_commits":commits,"source_events_at_seed":source_events,"source_closed_trades":before,"shadow_closed_trades":restored.paper_account.trades,"persistent_state_verified":verified,"exact_bytes_verified":true,"float_roundtrip_verified":true,"sqlite_integrity_ok":true,"orders_enabled":false,"source_journal_read_only":true,"authoritative_runtime":false}));
+    drop(ro);fs::remove_dir_all(&dir).map_err(|_|"shadow_cleanup")?;
     if !verified{return Err("native_paper_feed_unverified".into());}Ok(())
 }
 #[cfg(test)]mod tests{use super::*;

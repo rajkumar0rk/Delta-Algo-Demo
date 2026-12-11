@@ -574,6 +574,47 @@ pub fn shadow(root:&Path)->R<()>{
             j.settle(payload["client_order_id"].as_str().unwrap(),Value::Null).unwrap();assert_eq!(j.state("halted").unwrap(),"protective_stop_unverified");assert!(j.state("halt_after_close").unwrap().is_null());}
         std::fs::remove_dir_all(dir).unwrap();
     }
+    #[test]fn native_full_lifecycle_replay_restarts_both_assets_and_sides(){
+        use crate::lead_reconcile::{transition,Evidence,Outcome};
+        for (pid,tick,entry,asset) in [(7,0.5,80001.,Asset::Btc),(8,0.05,3001.,Asset::Eth)]{
+            for d in [1i64,-1]{
+                for filled in 0..=5{
+                    let dir=std::env::temp_dir().join(format!("native-lifecycle-{}",uuid::Uuid::new_v4()));std::fs::create_dir(&dir).unwrap();let path=dir.join("lane.sqlite3");
+                    {let db=Connection::open(&path).unwrap();db.execute_batch("CREATE TABLE identity(uid TEXT,pid INTEGER);CREATE TABLE intents(cid TEXT PRIMARY KEY,action TEXT,payload TEXT,status TEXT,created REAL);CREATE TABLE lane_state(k TEXT PRIMARY KEY,v TEXT);").unwrap();db.execute("INSERT INTO identity VALUES('42',?)",[pid]).unwrap();}
+                    let ec="llb-0123456789abcdef01234567";let cc="llb-1123456789abcdef01234567";
+                    let side=if d>0{"buy"}else{"sell"};let exit=if d>0{"sell"}else{"buy"};
+                    let stop_price=entry*(1.-d as f64*0.08);
+                    let ep=json!({"product_id":pid,"size":5,"side":side,"order_type":"limit_order","reduce_only":false,"client_order_id":ec,"time_in_force":"ioc","limit_price":(entry+d as f64*10.).to_string(),"bracket_stop_loss_price":stop_price.to_string(),"bracket_stop_trigger_method":"mark_price"});
+                    let plan=Plan{action:if d>0{Action::OpenLong}else{Action::OpenShort},payload:ep.clone(),expires:101.,reserve:50.,before:0};
+                    let e=Evidence{order:json!({"id":99,"client_order_id":ec,"product_id":pid,"side":side,"size":5,"unfilled_size":5-filled,"state":"closed"}),fills:if filled>0{vec![json!({"id":"entry","order_id":99,"product_id":pid,"side":side,"size":filled,"price":entry,"commission":0.1,"fill_type":"normal"})]}else{vec![]}};
+                    let pos=json!({"size":d*filled,"product_id":pid,"entry_price":entry});
+                    let stop=json!({"id":100,"product_id":pid,"side":exit,"size":filled,"reduce_only":true,"stop_order_type":"stop_loss_order","stop_trigger_method":"mark_price","stop_price":stop_price});
+                    let orders=if filled>0{vec![stop.clone()]}else{vec![]};
+                    {let j=Journal::open(&path,"42",pid,false).unwrap();j.prepare(&plan,100.).unwrap();}
+                    let active;
+                    {let j=Journal::open(&path,"42",pid,false).unwrap();assert!(j.prepare(&plan,100.).is_err());assert_eq!(j.pending().unwrap(),1);
+                        if filled>0{let mut no=e.clone();no.fills.clear();assert_eq!(transition(pid,tick,plan.action.name(),&ep,&Value::Null,&pos,&orders,&no,1.).unwrap(),Outcome::AwaitEvidence);}
+                        let Outcome::Settle{active:a,halt_after_close:None}=transition(pid,tick,plan.action.name(),&ep,&Value::Null,&pos,&orders,&e,1.).unwrap()else{panic!("entry transition")};
+                        j.settle_with_proof(ec,a.clone(),None,Some(&e)).unwrap();active=a;
+                    }
+                    if filled>0{
+                        let cp=json!({"product_id":pid,"size":filled,"side":exit,"order_type":"market_order","reduce_only":true,"client_order_id":cc});
+                        let close=Plan{action:if d>0{Action::CloseLong}else{Action::CloseShort},payload:cp.clone(),expires:111.,reserve:0.,before:d*filled};
+                        let evidence=Evidence{order:json!({"id":101,"client_order_id":cc,"product_id":pid,"side":exit,"size":filled,"unfilled_size":0,"state":"closed"}),fills:vec![json!({"id":"exit","order_id":101,"product_id":pid,"side":exit,"size":filled,"price":entry+d as f64,"commission":0.1,"fill_type":"normal"})]};
+                        {let j=Journal::open(&path,"42",pid,false).unwrap();assert_eq!(j.state("active").unwrap(),active);j.prepare(&close,110.).unwrap();}
+                        {let j=Journal::open(&path,"42",pid,false).unwrap();assert!(j.prepare(&close,110.).is_err());
+                            assert_eq!(transition(pid,tick,close.action.name(),&cp,&active,&json!({"size":0}),&[stop],&evidence,1.).unwrap(),Outcome::CancelOwnedStop{order_id:100});
+                            assert!(j.reserve_stop_mutation("rust_stop_cancel_attempt",&active,100,None,111.).unwrap());}
+                        {let j=Journal::open(&path,"42",pid,false).unwrap();assert!(!j.reserve_stop_mutation("rust_stop_cancel_attempt",&active,100,None,112.).unwrap());
+                            let Outcome::Settle{active:a,halt_after_close:None}=transition(pid,tick,close.action.name(),&cp,&active,&json!({"size":0}),&[],&evidence,3.).unwrap()else{panic!("exit transition")};
+                            j.settle_with_proof(cc,a,None,Some(&evidence)).unwrap();assert_eq!(j.terminal_proof_count().unwrap(),2);}
+                    }
+                    {let j=Journal::open(&path,"42",pid,false).unwrap();assert_eq!(j.pending().unwrap(),0);assert!(j.state("active").unwrap().is_null());}
+                    std::fs::remove_dir_all(dir).unwrap();let _=asset;
+                }
+            }
+        }
+    }
     #[test]fn compatible_journal_intent_is_not_retried(){
         let dir=std::env::temp_dir().join(format!("native-lead-{}",uuid::Uuid::new_v4()));std::fs::create_dir(&dir).unwrap();
         let path=dir.join("BTC.sqlite3");{let db=Connection::open(&path).unwrap();db.execute_batch("CREATE TABLE identity(uid TEXT,pid INTEGER);INSERT INTO identity VALUES('42',7);CREATE TABLE intents(cid TEXT PRIMARY KEY,action TEXT,payload TEXT,status TEXT,created REAL);CREATE TABLE lane_state(k TEXT PRIMARY KEY,v TEXT);INSERT INTO lane_state VALUES('active','null');").unwrap();}

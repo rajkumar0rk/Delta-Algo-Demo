@@ -256,6 +256,57 @@ impl Runtime{
         self.submit(d,false,"signal")?;Ok("entry_submitted")
     }
 }
+/// Independent GET-only verification of an already closed journal trade.
+/// No inference from current position, no new order, no journal mutation.
+pub fn closed_trade_audit(root:&Path)->R<()>{
+    let(api,uid)=crate::demo_read::verify_accounts(root)?;
+    let db=ro(&root.join("shared/xaut-r19-subaccount1/XAUT.sqlite3"))?;
+    let product=api.get("/v2/products/XAUTUSD","",false)?;
+    let pid=u(&product["id"])?;
+    need(product["symbol"]==SYMBOL&&n(&product["contract_value"])?==0.001,"product_identity")?;
+    let (state,entry,exit,rows)={
+        sql(db.execute_batch("BEGIN"))?;
+        let state=parse(&sql(db.query_row("SELECT data FROM state WHERE id=1",[],|r|r.get::<_,String>(0)))?)?;
+        let (entry,exit):(String,String)=sql(db.query_row("SELECT entry,exit FROM trades ORDER BY id DESC LIMIT 1",[],|r|Ok((r.get(0)?,r.get(1)?))))?;
+        let(entry,exit)=(parse(&entry)?,parse(&exit)?);
+        let mut rows=Vec::new();
+        for proof in [&entry,&exit]{
+            let cid=proof["cid"].as_str().ok_or("audit_cid")?;
+            let (created,payload,saved):(f64,String,String)=sql(db.query_row("SELECT created,payload,proof FROM orders WHERE cid=?",[cid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))))?;
+            need(parse(&saved)?==*proof,"audit_journal_proof_mismatch")?;
+            rows.push((created,parse(&payload)?));
+        }
+        sql(db.execute_batch("COMMIT"))?;(state,entry,exit,rows)
+    };
+    need(state["uid"]==uid&&u(&state["pid"])?==pid,"journal_identity")?;
+    need(rows[0].0<rows[1].0&&rows[0].1["reduce_only"]==false&&rows[1].1["reduce_only"]==true&&signed(&entry["side"])? == -signed(&exit["side"])?,"audit_pair_identity")?;
+    let mut count=0;
+    for (k,proof) in [&entry,&exit].iter().enumerate(){
+        let(created,payload)=&rows[k];let cid=proof["cid"].as_str().ok_or("audit_cid")?;
+        let pending=json!({"created":created,"payload":payload});
+        let o=original_order(&api,pid,&pending,cid)?.ok_or("audit_terminal_missing")?;
+        need(o["client_order_id"]==cid&&u(&o["product_id"])?==pid&&o["side"]==payload["side"]&&u(&o["size"])?==1&&u(&o["unfilled_size"])?==0&&matches!(o["state"].as_str(),Some("closed"|"cancelled"))&&opaque_id(&o["id"])==opaque_id(&proof["order_id"]),"audit_terminal_identity")?;
+        let oid=opaque_id(&o["id"]).ok_or("audit_oid")?;
+        let actual=crate::lead_reconcile::all_fills(&api,pid,*created)?;
+        let mut fresh=Vec::new();
+        for f in actual{
+            if opaque_id(&f["order_id"]).as_deref()==Some(&oid){
+                fresh.push(crate::lead_reconcile::normalize_fill(&f)?);
+            }
+        }
+        let expected=proof["fills"].as_array().ok_or("audit_saved_fills")?;
+        need(fresh.len()==expected.len()&& !fresh.is_empty(),"audit_fill_count")?;
+        let mut total=0.;
+        for f in &fresh{
+            let old=expected.iter().find(|e|e["fill_id"]==f["fill_id"]).ok_or("audit_fill_missing")?;
+            let stamp=|v:&Value|->R<i64>{Ok(chrono::DateTime::parse_from_rfc3339(v["created_at"].as_str().ok_or("audit_time")?).map_err(|_|"audit_time")?.timestamp_micros())};
+            need(stamp(old)?==stamp(f)?&&old["side"]==f["side"]&&f["side"]==payload["side"]&&f["fill_type"]=="normal"&&n(&f["liquidation_charge"])?==0.&&["size","price","commission","liquidation_charge"].iter().all(|key|number(&old[*key])==number(&f[*key])),"audit_fill_mismatch")?;
+            total+=n(&f["size"])?;count+=1;
+        }
+        need(total==1.&&u(&proof["size"])?==1,"audit_fill_coverage")?;
+    }
+    println!("{}",json!({"event":"xaut_authenticated_closed_trade_audit","verified_closed_pairs":1,"verified_fill_count":count,"fresh_exchange_evidence":true,"journal_read_only":true,"orders_enabled":false}));Ok(())
+}
 pub fn shadow(root:&Path)->R<()>{
     let dir=root.join("shared/xaut-r19-subaccount1");let db=ro(&dir.join("XAUT.sqlite3"))?;
     let s=parse(&sql(db.query_row("SELECT data FROM state WHERE id=1",[],|r|r.get::<_,String>(0)))?)?;

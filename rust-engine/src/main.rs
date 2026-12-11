@@ -3,6 +3,10 @@ use std::{hint::black_box,io::{self,BufRead},time::Instant};
 fn quote(v:&[f64])->Quote{Quote{at:v[0],observed:v[1],bid:v[2],ask:v[3],bid_size:v[4],ask_size:v[5]}}
 fn main(){
     match std::env::args().nth(1).as_deref(){
+        Some("xaut-closed-audit")=>{
+            let root=std::path::PathBuf::from(std::env::args().nth(2).expect("root"));
+            if let Err(e)=delta_rust_engine::xaut_runtime::closed_trade_audit(&root){eprintln!("XAUT_CLOSED_AUDIT_FAILED {e}");std::process::exit(1);}
+        },
         Some("xaut-shadow")|Some("xaut-demo")=>{
             let mut a=std::env::args().skip(1);let mode=a.next().unwrap();let root=std::path::PathBuf::from(a.next().expect("root"));
             let result=if mode=="xaut-shadow"{delta_rust_engine::xaut_runtime::shadow(&root)}else{

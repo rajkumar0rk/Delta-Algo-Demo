@@ -114,11 +114,12 @@ fn worker(source:usize,state:Arc<Mutex<Shared>>,stop:Arc<AtomicBool>){
     }
 }
 pub fn shadow(seconds:u64)->Result<(),String>{
-    if !(10..=60).contains(&seconds){return Err("bounded_run".into());}
+    if !(10..=300).contains(&seconds){return Err("bounded_run".into());}
     let state=Arc::new(Mutex::new(Shared::default()));let stop=Arc::new(AtomicBool::new(false));let mut workers=Vec::new();
     for source in 0..4{let s=state.clone();let f=stop.clone();workers.push(std::thread::spawn(move||worker(source,s,f)));}
-    let end=Instant::now()+Duration::from_secs(seconds);let(mut pairs,mut signals,mut xaut) = ([0u64;2],[0u64;2],0u64);
+    let end=Instant::now()+Duration::from_secs(seconds);let(mut pairs,mut signals,mut xaut) = ([0u64;2],[0u64;2],0u64);let mut polls=0u64;
     while Instant::now()<end{
+        polls+=1;
         {let s=state.lock().map_err(|_|"cache")?;let t=now();
         for (i,a) in [Asset::Btc,Asset::Eth].into_iter().enumerate(){if let Some((b,d))=s.pair(i,t){pairs[i]+=1;if lead_lag(a,0,b,d,t)!=Action::Hold{signals[i]+=1;}}}
         if s.xaut.is_some_and(|(at,_,_)|(0.0..=5.0).contains(&(t-at))){xaut+=1;}}
@@ -127,8 +128,9 @@ pub fn shadow(seconds:u64)->Result<(),String>{
     stop.store(true,Ordering::Release);
     for w in workers{w.join().map_err(|_|"worker_panicked")?;}
     let s=state.lock().map_err(|_|"cache")?;
-    println!("{}",json!({"event":"rust_shared_production_ws","btc_fresh_pair_samples":pairs[0],"eth_fresh_pair_samples":pairs[1],"xaut_fresh_crc_book_samples":xaut,"entry_signal_samples":signals,"received_by_source":s.received,"gaps_by_source":s.gaps,"last_error_by_source":s.last_error,"orders_enabled":false}));
-    if pairs.contains(&0)||xaut==0{return Err("production_source_unverified".into());}Ok(())
+    println!("{}",json!({"event":"rust_shared_production_ws","btc_fresh_pair_samples":pairs[0],"eth_fresh_pair_samples":pairs[1],"xaut_fresh_crc_book_samples":xaut,"entry_signal_samples":signals,"polls":polls,"duration_s":seconds,"fresh_coverage_pct":[100.*pairs[0] as f64/polls.max(1) as f64,100.*pairs[1] as f64/polls.max(1) as f64,100.*xaut as f64/polls.max(1) as f64],"received_by_source":s.received,"gaps_by_source":s.gaps,"last_error_by_source":s.last_error,"orders_enabled":false}));
+    if pairs.contains(&0)||xaut==0{return Err("production_source_unverified".into());}
+    if seconds>=120&&[pairs[0],pairs[1],xaut].iter().any(|n|*n*100<polls*95){return Err("shadow_coverage_below_95pct".into());}Ok(())
 }
 #[cfg(test)]mod tests{use super::*;
 #[test]fn disconnect_invalidates_both_delta_symbols(){
