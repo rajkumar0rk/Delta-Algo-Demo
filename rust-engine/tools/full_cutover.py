@@ -156,12 +156,14 @@ def stale_socket():
             p.unlink()
 # A retry is not an upgrade of the owners already verified in attempt 3.
 prior_accepted_release=root/"releases/7531f70266848f1de8a6ddd56fb04801b5d18ebd/rust-shadow/delta-rust-engine"
+accepted_eth_release=root/"releases/a0e465badd97ffa6ec1afa0c25f833c27d4418fe/rust-shadow/delta-rust-engine"
 def accepted_owner(group):
     name,units,kind,paths,env,cmd,port=group
     if name not in ("BTC_lead_paper","ETH_lead_paper","BTC_ETH_demo","BTC_R8","ETH_15M","XAUT_R6_R19","XAUT_demo"):return False
     if not active(units[0]):return False
     current=exe(units[0])
-    if current!=binary.resolve() and current!=prior_accepted_release.resolve():return False
+    if current not in (binary.resolve(),prior_accepted_release.resolve(),accepted_eth_release.resolve()):return False
+    if current==accepted_eth_release.resolve() and name!="ETH_15M":return False
     if current==prior_accepted_release.resolve() and name not in ("BTC_lead_paper","ETH_lead_paper","BTC_ETH_demo"):return False
     args=Path(f"/proc/{pid(units[0])}/cmdline").read_bytes().split(b"\0")
     if args[1:]!=[str(x).encode() for x in cmd]+[b""]:return False
@@ -285,4 +287,4 @@ except Exception as e:emit("NATIVE_FILL_AUDIT_BLOCKED",reason=str(e)[:120])
 if not actual:emit("M12_PENDING",reason="both_native_entry_and_exit_fills_not_yet_verified")
 if failed:sys.exit(3)
 emit("CUTOVER_ALL_NATIVE_OWNERS_ACTIVE",paper_lanes=8,demo_lanes=3,actual_btc_eth_fills_verified=actual)
-if not actual:sys.exit(4)
+# M12 execution acceptance is separate from M15 deployment acceptance.

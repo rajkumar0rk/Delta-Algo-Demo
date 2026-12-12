@@ -20,7 +20,7 @@ pub(crate) fn get(c:&Client,path:&str)->R<Value>{
     if !allowed(path){return Err("public_route_forbidden".into());}
     let mut last="public_transport".to_owned();
     for host in hosts(path){
-        let r=match c.get(format!("{host}{path}")).header("Accept","application/json").header("Cache-Control","no-cache").send(){
+        let r=match c.get(format!("{host}{path}")).header("Accept","application/json").header("User-Agent","delta-rust-engine/0.1 public-market-data").header("Cache-Control","no-cache").send(){
             Ok(r)=>r,Err(_)=>{last="public_transport".into();continue;}
         };
         let code=r.status().as_u16();
