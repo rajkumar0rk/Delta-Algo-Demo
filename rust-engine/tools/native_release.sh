@@ -14,7 +14,7 @@ root="$(realpath "$root")"
 exec 9>"$root/.native-release.lock"
 flock -x 9
 tmp="$(mktemp -d "$root/.incoming-$sha-XXXXXXXX")"
-trap 'rm -rf -- "$tmp"' EXIT
+trap 'rm -rf -- "$tmp"; rm -f -- "$tmp.manifest"' EXIT
 mkdir -p "$tmp/bin" "$tmp/systemd-candidates"
 for name in delta-rust-engine journal_parity; do
     [[ -f "$bin/$name" && ! -L "$bin/$name" && -x "$bin/$name" ]]
@@ -35,7 +35,7 @@ verify() (
     cd "$1"
     [[ -z "$(find . -type l -print -quit)" ]]
     [[ -z "$(find . -type f \( -name '*.py' -o -name '*.pyc' -o -name 'requirements*.txt' \) -print -quit)" ]]
-    ! grep -REi '^[[:space:]]*(ExecStart|ExecStartPre|ExecStartPost)=.*(python|\.venv|\.py([[:space:]]|$))' systemd-candidates
+    if grep -REi '^[[:space:]]*(ExecStart|ExecStartPre|ExecStartPost|ExecReload|ExecStop|ExecStopPost)=.*(python|\.venv|\.py([[:space:]]|$))' systemd-candidates; then echo 'Python service command denied' >&2; return 1; fi
     sha256sum --strict -c SHA256SUMS >/dev/null
     cmp SHA256SUMS <(find . -type f ! -name SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -0 sha256sum)
 )
