@@ -4,8 +4,18 @@ on:
     branches: [rust-engine-migration]
     paths: ['rust-engine/**', '.github/workflows/native-only-release.yml', 'vps-btc-ema-st/dashboard*']
   workflow_dispatch:
+    inputs:
+      reference_run_id:
+        description: Successful reference CI run ID for full frozen fixture replay
+        required: true
+        type: string
+      reference_sha:
+        description: Exact reference source commit SHA
+        required: true
+        type: string
 permissions:
   contents: read
+  actions: read
 jobs:
   native:
     runs-on: ubuntu-latest
@@ -25,6 +35,28 @@ jobs:
           printf '%s\n' 'BTC 0 100 99 99.1 80101 80102 5 5 99 99.1 80000 80001 5 5' 'BTC 0 100 96 96.1 80101 80102 5 5 99 99.1 80000 80001 5 5' 'ETH 0 100 99 99.1 3010 3011 5 5 99 99.1 3000 3001 5 5' 'R19 100 100.01' 'R6 1200000000000 0' | target/release/delta-rust-engine parity > "$RUNNER_TEMP/native-signals"
           printf '%s\n' OPEN_LONG HOLD OPEN_LONG '0 0' 0 > "$RUNNER_TEMP/expected-signals"
           diff -u "$RUNNER_TEMP/expected-signals" "$RUNNER_TEMP/native-signals"
+      - name: Verify pinned reference run (manual full replay)
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REFERENCE_RUN_ID: ${{ inputs.reference_run_id }}
+          REFERENCE_SHA: ${{ inputs.reference_sha }}
+        run: |
+          set -Eeuo pipefail
+          [[ "$REFERENCE_RUN_ID" =~ ^[0-9]+$ && "$REFERENCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$REFERENCE_RUN_ID" --jq '[.conclusion,.head_sha,.path,.head_branch] | @tsv' > "$RUNNER_TEMP/reference-run"
+          printf 'success\t%s\t.github/workflows/rust-engine-ci.yml\trust-engine-migration\n' "$REFERENCE_SHA" > "$RUNNER_TEMP/expected-reference-run"
+          diff -u "$RUNNER_TEMP/expected-reference-run" "$RUNNER_TEMP/reference-run"
+      - uses: actions/download-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: frozen-reference-fixtures-${{ inputs.reference_sha }}
+          run-id: ${{ inputs.reference_run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/pinned-reference-fixtures
+      - name: Replay pinned reference data with Rust only
+        if: github.event_name == 'workflow_dispatch'
+        run: target/release/strategy_parity target/release/delta-rust-engine "$RUNNER_TEMP/pinned-reference-fixtures"
       - name: Package, verify, retry and reject changed release
         run: |
           set -Eeuo pipefail
