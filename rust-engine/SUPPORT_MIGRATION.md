@@ -1,17 +1,22 @@
-# Full Rust support-service migration
+# Rust support migration — code-only gate
 
-Existing acceptance: 11 active trading lanes run Rust (M15). M12 ETH fill verification remains separate.
+M15 deployed 11 active trading lanes. M12 actual ETH fills are a separate gate. No VPS change is authorized by this branch update.
 
-Scope: remove Python **application** processes only, not OS-managed Python packages. Keep all source, state, history and rollback releases until each replacement passes. Never stop unknown processes or activate production order writes.
-
-| Phase | Scope | Gate |
+| Component | Code status | Evidence / limitation |
 |---|---|---|
-| S1 | Complete service/timer and repository inventory | Read-only current VPS inventory |
-| S2 | Shared L2 relay | Exact CRC/sequence, full depth, bounded queues, disconnect parity; live scratch port then guarded cutover |
-| S3 | Primary/resilient L1 + public REST hubs | Channel parity, TTL/cache, request budgets, denial backoff, fallback |
-| S4 | Collector and compaction (BTC-Market-Data-Collector repo) | Existing schema and WAL, timestamp coverage, retention, backups, exact candle/trade reconciliation |
-| S5 | Dashboard/API | Endpoint and UI field parity, read-only ledger ownership, authenticated audit freshness |
-| S6 | Observer, paper execution compatibility, audit timers, ETH options lane | Verify required/retired state; migrate every required function, never silently drop |
-| S7 | Full runtime cutover | Active health, no duplicate owners, history integrity, actual Demo reconciliation, zero application Python processes and timers |
+| L2 relay | Implemented, offline CI passed | 2db7d254 |
+| Primary + resilient public hubs | Implemented, offline CI passed | d594c9ff |
+| BTC/ETH live-only dual Delta collector | Implemented, offline CI passed | BTC-Market-Data-Collector rust-collector-migration fed4e8a8 |
+| Backup, historical backfill, health and daily coverage | Implemented, offline CI passed | Collector d2287432 |
+| Lead-Lag authenticated fill audit | Implemented, offline CI passed | 86a2802b |
+| Observer + RSI indicator pipelines | Implemented, offline CI passed | 86a2802b |
+| Paper execution compatibility ledger | Implemented, offline CI passed | 56f57e28; 69 tests passing |
+| Dashboard | Candidate; not equivalent yet | bced3268; full UI/API contract, incidents, XAUT fill history, timeline and operational assurance parity outstanding |
+| Data compaction | Blocked on authoritative deployed implementation | btc-delta-compaction-report.service observed; source not identified in the two migration trees |
+| ETH options 1H | Unresolved runtime inventory | Existing retirement script conflicts with observed running service; verify ownership and migrate if required, never stop blindly |
+| Collector private observations and optional non-live-only recorder modes | Not ported | Determine required runtime scope; preserve historical workflows |
+| Full application Python removal | Not complete | All required ports, dependency closure, offline fixture parity, then separately authorized live validation and cutover |
 
-S2 native relay implementation is staged in code. No deployment or Python removal is claimed until live validation.
+## Release gate
+
+Do not activate new services, alter timers, deploy a branch, remove Python dependencies or stop the current processes as part of code-only work. Existing source and journals remain intact. The Rust CLI commands are candidate implementations; do not infer complete feature parity from passing unit tests. Preserve production-order prohibition and explicit paper/Demo activation requirements. OS Python is outside the application removal scope.
