@@ -358,7 +358,7 @@ async function refresh(){
   const response=await fetch("/api/dashboard",{cache:"no-store"});
   if(!response.ok)throw Error("Server returned "+response.status);
   const data=await response.json();
-  if(!Array.isArray(data.lanes)||data.lanes.length!==data.bot_services||![8,10,11,12,13,15,16,17,22].includes(data.bot_services))throw Error("Unexpected trading bot count");
+  if(!Array.isArray(data.lanes)||!Number.isSafeInteger(data.bot_services)||data.bot_services<1||data.bot_services>100||data.lanes.length!==data.bot_services||new Set(data.lanes.map(l=>l.id)).size!==data.bot_services||data.lanes.some(l=>typeof l.id!=="string"||!l.id))throw Error("Unexpected trading bot inventory");
   const init=model===null;model=data;
   if(init)initSelectors();
   $("error").classList.remove("visible");
