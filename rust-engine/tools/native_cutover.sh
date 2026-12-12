@@ -61,7 +61,7 @@ if [[ "$action" != rollback ]]; then
 fi
 dropdir="$unitdir/$unit.d"
 drop="$dropdir/zzzz-native-cutover.conf"
-receipt="$receipt_root/$unit"
+receipt="$receipt_root/$unit/$sha"
 plan() {
     printf '%s\n' "source=$sha" "unit=$unit" "state=$status" "enabled=$enabled" "type=$(show Type)" "exec_sha=$(printf '%s' "$old_exec" | sha256sum | cut -d' ' -f1)" "fragment_sha=$(sha256sum "$(show FragmentPath)" | cut -d' ' -f1)" "effective_unit_sha=$(ctl cat "$unit" | sha256sum | cut -d' ' -f1)" "candidate_sha=$(printf '%s' "$candidate" | sha256sum | cut -d' ' -f1)" "release_manifest_sha=$(sha256sum "$release/SHA256SUMS" | cut -d' ' -f1)"
 }
@@ -90,7 +90,11 @@ health() {
     while ((SECONDS<end)); do
         pid="$(show MainPID)"
         if [[ "$pid" =~ ^[1-9][0-9]*$ && "$(show ActiveState)" == active && "$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)" == "$binary" ]]; then
-            if [[ -n "$port" ]] && curl --fail --silent --max-time 3 "http://127.0.0.1:$port$route" | grep -Eq '"runtime"[[:space:]]*:[[:space:]]*"rust"' || [[ -n "$options_db" ]] && "$journal" --snapshot-audit "$(dirname "$options_db")" >/dev/null; then return 0; fi
+            if [[ -n "$port" ]]; then
+                if curl --fail --silent --max-time 3 "http://127.0.0.1:$port$route" | grep -Eq '"runtime"[[:space:]]*:[[:space:]]*"rust"'; then return 0; fi
+            elif [[ -n "$options_db" ]]; then
+                if "$journal" --options-health "$options_db" "$options_asset" "$started_epoch"; then return 0; fi
+            fi
         fi
         sleep 2
     done
@@ -100,8 +104,11 @@ recover_prior() {
     ctl stop "$unit" || return 1
     # Do not switch an options writer when it acquired a new paper position.
     # Retain the native owner rather than restore stale state.
-    if ! guard_flat; then ctl start "$unit" || true; echo "NATIVE_OWNER_RETAINED_FOR_RECONCILIATION" >&2; return 1; fi
-    rm -f -- "$drop"
+    if [[ -e "$drop" ]] && ! guard_flat; then ctl start "$unit" || true; echo "NATIVE_OWNER_RETAINED_FOR_RECONCILIATION" >&2; return 1; fi
+    if [[ -e "$drop" || -L "$drop" ]]; then
+        [[ -f "$drop" && ! -L "$drop" && "$(sha256sum "$drop" | cut -d' ' -f1)" == "$(cat "$receipt/drop-sha")" ]] || return 1
+        rm -- "$drop" || return 1
+    fi
     ctl daemon-reload || return 1
     [[ "$(show ExecStart)" == "$(cat "$receipt/prior-exec")" ]] || return 1
     if [[ "$(cat "$receipt/prior-state")" == active ]]; then ctl start "$unit" || return 1; fi
@@ -123,6 +130,7 @@ fi
 # Require the operator's actual staging / browser / runtime evidence, not just green CI.
 [[ "${NATIVE_SHADOW_ACCEPTED_SOURCE:-}" == "$sha" ]]
 guard_flat
+mkdir -p -m 700 -- "$(dirname "$receipt")"
 mkdir -m 700 -- "$receipt"
 printf '%s' "$old_exec" > "$receipt/prior-exec"
 printf '%s\n' "$status" > "$receipt/prior-state"
@@ -161,6 +169,12 @@ ctl daemon-reload
 started_epoch="$(date +%s)"
 if [[ "$status" == active ]]; then ctl start "$unit"; fi
 health
-printf '%s\n' verified_owner_or_preserved_schedule > "$receipt/result"
-changed=no
-echo "NATIVE_CUTOVER_PASS $unit"
+if [[ "$oneshot" == yes ]]; then
+    printf '%s\n' native_command_installed_schedule_preserved > "$receipt/result"
+    changed=no
+    echo "NATIVE_SCHEDULE_PRESERVED $unit (first scheduled execution not yet verified)"
+else
+    printf '%s\n' verified_owner > "$receipt/result"
+    changed=no
+    echo "NATIVE_OWNER_HEALTH_PASS $unit"
+fi
