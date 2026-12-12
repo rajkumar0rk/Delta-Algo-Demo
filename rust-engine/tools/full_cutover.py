@@ -50,7 +50,10 @@ def record(p,kind):
         return (db.execute("SELECT count(*) FROM trades").fetchone()[0],not s.get("active") and not s.get("pending") and not db.execute("SELECT 1 FROM orders WHERE proof IS NULL LIMIT 1").fetchone())
 def checked(*args):
     p=subprocess.run([str(binary),*map(str,args)],capture_output=True,text=True,timeout=100)
-    if p.returncode:raise RuntimeError("native_probe_"+str(args[0]))
+    if p.returncode:
+        categories=re.findall(r"(?m)^(?:XAUT_[A-Z_]+FAILED|LEAD_[A-Z_]+FAILED|NATIVE_FILL_AUDIT_FAILED|DEMO_[A-Z_]+FAILED|rust_[a-z_]+_failed) ([A-Za-z0-9_:/.-]{1,150})$",p.stderr)
+        emit("CUTOVER_PROBE_FAILED",probe=str(args[0]),exit_code=p.returncode,categories=categories[:5])
+        raise RuntimeError("native_probe_"+str(args[0])+(":"+categories[-1] if categories else ""))
     rows=[]
     for line in p.stdout.splitlines():
         try:rows.append(json.loads(line))
@@ -97,7 +100,7 @@ def verify_health(kind,paths,port=None,started=0,shadow_root=root):
     if not(h.get("runtime")=="rust" and h.get("mode")=="demo" and h.get("order_writing_enabled") is True and fresh(h.get("at"),15) and h["at"]>=started):return False
     if kind=="writer":
         return h.get("private_authenticated_heartbeat") is True and h.get("signal_receiver_alive") is True and all(h.get("signal_packet_counts",{}).get(a,0)>0 and h.get("lanes",{}).get(a,{}).get("status") in ("ready_no_intent","submitted_reconcile","reconcile:await_evidence","reconcile:await_bracket","reconcile:settled") for a in ("BTC","ETH"))
-    return h.get("status") in ("ready","warming","holding","reconciling","reconciled","entry_submitted","exit_submitted","cooldown")
+    return h.get("feed_book_healthy") is True and h.get("error") is None and h.get("status") in ("ready","warming","holding","reconciling","reconciled","entry_submitted","exit_submitted","cooldown")
 def wait_health(kind,paths,port,started,units,limit=55):
     end=time.monotonic()+limit
     while time.monotonic()<end:
@@ -157,12 +160,14 @@ def stale_socket():
 # A retry is not an upgrade of the owners already verified in attempt 3.
 prior_accepted_release=root/"releases/7531f70266848f1de8a6ddd56fb04801b5d18ebd/rust-shadow/delta-rust-engine"
 accepted_eth_release=root/"releases/a0e465badd97ffa6ec1afa0c25f833c27d4418fe/rust-shadow/delta-rust-engine"
+accepted_oi_release=root/"releases/39954d77572d4f8d30fc036f90d76f874ef837a8/rust-shadow/delta-rust-engine"
 def accepted_owner(group):
     name,units,kind,paths,env,cmd,port=group
     if name not in ("BTC_lead_paper","ETH_lead_paper","BTC_ETH_demo","BTC_R8","ETH_15M","XAUT_R6_R19","XAUT_demo"):return False
     if not active(units[0]):return False
     current=exe(units[0])
-    if current not in (binary.resolve(),prior_accepted_release.resolve(),accepted_eth_release.resolve()):return False
+    if current not in (binary.resolve(),prior_accepted_release.resolve(),accepted_eth_release.resolve(),accepted_oi_release.resolve()):return False
+    if current==accepted_oi_release.resolve() and name not in ("BTC_R8","XAUT_R6_R19"):return False
     if current==accepted_eth_release.resolve() and name!="ETH_15M":return False
     if current==prior_accepted_release.resolve() and name not in ("BTC_lead_paper","ETH_lead_paper","BTC_ETH_demo"):return False
     args=Path(f"/proc/{pid(units[0])}/cmdline").read_bytes().split(b"\0")
@@ -177,7 +182,10 @@ def cutover(group):
     # Do not touch existing owners if a scratch compatibility test fails.
     if kind in ("writer","xaut"):
         probe_demo_flat()
-        checked("lead-native-shadow" if kind=="writer" else "xaut-shadow",root)
+        rows=checked("lead-native-shadow" if kind=="writer" else "xaut-shadow",root)
+        if kind=="xaut":
+            assert len(rows)==1 and rows[0].get("inventory_match") is True and rows[0].get("stable_snapshot") is True and rows[0].get("pending") is False and rows[0].get("quote_ready") is True and rows[0].get("book_healthy") is True and rows[0].get("leverage_verified") is True,"xaut_shadow_not_accepted"
+            emit("CUTOVER_XAUT_SHADOW_PASS",book_healthy=True,inventory_match=True,stable_snapshot=True,leverage_verified=True)
     before=[record(root/p,k) for p,k in paths]
     assert all(x[1] for x in before),"owned_or_unresolved_inventory"
     prior=running()

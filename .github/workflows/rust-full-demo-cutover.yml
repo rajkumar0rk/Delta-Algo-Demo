@@ -22,8 +22,10 @@ jobs:
       - name: Verify explicit request and build tested release
         working-directory: rust-engine
         run: |
-          python3 -c 'import json; assert json.load(open("activation/full-demo-20261211.json"))=={"activate":True,"mode":"demo","paper":True,"validated_source":"6cf360c925bfbfe0e7e848b02a0495ab95580c40","attempt":5}'
+          python3 -c 'import json; assert json.load(open("activation/full-demo-20261211.json"))=={"activate":True,"mode":"demo","paper":True,"validated_source":"6cf360c925bfbfe0e7e848b02a0495ab95580c40","attempt":6}'
           python3 -m py_compile tools/full_cutover.py
+          bash -n tools/stage_release.sh
+          bash tools/test_stage_release.sh
           cargo test
           cargo build --release
           python3 parity.py target/release/delta-rust-engine
@@ -43,6 +45,11 @@ jobs:
           printf '%s\n' "$KNOWN" > "$d/known"
           opts=(-i "$d/key" -o "UserKnownHostsFile=$d/known" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15)
           host="$USERNAME@$HOST"
-          ssh "${opts[@]}" "$host" "umask 077; mkdir -p \$HOME/delta-algo-demo/releases/$GITHUB_SHA/rust-shadow"
-          scp "${opts[@]}" rust-engine/target/release/delta-rust-engine rust-engine/tools/full_cutover.py "$host:delta-algo-demo/releases/$GITHUB_SHA/rust-shadow/"
-          ssh "${opts[@]}" "$host" "set -eu; cd \$HOME/delta-algo-demo/releases/$GITHUB_SHA/rust-shadow; chmod 700 delta-rust-engine; python3 full_cutover.py '$GITHUB_SHA' --activate-demo-and-paper"
+          incoming=".incoming-$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mkdir "$d/payload"
+          cp rust-engine/target/release/delta-rust-engine rust-engine/tools/full_cutover.py "$d/payload/"
+          (cd "$d/payload"; sha256sum delta-rust-engine full_cutover.py > SHA256SUMS)
+          ssh "${opts[@]}" "$host" "umask 077; mkdir -p \$HOME/delta-algo-demo/releases; mkdir \$HOME/delta-algo-demo/releases/$incoming"
+          scp "${opts[@]}" "$d/payload/"{delta-rust-engine,full_cutover.py,SHA256SUMS} "$host:delta-algo-demo/releases/$incoming/"
+          ssh "${opts[@]}" "$host" "bash -s -- \"\$HOME/delta-algo-demo\" '$GITHUB_SHA' '$incoming'" < rust-engine/tools/stage_release.sh
+          ssh "${opts[@]}" "$host" "set -eu; cd \$HOME/delta-algo-demo/releases/$GITHUB_SHA/rust-shadow; sha256sum --strict -c SHA256SUMS; python3 full_cutover.py '$GITHUB_SHA' --activate-demo-and-paper"
