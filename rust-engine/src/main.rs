@@ -3,6 +3,16 @@ use std::{hint::black_box,io::{self,BufRead},time::Instant};
 fn quote(v:&[f64])->Quote{Quote{at:v[0],observed:v[1],bid:v[2],ask:v[3],bid_size:v[4],ask_size:v[5]}}
 fn main(){
     match std::env::args().nth(1).as_deref(){
+        Some("native-execution-ledger")=>{
+            let mut a=std::env::args().skip(2);
+            let source=std::path::PathBuf::from(a.next().expect("source root"));
+            let ledger=std::path::PathBuf::from(a.next().expect("ledger db"));
+            let port:u16=a.next().expect("port").parse().expect("port");
+            let positions:usize=a.next().expect("max positions").parse().expect("max positions");
+            let margin:f64=a.next().expect("max margin").parse().expect("max margin");
+            if a.next().as_deref()!=Some("--paper-only"){eprintln!("paper-only flag required");std::process::exit(2);}
+            if let Err(e)=delta_rust_engine::lead_paper_runtime::run_execution_ledger(&source,&ledger,port,positions,margin){eprintln!("NATIVE_EXECUTION_LEDGER_FAILED {e}");std::process::exit(1);}
+        },
         Some("native-observer")=>{
             let mut a=std::env::args().skip(2);let port:u16=a.next().expect("port").parse().expect("port number");
             if a.next().as_deref()!=Some("--read-only"){eprintln!("explicit read-only flag required");std::process::exit(2);}

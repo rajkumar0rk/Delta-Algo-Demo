@@ -222,3 +222,7 @@ pub fn run(dir:&Path,root:&Path,asset:&str)->R<()>{
         let(j,e)=Journal::open(&dir,s).unwrap();assert_eq!(e.cursor,8);assert_eq!(e.state.cash,Some(99.1234567890123));let c:u64=j.db.query_row("SELECT cursor FROM lanes WHERE id='BTC-LEAD-LAG-1M'",[],|r|r.get(0)).unwrap();assert_eq!(c,7);drop(j);std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[path="native_execution_ledger.rs"]
+mod native_execution_ledger;
+pub use native_execution_ledger::run as run_execution_ledger;

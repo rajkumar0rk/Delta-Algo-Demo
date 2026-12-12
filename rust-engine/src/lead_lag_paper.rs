@@ -54,6 +54,42 @@ impl Engine{
             Err(reason)=>{self.state.unfilled+=1;self.event(now,"entry_unfilled",json!({"reason":reason,"signal_entry_at":now,"signal":context}));}
         }Ok(())
     }
+    /// Compatibility path for the separate observed-quote RSI ledger.
+    /// Cursor is the durable source event ID, not an internally generated signal.
+    pub(crate) fn consume_observed(&mut self,seq:u64,kind:&str,ev:&Value,observed:f64,t:f64,q:Option<Quote>,m:&Value,exposure:(usize,f64),limits:(usize,f64))->R<()>{
+        if seq<=self.cursor{return Ok(());}
+        if kind=="entry"{
+            let c=self.config;
+            let result=(||->R<Position>{
+                if self.state.position.is_some()||self.state.cash.is_none()||!age(t,observed,5.){return Err("occupied_unknown_cash_or_stale_signal");}
+                let d=ev["side"].as_i64().filter(|x|[-1,1].contains(x)).ok_or("market_evidence_unavailable")? as i8;
+                let price=fill(q,d,c.contracts,t).ok_or("executable_quote_missing")?;
+                let terms=&m["terms"];let interval=n(&m["interval"]).ok_or("market_evidence_unavailable")?;let due=n(&m["next_due"]).ok_or("market_evidence_unavailable")?;
+                let fresh=|k:&str,max:f64|n(&m[k]).is_some_and(|x|age(t,x,max));
+                if !positive(interval)||!(due-t>0.&&due-t<=interval)||!fresh("rate_at",300.)||!fresh("product_at",600.)||!fresh("mark_at",5.){return Err("market_evidence_stale");}
+                if c.qty*price>n(&terms["threshold"]).ok_or("market_evidence_unavailable")?||1./c.leverage<n(&terms["initial"]).ok_or("market_evidence_unavailable")?{return Err("unsupported_margin_tier");}
+                let fee_rate=n(&terms["fee"]).filter(|x|(0.0..0.01).contains(x)).ok_or("market_evidence_unavailable")?;
+                let margin=price*c.qty/c.leverage;let fee=price*c.qty*fee_rate;
+                if exposure.0>=limits.0||exposure.1+margin>limits.1{return Err("portfolio_admission_limit");}
+                if self.state.cash.unwrap()<margin+fee{return Err("insufficient_isolated_cash");}
+                let at=n(&ev["entry_at"]).ok_or("market_evidence_unavailable")?;
+                Ok(Position{signal_entry_at:at,side:d,entry:price,entry_at:t,margin,entry_fee:fee,fee_rate,next_due:due,interval,funding:0.,funding_complete:true,pending_exit:None})
+            })();
+            match result{
+                Ok(p)=>{self.state.cash=self.state.cash.map(|v|v-p.entry_fee);let mut e=serde_json::to_value(&p).map_err(|_|"serialize")?;e["quote"]=quote_json(q.unwrap());e["source_observed_at"]=json!(observed);self.event(t,"modeled_entry",e);self.state.position=Some(p);},
+                Err(reason)=>{self.state.unfilled+=1;self.event(t,"entry_unfilled",json!({"reason":reason,"signal_entry_at":ev["entry_at"]}));}
+            }
+        }else if kind=="trade_closed"{
+            let reason=ev["reason"].as_str().unwrap_or("strategy_exit");
+            if let Some(p)=&mut self.state.position{
+                if n(&ev["entry_at"])==Some(p.signal_entry_at)&&p.pending_exit.is_none(){
+                    p.pending_exit=Some(Exit{reason:reason.into(),requested_at:t});
+                    self.event(t,"modeled_exit_requested",json!({"source_observed_at":observed,"reason":reason}));
+                }
+            }
+        }
+        self.cursor=seq;Ok(())
+    }
     pub fn decide(&mut self,b:Option<Quote>,d:Option<Quote>,now:f64,q:Option<Quote>,m:&Value)->R<Action>{
         let (Some(b),Some(d))=(b,d)else{return Ok(Action::Hold);};
         if !b.valid(now)||!d.valid(now)||(b.at-d.at).abs()>1.{return Ok(Action::Hold);}
