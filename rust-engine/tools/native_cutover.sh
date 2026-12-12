@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+# Per-service native support cutover, never a grouped order-writer migration.
+# plan is read-only. apply/rollback require explicit approval and exact evidence.
+set -Eeuo pipefail
+umask 077
+[[ $# == 4 ]] || { echo "usage: native_cutover.sh plan|apply|rollback RELEASE_DIR UNIT APPROVED_PLAN_SHA256" >&2; exit 2; }
+action="$1"; release="$(realpath "$2")"; unit="$3"; approval="$4"
+[[ "$action" == plan || "$action" == apply || "$action" == rollback ]]
+[[ "$unit" =~ ^[a-zA-Z0-9_@.-]+\.service$ ]]
+[[ "$release" =~ ^/[a-zA-Z0-9_./-]+$ ]]
+[[ -f "$release/SHA256SUMS" && -f "$release/SOURCE_SHA" ]]
+sha="$(cat "$release/SOURCE_SHA")"
+[[ "$sha" =~ ^[a-f0-9]{40}$ && "${release##*/}" == "$sha" ]]
+(
+ cd "$release"
+ [[ -z "$(find . -type l -print -quit)" ]]
+ cmp SHA256SUMS <(find . -type f ! -name SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -0 sha256sum)
+ sha256sum --strict -c SHA256SUMS >/dev/null
+)
+binary="$release/bin/delta-rust-engine"
+journal="$release/bin/journal_parity"
+[[ -x "$binary" && -x "$journal" ]]
+oneshot=no; port=; route=; options_asset=; options_db=
+case "$unit" in
+    delta-algo-demo-market-data.service) port=8770; route=/health;;
+    delta-algo-demo-resilient-market-data.service) port=8771; route=/health;;
+    delta-algo-demo-shared-l2.service) port=8776; route=/health;;
+    delta-algo-demo-runtime-observer.service) port=8772; route=/health;;
+    delta-algo-demo-paper-execution-ledger.service) port=8773; route=/health;;
+    delta-algo-demo-dashboard.service) port=8765; route=/api/health;;
+    delta-lead-lag-subaccount1-fill-audit.service) oneshot=yes;;
+    delta-algo-demo@BTC_options_1h.service) options_asset=BTC;;
+    delta-algo-demo@ETH_options_1h.service) options_asset=ETH;;
+    *) echo "unit outside support migration allowlist" >&2; exit 2;;
+esac
+unitdir="$HOME/.config/systemd/user"
+receipt_root="$HOME/delta-algo-demo/native-cutover-receipts"
+candidate_file="$release/systemd-candidates/$unit.d/zz-native-support.conf"
+[[ -f "$candidate_file" ]]
+candidate="$(sed "s|%h/delta-algo-demo/native-support/bin/delta-rust-engine|$binary|g;s|%h/delta-algo-demo/native-support/ui|$release/ui|g" "$candidate_file")"
+[[ "$candidate" == *"$binary"* ]]
+if [[ -n "$options_asset" ]]; then options_db="$HOME/delta-algo-demo/shared/state/demo/${options_asset}_options_1h/bot.sqlite3"; fi
+ctl() { timeout 90 systemctl --user "$@"; }
+show() { ctl show "$unit" -p "$1" --value; }
+[[ "$(show LoadState)" == loaded ]]
+[[ "$(show FragmentPath)" == /* ]]
+[[ "$(show UnitFileState)" != masked ]]
+[[ -z "$(show ExecStartPre)" && -z "$(show ExecStartPost)" && -z "$(show ExecStop)" && -z "$(show ExecStopPost)" && -z "$(show ExecReload)" ]] || { echo "custom lifecycle hooks require explicit migration" >&2; exit 1; }
+[[ "$(show Type)" == simple || "$(show Type)" == exec || "$(show Type)" == oneshot ]]
+[[ "$(show Type)" != oneshot || "$oneshot" == yes ]]
+[[ "$(show Type)" == oneshot || "$oneshot" == no ]]
+# No changes to enablement, timers, service account, or existing drop-ins.
+[[ "$(show NeedDaemonReload)" != yes ]]
+old_exec="$(show ExecStart)"
+[[ "$old_exec" == *python* || "$old_exec" == *".venv/"* || "$action" == rollback ]] || { echo "existing native or unrecognized owner; skip rather than upgrade" >&2; exit 1; }
+enabled="$(show UnitFileState)"
+status="$(show ActiveState)"
+[[ "$status" == active || "$status" == inactive ]]
+if [[ "$action" != rollback ]]; then
+    [[ "$status" == active && "$oneshot" == no || "$status" == inactive && "$oneshot" == yes ]] || { echo "inactive long-running services are preserved" >&2; exit 1; }
+fi
+dropdir="$unitdir/$unit.d"
+drop="$dropdir/zzzz-native-cutover.conf"
+receipt="$receipt_root/$unit"
+plan() {
+    printf '%s\n' "source=$sha" "unit=$unit" "state=$status" "enabled=$enabled" "type=$(show Type)" "exec_sha=$(printf '%s' "$old_exec" | sha256sum | cut -d' ' -f1)" "fragment_sha=$(sha256sum "$(show FragmentPath)" | cut -d' ' -f1)" "effective_unit_sha=$(ctl cat "$unit" | sha256sum | cut -d' ' -f1)" "candidate_sha=$(printf '%s' "$candidate" | sha256sum | cut -d' ' -f1)" "release_manifest_sha=$(sha256sum "$release/SHA256SUMS" | cut -d' ' -f1)"
+}
+if [[ "$action" == plan ]]; then
+    # No arbitrary command execution or systemd mutation in plan mode.
+    plan
+    printf 'APPROVED_PLAN_SHA256=%s\n' "$(plan | sha256sum | cut -d' ' -f1)"
+    exit 0
+fi
+[[ "$approval" =~ ^[a-f0-9]{64}$ ]]
+[[ "${NATIVE_CUTOVER_APPROVAL:-}" == EXPLICIT_CODE_REVIEWED_CUTOVER ]]
+mkdir -p -- "$receipt_root"
+exec 9>"$receipt_root/.lock"
+flock -n 9
+# All writes are scoped to a private receipt and a single new drop-in.
+guard_flat() {
+    if [[ -n "$options_db" ]]; then "$journal" --options-flat "$options_db" "$options_asset"; fi
+}
+health() {
+    if [[ "$oneshot" == yes ]]; then
+        # Never fire an existing timer early; confirm native command and keep inactive.
+        [[ "$(show ActiveState)" == inactive && "$(show ExecStart)" == *"$binary"* ]]
+        return
+    fi
+    local end=$((SECONDS+120)) pid
+    while ((SECONDS<end)); do
+        pid="$(show MainPID)"
+        if [[ "$pid" =~ ^[1-9][0-9]*$ && "$(show ActiveState)" == active && "$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)" == "$binary" ]]; then
+            if [[ -n "$port" ]] && curl --fail --silent --max-time 3 "http://127.0.0.1:$port$route" | grep -Eq '"runtime"[[:space:]]*:[[:space:]]*"rust"' || [[ -n "$options_db" ]] && "$journal" --snapshot-audit "$(dirname "$options_db")" >/dev/null; then return 0; fi
+        fi
+        sleep 2
+    done
+    return 1
+}
+recover_prior() {
+    ctl stop "$unit" || return 1
+    # Do not switch an options writer when it acquired a new paper position.
+    # Retain the native owner rather than restore stale state.
+    if ! guard_flat; then ctl start "$unit" || true; echo "NATIVE_OWNER_RETAINED_FOR_RECONCILIATION" >&2; return 1; fi
+    rm -f -- "$drop"
+    ctl daemon-reload || return 1
+    [[ "$(show ExecStart)" == "$(cat "$receipt/prior-exec")" ]] || return 1
+    if [[ "$(cat "$receipt/prior-state")" == active ]]; then ctl start "$unit" || return 1; fi
+    [[ "$(show UnitFileState)" == "$(cat "$receipt/prior-enabled")" ]] || return 1
+    [[ "$(show ActiveState)" == "$(cat "$receipt/prior-state")" ]] || return 1
+    printf '%s\n' rolled_back > "$receipt/result"
+}
+if [[ "$action" == rollback ]]; then
+    [[ -d "$receipt" && -f "$drop" && ! -L "$drop" ]]
+    [[ "$(cat "$receipt/plan-sha")" == "$approval" && "$(cat "$receipt/source-sha")" == "$sha" ]]
+    [[ "$(sha256sum "$drop" | cut -d' ' -f1)" == "$(cat "$receipt/drop-sha")" ]]
+    [[ "$(show ExecStart)" == *"$binary"* ]]
+    recover_prior
+    echo "NATIVE_ROLLBACK_PASS $unit"
+    exit 0
+fi
+[[ "$(plan | sha256sum | cut -d' ' -f1)" == "$approval" ]]
+[[ ! -e "$receipt" && ! -L "$receipt" && ! -e "$drop" && ! -L "$drop" ]]
+# Require the operator's actual staging / browser / runtime evidence, not just green CI.
+[[ "${NATIVE_SHADOW_ACCEPTED_SOURCE:-}" == "$sha" ]]
+guard_flat
+mkdir -m 700 -- "$receipt"
+printf '%s' "$old_exec" > "$receipt/prior-exec"
+printf '%s\n' "$status" > "$receipt/prior-state"
+printf '%s\n' "$enabled" > "$receipt/prior-enabled"
+printf '%s\n' "$sha" > "$receipt/source-sha"
+printf '%s\n' "$approval" > "$receipt/plan-sha"
+printf '%s\n' "$candidate" | sha256sum | cut -d' ' -f1 > "$receipt/drop-sha"
+printf '%s\n' started > "$receipt/result"
+changed=no
+rollback_on_error() {
+    local rc=$?
+    trap - EXIT
+    if [[ "$rc" != 0 && "$changed" == yes ]]; then
+        if recover_prior; then echo "NATIVE_CUTOVER_ROLLED_BACK $unit" >&2; else echo "ROLLBACK_NOT_VERIFIED $unit" >&2; fi
+    fi
+    exit "$rc"
+}
+trap rollback_on_error EXIT
+# Recheck owner and inventory immediately before touching the service.
+[[ "$(plan | sha256sum | cut -d' ' -f1)" == "$approval" ]]
+changed=yes
+if [[ "$status" == active ]]; then ctl stop "$unit"; fi
+[[ "$(show ActiveState)" == inactive ]]
+guard_flat
+mkdir -p -- "$dropdir"
+[[ ! -L "$dropdir" ]]
+# Atomic publication without replacing any existing drop-in.
+tmp="$(mktemp "$dropdir/.native-XXXXXX")"
+printf '%s\n' "$candidate" > "$tmp"
+ln -- "$tmp" "$drop"
+rm -- "$tmp"
+ctl daemon-reload
+[[ "$(show ExecStart)" == *"$binary"* ]]
+[[ "$(show ExecStart)" != *python* && "$(show ExecStart)" != *".venv/"* ]]
+[[ "$(show UnitFileState)" == "$enabled" ]]
+started_epoch="$(date +%s)"
+if [[ "$status" == active ]]; then ctl start "$unit"; fi
+health
+printf '%s\n' verified_owner_or_preserved_schedule > "$receipt/result"
+changed=no
+echo "NATIVE_CUTOVER_PASS $unit"
