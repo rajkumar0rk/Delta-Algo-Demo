@@ -20,27 +20,23 @@ jobs:
           rustc --version
           cargo test
           cargo build --release
-      - name: Deterministic Python parity
-        run: python3 rust-engine/parity.py rust-engine/target/release/delta-rust-engine
-      - name: Execution and native bracket parity
-        run: python3 rust-engine/execution_parity.py rust-engine/target/release/delta-rust-engine
-      - name: R19 paper runtime parity
-        run: python3 rust-engine/r19_paper_parity.py rust-engine/target/release/delta-rust-engine
-      - name: OI R6 and R8 protected runtime parity
-        run: python3 rust-engine/oi_paper_parity.py rust-engine/target/release/delta-rust-engine
-      - name: BTC and ETH paper ledger parity
-        run: python3 rust-engine/lead_paper_parity.py rust-engine/target/release/delta-rust-engine
-      - name: ETH legacy and exit-variant paper parity
-        run: python3 rust-engine/eth_paper_parity.py rust-engine/target/release/delta-rust-engine
-      - name: Install existing Python reference dependencies
+      - name: Install existing Python reference dependencies (reference job only)
         run: python3 -m pip install -r vps-btc-ema-st/requirements.txt
-      - name: Auth signing and closed-pair recovery reference parity
-        run: python3 rust-engine/runtime_contract_parity.py rust-engine/target/release/delta-rust-engine
+      - name: Generate frozen synthetic reference fixtures and compare legacy contracts
+        run: python3 rust-engine/tools/capture_reference_fixtures.py rust-engine/target/release/delta-rust-engine "$RUNNER_TEMP/reference-fixtures"
+      - name: Native Rust replay of all frozen reference fixtures
+        run: rust-engine/target/release/strategy_parity rust-engine/target/release/delta-rust-engine "$RUNNER_TEMP/reference-fixtures"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frozen-reference-fixtures-${{ github.sha }}
+          path: ${{ runner.temp }}/reference-fixtures
+          if-no-files-found: error
       - name: Independent audit and dashboard compatibility
         working-directory: vps-btc-ema-st
         run: |
           python3 -m pytest -q tests/test_rust_dashboard_contract.py tests/test_lead_lag_fill_audit.py tests/test_dashboard_subaccount1_integrated.py tests/test_dashboard_lead_lag.py tests/test_dashboard_r19.py
           node --check dashboard_subaccount1.js
+          node --check dashboard_v2.js
       - name: In-memory latency benchmark
         run: |
           rust-engine/target/release/delta-rust-engine bench
