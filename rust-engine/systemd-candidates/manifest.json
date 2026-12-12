@@ -1,0 +1,56 @@
+{
+  "schema": 1,
+  "automatic_activation": false,
+  "release_dir": "%h/delta-algo-demo/native-support",
+  "units": [
+    {
+      "unit": "delta-algo-demo-market-data.service",
+      "command": "%h/delta-algo-demo/native-support/delta-rust-engine native-public-hub 8770 primary --public-only",
+      "role": "public_market"
+    },
+    {
+      "unit": "delta-algo-demo-resilient-market-data.service",
+      "command": "%h/delta-algo-demo/native-support/delta-rust-engine native-public-hub 8771 resilient --public-only",
+      "role": "public_market"
+    },
+    {
+      "unit": "delta-algo-demo-shared-l2.service",
+      "command": "%h/delta-algo-demo/native-support/delta-rust-engine native-l2-relay 8776 --public-only",
+      "role": "public_market"
+    },
+    {
+      "unit": "delta-algo-demo-runtime-observer.service",
+      "command": "%h/delta-algo-demo/native-support/delta-rust-engine native-observer 8772 --read-only",
+      "role": "read_only"
+    },
+    {
+      "unit": "delta-algo-demo-paper-execution-ledger.service",
+      "command": "%h/delta-algo-demo/native-support/delta-rust-engine native-execution-ledger %h/delta-algo-demo/shared/state/demo %h/delta-algo-demo/shared/paper-execution/state/execution.sqlite3 8773 8 800 --paper-only",
+      "role": "paper_only"
+    },
+    {
+      "unit": "delta-algo-demo-dashboard.service",
+      "command": "%h/delta-algo-demo/native-support/delta-rust-engine native-dashboard %h/delta-algo-demo %h/delta-algo-demo/native-support/ui 8765 --read-only",
+      "role": "read_only"
+    },
+    {
+      "unit": "delta-lead-lag-subaccount1-fill-audit.service",
+      "command": "%h/delta-algo-demo/native-support/delta-rust-engine lead-publish-fill-audit %h/delta-algo-demo --read-only-exchange",
+      "role": "read_only_exchange"
+    },
+    {
+      "unit": "delta-algo-demo@BTC_options_1h.service",
+      "command": "%h/delta-algo-demo/native-support/delta-rust-engine native-options-paper %h/delta-algo-demo/shared/state/demo/BTC_options_1h BTC 1h --paper-only",
+      "role": "paper_only"
+    },
+    {
+      "unit": "delta-algo-demo@ETH_options_1h.service",
+      "command": "%h/delta-algo-demo/native-support/delta-rust-engine native-options-paper %h/delta-algo-demo/shared/state/demo/ETH_options_1h ETH 1h --paper-only",
+      "role": "paper_only"
+    }
+  ],
+  "already_native_11_trading_lanes": "leave unchanged",
+  "inactive_options_units": "must remain inactive",
+  "paused_rsi_units": "must remain paused",
+  "cutover_policy": "Explicit approval, exact installed owner inventory, backup, shadow parity, health proof, atomic rollback. Never auto-activate."
+}
