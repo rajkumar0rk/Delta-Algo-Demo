@@ -20,6 +20,9 @@ for name in delta-rust-engine journal_parity strategy_parity; do
     [[ -f "$bin/$name" && ! -L "$bin/$name" && -x "$bin/$name" ]]
     install -m 0755 "$bin/$name" "$tmp/bin/$name"
 done
+mkdir -p "$tmp/tools"
+install -m 0755 "$source_dir/tools/native_cutover.sh" "$tmp/tools/native_cutover.sh"
+bash -n "$tmp/tools/native_cutover.sh"
 mkdir "$tmp/ui"
 for file in dashboard_v2.html dashboard_v2.js dashboard_v3.js dashboard_v3.css dashboard_v4.js dashboard_v4.css dashboard_subaccount1.js; do
     install -m 0644 "$source_dir/../vps-btc-ema-st/$file" "$tmp/ui/$file"
