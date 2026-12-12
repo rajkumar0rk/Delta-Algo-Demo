@@ -33,6 +33,11 @@ fn main(){
             if a.next().as_deref()!=Some("--enable-demo-orders"){eprintln!("explicit Demo-only flag required");std::process::exit(2);}
             if let Err(e)=delta_rust_engine::lead_lag_native::run(&root){eprintln!("LEAD_NATIVE_RUNTIME_FAILED {e}");std::process::exit(1);}
         },
+        Some("lead-publish-fill-audit")=>{
+            let mut a=std::env::args().skip(2);let root=std::path::PathBuf::from(a.next().expect("root"));
+            if a.next().as_deref()!=Some("--read-only-exchange"){eprintln!("explicit read-only audit flag required");std::process::exit(2);}
+            if let Err(e)=delta_rust_engine::lead_lag_native::publish_fill_audit(&root){eprintln!("LEAD_AUDIT_FAILED {e}");std::process::exit(1);}
+        },
         Some("lead-native-fill-audit")=>{
             let root=std::path::PathBuf::from(std::env::args().nth(2).expect("root"));
             if let Err(e)=delta_rust_engine::lead_lag_native::native_fill_audit(&root){eprintln!("NATIVE_FILL_AUDIT_FAILED {e}");std::process::exit(1);}

@@ -783,3 +783,7 @@ pub fn run(root:&Path)->R<()>{
     }
     health_file(&dir,&json!({"at":now(),"mode":"demo","runtime":"rust","order_writing_enabled":false,"account":"Subaccount 1","status":"stopped","lanes":{"BTC":lanes[0],"ETH":lanes[1]}}))?;Ok(())
 }
+
+#[path="native_fill_report.rs"]
+mod native_fill_report;
+pub use native_fill_report::publish as publish_fill_audit;
