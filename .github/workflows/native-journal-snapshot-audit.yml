@@ -1,0 +1,51 @@
+name: Native journal snapshot audit (read-only)
+on:
+  push:
+    branches: [rust-engine-migration]
+    paths: ['rust-engine/validation/native-journal-snapshot.request']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps-migration
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.ref_name == 'rust-engine-migration'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 18
+    env:
+      HOST: ${{ secrets.TARGET_VPS_HOST }}
+      USERNAME: ${{ secrets.TARGET_VPS_USER }}
+      KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      KNOWN: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate native snapshot auditor
+        working-directory: rust-engine
+        run: |
+          cargo test --bin journal_parity
+          cargo build --release --bin journal_parity
+      - name: Compare live read-only journals to consistent in-memory copies
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)"
+          printf '%s\n' "$KEY" > "$d/key"
+          printf '%s\n' "$KNOWN" > "$d/known"
+          opts=(-i "$d/key" -o "UserKnownHostsFile=$d/known" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15)
+          host="$USERNAME@$HOST"
+          remote=""
+          cleanup() {
+            if [[ "$remote" =~ ^/tmp/native-journal-audit\.[A-Za-z0-9]+$ ]]; then
+              ssh "${opts[@]}" "$host" "rm -rf -- '$remote'" >/dev/null || true
+            fi
+            rm -rf -- "$d"
+          }
+          trap cleanup EXIT
+          remote="$(ssh "${opts[@]}" "$host" 'umask 077; mktemp -d /tmp/native-journal-audit.XXXXXXXX')"
+          [[ "$remote" =~ ^/tmp/native-journal-audit\.[A-Za-z0-9]+$ ]]
+          scp "${opts[@]}" rust-engine/target/release/journal_parity "$host:$remote/"
+          ssh "${opts[@]}" "$host" "chmod 700 '$remote/journal_parity'; nice -n 15 timeout 240 '$remote/journal_parity' --snapshot-audit \"\$HOME/delta-algo-demo/shared\""
+          echo "AUDIT_SCOPE read_only_database_snapshot_integrity_no_service_changes_no_data_export"
