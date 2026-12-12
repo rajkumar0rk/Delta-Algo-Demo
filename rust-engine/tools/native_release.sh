@@ -16,7 +16,7 @@ flock -x 9
 tmp="$(mktemp -d "$root/.incoming-$sha-XXXXXXXX")"
 trap 'rm -rf -- "$tmp"; rm -f -- "$tmp.manifest"' EXIT
 mkdir -p "$tmp/bin" "$tmp/systemd-candidates"
-for name in delta-rust-engine journal_parity; do
+for name in delta-rust-engine journal_parity strategy_parity; do
     [[ -f "$bin/$name" && ! -L "$bin/$name" && -x "$bin/$name" ]]
     install -m 0755 "$bin/$name" "$tmp/bin/$name"
 done
@@ -28,6 +28,8 @@ while IFS= read -r -d '' file; do
     rel="${file#"$source_dir/systemd-candidates/"}"
     [[ "$rel" =~ ^[a-zA-Z0-9_@./-]+$ ]]
     install -D -m 0644 "$file" "$tmp/systemd-candidates/$rel"
+    # The staged artifact has a bin/ directory; keep packaged candidate commands consistent.
+    sed -i 's|/native-support/delta-rust-engine|/native-support/bin/delta-rust-engine|g' "$tmp/systemd-candidates/$rel"
 done < <(find "$source_dir/systemd-candidates" -type f \( -name '*.conf' -o -name '*.service' -o -name '*.timer' -o -name 'manifest.json' \) -print0)
 [[ -n "$(find "$tmp/systemd-candidates" -type f -print -quit)" ]]
 printf '%s\n' "$sha" > "$tmp/SOURCE_SHA"
