@@ -66,8 +66,10 @@ jobs:
           bash tools/native_release.sh target/release "$root" "$GITHUB_SHA"
           test -x "$root/$GITHUB_SHA/bin/delta-rust-engine"
           test -x "$root/$GITHUB_SHA/bin/journal_parity"
+          test -x "$root/$GITHUB_SHA/bin/strategy_parity"
+          grep -Fq /native-support/bin/delta-rust-engine "$root/$GITHUB_SHA/systemd-candidates/manifest.json"
           mkdir "$RUNNER_TEMP/changed-binaries"
-          cp target/release/{delta-rust-engine,journal_parity} "$RUNNER_TEMP/changed-binaries/"
+          cp target/release/{delta-rust-engine,journal_parity,strategy_parity} "$RUNNER_TEMP/changed-binaries/"
           printf 'different' >> "$RUNNER_TEMP/changed-binaries/delta-rust-engine"
           if bash tools/native_release.sh "$RUNNER_TEMP/changed-binaries" "$root" "$GITHUB_SHA"; then
             echo "mutable release accepted" >&2
@@ -76,6 +78,7 @@ jobs:
           (cd "$root/$GITHUB_SHA"; sha256sum --strict -c SHA256SUMS)
           if ldd "$root/$GITHUB_SHA/bin/delta-rust-engine" | grep -i libpython; then exit 1; fi
           if ldd "$root/$GITHUB_SHA/bin/journal_parity" | grep -i libpython; then exit 1; fi
+          if ldd "$root/$GITHUB_SHA/bin/strategy_parity" | grep -i libpython; then exit 1; fi
           tar -C "$root" -czf "$RUNNER_TEMP/native-release.tar.gz" "$GITHUB_SHA"
       - uses: actions/upload-artifact@v4
         with:
