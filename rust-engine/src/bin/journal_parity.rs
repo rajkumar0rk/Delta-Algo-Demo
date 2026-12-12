@@ -111,11 +111,32 @@ fn options_flat(p:&Path,asset:&str)->R<()>{
     for k in ["paper_position","paper_exit_pending","pending","exit_pending"]{let v=get(k)?;if !v.is_null()&&v!=false{return Err("options_not_flat".into());}}
     println!("OPTIONS_JOURNAL_FLAT_VERIFIED");Ok(())
 }
+fn epoch()->R<u64>{std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|v|v.as_secs()).map_err(|_|"clock".into())}
+fn options_health(p:&Path,asset:&str,started:u64)->R<()>{
+    let c=open_read(p)?;
+    let get=|k:&str|->R<serde_json::Value>{let v:String=err(c.query_row("SELECT value FROM kv WHERE key=?",[k],|r|r.get(0)))?;serde_json::from_str(&v).map_err(|_|"options_state_json".into())};
+    let h=get("heartbeat")?;
+    let now=epoch()? as f64;
+    if h["runtime"]!="rust"||h["asset"]!=asset||h["market"]!="options"||h["mode"]!="demo"||h["paper"]!=true||h["trading_enabled"]!=false||h["options_timeframe"]!="1h"||h["market_data_status"]!="healthy"||!h["now"].as_f64().is_some_and(|t|t>=started as f64&&t<=now+1.&&now-t<=30.){return Err("options_heartbeat_unverified".into());}
+    println!("OPTIONS_HEALTH_PASS");Ok(())
+}
+fn collector_health(p:&Path,pid:u64,started:u64)->R<()>{
+    let f=std::fs::File::open(p).map_err(|_|"collector_status_read")?;
+    if f.metadata().map_err(|_|"collector_status_read")?.len()>1024*1024{return Err("collector_status_size".into());}
+    let h:serde_json::Value=serde_json::from_reader(f).map_err(|_|"collector_status_json")?;
+    let t=h["timestamp_ns"].as_u64().ok_or("collector_timestamp")?/1_000_000_000;
+    let n=epoch()?;
+    if h["pid"].as_u64()!=Some(pid)||t<started||t>n||n-t>45||h["dual_delta"]!=true||h["eth_enabled"]!=true||h["live_only"]!=true{return Err("collector_identity_or_heartbeat".into());}
+    for key in ["coverage","eth_coverage"]{let d=&h[key];let lane=d["selected"].as_str().ok_or("collector_coverage_unverified")?;if d["lanes"][lane]["fresh"]!=true||d["lanes"][lane]["connected"]!=true{return Err("collector_coverage_unverified".into());}}
+    println!("COLLECTOR_HEALTH_PASS");Ok(())
+}
 fn main(){let args:Vec<_>=std::env::args_os().skip(1).collect();
     let result=match args.first().and_then(|x|x.to_str()){
         Some("--offline-copies") if args.len()==3=>compare(Path::new(&args[1]),Path::new(&args[2])).map(|(t,r)|println!("SQLITE_LOGICAL_PARITY_PASS tables={t} rows={r}")),
         Some("--snapshot-audit") if args.len()==2=>audit(Path::new(&args[1])),
         Some("--options-flat") if args.len()==3=>options_flat(Path::new(&args[1]),args[2].to_str().unwrap_or("")),
+        Some("--options-health") if args.len()==4=>args[3].to_str().unwrap_or("").parse().map_err(|_|"invalid_start".to_owned()).and_then(|t|options_health(Path::new(&args[1]),args[2].to_str().unwrap_or(""),t)),
+        Some("--collector-health") if args.len()==4=>args[2].to_str().unwrap_or("").parse::<u64>().map_err(|_|"invalid_pid".to_owned()).and_then(|pid|args[3].to_str().unwrap_or("").parse().map_err(|_|"invalid_start".to_owned()).and_then(|t|collector_health(Path::new(&args[1]),pid,t))),
         _=>{eprintln!("usage: journal_parity --offline-copies A B | --snapshot-audit ROOT | --options-flat DB ASSET");std::process::exit(2);}
     };
     if let Err(e)=result{eprintln!("SQLITE_PARITY_FAILED {e}");std::process::exit(1);}
