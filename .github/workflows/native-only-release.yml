@@ -1,0 +1,52 @@
+name: Native-only release validation (no deployment)
+on:
+  push:
+    branches: [rust-engine-migration]
+    paths: ['rust-engine/**', '.github/workflows/native-only-release.yml', 'vps-btc-ema-st/dashboard*']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+        working-directory: rust-engine
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust tests and release build
+        run: |
+          cargo test --all-targets
+          cargo build --release --bins
+      - name: Offline native reference checks
+        run: |
+          printf '%s\n' 'BTC 0 100 99 99.1 80101 80102 5 5 99 99.1 80000 80001 5 5' 'BTC 0 100 96 96.1 80101 80102 5 5 99 99.1 80000 80001 5 5' 'ETH 0 100 99 99.1 3010 3011 5 5 99 99.1 3000 3001 5 5' 'R19 100 100.01' 'R6 1200000000000 0' | target/release/delta-rust-engine parity > "$RUNNER_TEMP/native-signals"
+          printf '%s\n' OPEN_LONG HOLD OPEN_LONG '0 0' 0 > "$RUNNER_TEMP/expected-signals"
+          diff -u "$RUNNER_TEMP/expected-signals" "$RUNNER_TEMP/native-signals"
+      - name: Package, verify, retry and reject changed release
+        run: |
+          set -Eeuo pipefail
+          bash -n tools/native_release.sh
+          root="$RUNNER_TEMP/native-releases"
+          bash tools/native_release.sh target/release "$root" "$GITHUB_SHA"
+          bash tools/native_release.sh target/release "$root" "$GITHUB_SHA"
+          test -x "$root/$GITHUB_SHA/bin/delta-rust-engine"
+          test -x "$root/$GITHUB_SHA/bin/journal_parity"
+          mkdir "$RUNNER_TEMP/changed-binaries"
+          cp target/release/{delta-rust-engine,journal_parity} "$RUNNER_TEMP/changed-binaries/"
+          printf 'different' >> "$RUNNER_TEMP/changed-binaries/delta-rust-engine"
+          if bash tools/native_release.sh "$RUNNER_TEMP/changed-binaries" "$root" "$GITHUB_SHA"; then
+            echo "mutable release accepted" >&2
+            exit 1
+          fi
+          (cd "$root/$GITHUB_SHA"; sha256sum --strict -c SHA256SUMS)
+          if ldd "$root/$GITHUB_SHA/bin/delta-rust-engine" | grep -i libpython; then exit 1; fi
+          if ldd "$root/$GITHUB_SHA/bin/journal_parity" | grep -i libpython; then exit 1; fi
+          tar -C "$root" -czf "$RUNNER_TEMP/native-release.tar.gz" "$GITHUB_SHA"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-release-${{ github.sha }}
+          path: ${{ runner.temp }}/native-release.tar.gz
+          if-no-files-found: error
