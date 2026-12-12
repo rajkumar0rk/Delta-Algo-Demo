@@ -181,7 +181,7 @@ pub fn publish(root:&Path)->R<()>{
         report["lanes"][*asset]=item;
     }
     atomic(&cache_path,&json!({"uid":uid,"orders":cache}))?;atomic(&dir.join("fill-audit.json"),&report)?;
-    println!("{}",json!({"event":"LEAD_LAG_FILL_AUDIT","identity_verified":true,"runtime":"rust","lanes":["BTC","ETH"].map(|a|json!({"asset":a,"status":report["lanes"][a]["status"],"coverage_complete":report["lanes"][a]["coverage_complete"],"closed_trades":report["lanes"][a]["closed_trades"],"actual_fills_verified":report["lanes"][a]["actual_fills_verified"]})),"orders_enabled":false}));
+    println!("{}",json!({"event":"LEAD_LAG_FILL_AUDIT","identity_verified":true,"runtime":"rust","lanes":(["BTC","ETH"].map(|a|json!({"asset":a,"status":report["lanes"][a]["status"],"coverage_complete":report["lanes"][a]["coverage_complete"],"closed_trades":report["lanes"][a]["closed_trades"],"actual_fills_verified":report["lanes"][a]["actual_fills_verified"]}))),"orders_enabled":false}));
     if failed{Err("audit_incomplete".into())}else{Ok(())}
 }
 #[cfg(test)]mod tests{
