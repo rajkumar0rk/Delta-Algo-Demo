@@ -9,6 +9,7 @@ pub mod retest;
 pub mod relay;
 pub mod native_l2_relay;
 pub mod native_public_hub;
+pub mod native_observer;
 pub mod demo_read;
 pub mod eth_exit;
 pub mod rsi;

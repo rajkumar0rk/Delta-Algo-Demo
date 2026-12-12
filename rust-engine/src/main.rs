@@ -3,6 +3,11 @@ use std::{hint::black_box,io::{self,BufRead},time::Instant};
 fn quote(v:&[f64])->Quote{Quote{at:v[0],observed:v[1],bid:v[2],ask:v[3],bid_size:v[4],ask_size:v[5]}}
 fn main(){
     match std::env::args().nth(1).as_deref(){
+        Some("native-observer")=>{
+            let mut a=std::env::args().skip(2);let port:u16=a.next().expect("port").parse().expect("port number");
+            if a.next().as_deref()!=Some("--read-only"){eprintln!("explicit read-only flag required");std::process::exit(2);}
+            if let Err(e)=delta_rust_engine::native_observer::run(port){eprintln!("NATIVE_OBSERVER_FAILED {e}");std::process::exit(1);}
+        },
         Some("native-public-hub")=>{
             let mut a=std::env::args().skip(2);
             let port:u16=a.next().expect("port").parse().expect("port number");
