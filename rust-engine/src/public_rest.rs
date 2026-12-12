@@ -3,7 +3,7 @@
 use reqwest::blocking::Client;
 use serde_json::Value;
 type R<T>=Result<T,String>;
-fn allowed(path:&str)->bool{
+pub(crate) fn allowed(path:&str)->bool{
     if ["/v2/products/BTCUSD","/v2/products/ETHUSD","/v2/products/XAUTUSD","/v2/tickers/BTCUSD","/v2/tickers/ETHUSD","/v2/tickers/XAUTUSD"].contains(&path){return true;}
     let Some(q)=path.strip_prefix("/v2/history/candles?")else{return false;};
     let mut pairs=std::collections::BTreeMap::new();

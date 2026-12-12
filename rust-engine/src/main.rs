@@ -3,6 +3,13 @@ use std::{hint::black_box,io::{self,BufRead},time::Instant};
 fn quote(v:&[f64])->Quote{Quote{at:v[0],observed:v[1],bid:v[2],ask:v[3],bid_size:v[4],ask_size:v[5]}}
 fn main(){
     match std::env::args().nth(1).as_deref(){
+        Some("native-public-hub")=>{
+            let mut a=std::env::args().skip(2);
+            let port:u16=a.next().expect("port").parse().expect("port number");
+            let role=a.next().expect("primary or resilient");
+            if a.next().as_deref()!=Some("--public-only"){eprintln!("explicit public only flag required");std::process::exit(2);}
+            if let Err(e)=delta_rust_engine::native_public_hub::run(port,&role){eprintln!("NATIVE_PUBLIC_HUB_FAILED {e}");std::process::exit(1);}
+        },
         Some("native-l2-relay")=>{
             let mut a=std::env::args().skip(2);
             let port:u16=a.next().expect("port").parse().expect("port number");
