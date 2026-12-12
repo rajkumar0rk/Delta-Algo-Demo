@@ -3,6 +3,11 @@ use std::{hint::black_box,io::{self,BufRead},time::Instant};
 fn quote(v:&[f64])->Quote{Quote{at:v[0],observed:v[1],bid:v[2],ask:v[3],bid_size:v[4],ask_size:v[5]}}
 fn main(){
     match std::env::args().nth(1).as_deref(){
+        Some("native-options-paper")=>{
+            let mut a=std::env::args().skip(2);let dir=std::path::PathBuf::from(a.next().expect("existing journal directory"));let asset=a.next().expect("BTC or ETH");let timeframe=a.next().expect("1h or 15m");
+            if a.next().as_deref()!=Some("--paper-only"){eprintln!("explicit paper-only flag required");std::process::exit(2);}
+            if let Err(e)=delta_rust_engine::native_options::run(&dir,&asset,&timeframe){eprintln!("NATIVE_OPTIONS_FAILED {e}");std::process::exit(1);}
+        },
         Some("native-dashboard")=>{
             let mut a=std::env::args().skip(2);
             let root=std::path::PathBuf::from(a.next().expect("root"));
