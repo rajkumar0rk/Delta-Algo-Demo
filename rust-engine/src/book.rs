@@ -22,6 +22,13 @@ impl Book {
     pub fn new(symbol:&str,max_levels:usize)->Self{Self{symbol:symbol.into(),sequence:None,asks:BTreeMap::new(),bids:BTreeMap::new(),max_levels}}
     pub fn invalidate(&mut self){self.sequence=None;self.asks.clear();self.bids.clear();}
     pub fn sequence(&self)->Option<u64>{self.sequence}
+    /// Relay snapshots preserve exact exchange checksum text and complete depth.
+    pub(crate) fn wire_snapshot(&self,ts:&serde_json::Value)->Option<serde_json::Value>{
+        let seq=self.sequence?;
+        let a:Vec<_>=self.asks.values().map(|l|[l.price.clone(),l.size.clone()]).collect();
+        let b:Vec<_>=self.bids.values().rev().map(|l|[l.price.clone(),l.size.clone()]).collect();
+        Some(serde_json::json!({"type":"ob_updates","sy":self.symbol,"action":"snapshot","seq":seq,"cs":self.checksum(),"a":a,"b":b,"ts":ts}))
+    }
     fn apply(side:&mut BTreeMap<Price,Stored>,changes:&[Level],max:usize)->Result<(),Error>{
         if changes.len()>max{return Err(Error::Capacity);}
         for l in changes {

@@ -7,6 +7,7 @@ pub mod signing;
 pub mod indicators;
 pub mod retest;
 pub mod relay;
+pub mod native_l2_relay;
 pub mod demo_read;
 pub mod eth_exit;
 pub mod rsi;
