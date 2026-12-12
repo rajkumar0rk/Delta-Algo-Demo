@@ -4,10 +4,10 @@ use serde_json::Value;
 use sha2::{Digest,Sha256};
 use std::{fs,io::Write,path::Path,process::{Command,Stdio}};
 type R<T>=Result<T,String>;
-const MODES:[(&str,usize);7]=[("parity",3100),("execution-parity",5200),("r19-paper-parity",1),("oi-paper-parity",1),("lead-paper-parity",1),("eth-paper-parity",1),("runtime-contract-parity",1)];
+const MODES:[(&str,usize);7]=[("parity",3100),("execution-parity",5200),("r19-paper-parity",13),("oi-paper-parity",60),("lead-paper-parity",32),("eth-paper-parity",112),("runtime-contract-parity",1090)];
 fn equal(a:&Value,b:&Value,rel:f64,abs:f64)->bool{
     match (a,b){
-        (Value::Number(a),Value::Number(b))=>match(a.as_f64(),b.as_f64()){(Some(a),Some(b))=>(a-b).abs()<=abs.max(rel*a.abs().max(b.abs())),_=>false},
+        (Value::Number(a),Value::Number(b))=>{if rel==0.&&abs==0.{if let (Some(a),Some(b))=(a.as_i64(),b.as_i64()){return a==b;}if let (Some(a),Some(b))=(a.as_u64(),b.as_u64()){return a==b;}}match(a.as_f64(),b.as_f64()){(Some(a),Some(b))=>(a-b).abs()<=abs.max(rel*a.abs().max(b.abs())),_=>false}},
         (Value::Array(a),Value::Array(b))=>a.len()==b.len()&&a.iter().zip(b).all(|(a,b)|equal(a,b,rel,abs)),
         (Value::Object(a),Value::Object(b))=>a.len()==b.len()&&a.iter().all(|(k,a)|b.get(k).is_some_and(|b|equal(a,b,rel,abs))),
         _=>a==b
@@ -30,7 +30,7 @@ fn run(binary:&Path,root:&Path)->R<usize>{
             if mode=="parity"{input.extend_from_slice(v["input"].as_str().ok_or("fixture_input")?.as_bytes());}else{serde_json::to_writer(&mut input,&v["input"]).map_err(|_|"fixture_input")?;}
             input.push(b'\n');expected.push(v["expected"].clone());
         }
-        if expected.len()<min||m[mode]["cases"].as_u64()!=Some(expected.len() as u64){return Err(format!("{mode}:fixture_count"));}
+        if expected.len()!=min||m[mode]["cases"].as_u64()!=Some(expected.len() as u64){return Err(format!("{mode}:fixture_count"));}
         let mut child=Command::new(binary).arg(mode).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_|"engine_spawn")?;
         let mut stdin=child.stdin.take().ok_or("engine_stdin")?;
         let writer=std::thread::spawn(move||stdin.write_all(&input));
