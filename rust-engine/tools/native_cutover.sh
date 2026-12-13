@@ -62,8 +62,27 @@ fi
 dropdir="$unitdir/$unit.d"
 drop="$dropdir/zzzz-native-cutover.conf"
 receipt="$receipt_root/$unit/$sha"
+# Systemd sorts drop-ins by basename, including across directories. Preserve
+# all prior overrides, and choose a strictly later unique name for these two
+# known conflicting owners. Never modify or delete an existing override.
+if [[ "$unit" == delta-algo-demo-dashboard.service || "$unit" == delta-algo-demo-shared-l2.service ]]; then
+    if [[ "$action" == rollback ]]; then
+        if [[ -f "$receipt/drop-name" ]]; then
+            name="$(cat "$receipt/drop-name")"
+            [[ "$name" =~ ^[a-zA-Z0-9_.-]+\.conf$ && "$name" == *native-cutover.conf ]]
+            drop="$dropdir/$name"
+        fi
+    else
+        last="$(show DropInPaths | tr ' ' '\n' | awk 'NF{n=split($0,a,"/");print a[n]}' | LC_ALL=C sort | tail -1)"
+        if [[ -n "$last" ]]; then
+            [[ "$last" =~ ^[a-zA-Z0-9_.-]+\.conf$ && ${#last} -lt 210 ]]
+            name="$last.zz-native-cutover.conf"
+            drop="$dropdir/$name"
+        fi
+    fi
+fi
 plan() {
-    printf '%s\n' "source=$sha" "unit=$unit" "state=$status" "enabled=$enabled" "type=$(show Type)" "exec_sha=$(printf '%s' "$old_exec" | sha256sum | cut -d' ' -f1)" "fragment_sha=$(sha256sum "$(show FragmentPath)" | cut -d' ' -f1)" "effective_unit_sha=$(ctl cat "$unit" | sha256sum | cut -d' ' -f1)" "candidate_sha=$(printf '%s' "$candidate" | sha256sum | cut -d' ' -f1)" "release_manifest_sha=$(sha256sum "$release/SHA256SUMS" | cut -d' ' -f1)"
+    printf '%s\n' "source=$sha" "unit=$unit" "drop=${drop##*/}" "state=$status" "enabled=$enabled" "type=$(show Type)" "exec_sha=$(printf '%s' "$old_exec" | sha256sum | cut -d' ' -f1)" "fragment_sha=$(sha256sum "$(show FragmentPath)" | cut -d' ' -f1)" "effective_unit_sha=$(ctl cat "$unit" | sha256sum | cut -d' ' -f1)" "candidate_sha=$(printf '%s' "$candidate" | sha256sum | cut -d' ' -f1)" "release_manifest_sha=$(sha256sum "$release/SHA256SUMS" | cut -d' ' -f1)"
 }
 if [[ "$action" == plan ]]; then
     # No arbitrary command execution or systemd mutation in plan mode.
@@ -159,6 +178,7 @@ printf '%s\n' "$status" > "$receipt/prior-state"
 printf '%s\n' "$enabled" > "$receipt/prior-enabled"
 printf '%s\n' "$sha" > "$receipt/source-sha"
 printf '%s\n' "$approval" > "$receipt/plan-sha"
+printf '%s\n' "${drop##*/}" > "$receipt/drop-name"
 printf '%s\n' "$candidate" | sha256sum | cut -d' ' -f1 > "$receipt/drop-sha"
 printf '%s\n' started > "$receipt/result"
 changed=no
@@ -192,7 +212,7 @@ rm -- "$tmp"
 phase=reload_native
 ctl daemon-reload
 phase=effective_exec
-[[ "$(show ExecStart)" == *"$binary"* ]]
+if [[ "$(show ExecStart)" != *"$binary"* ]]; then echo "EFFECTIVE_EXEC_OVERRIDE_BLOCKED $unit drop=${drop##*/}" >&2; exit 1; fi
 [[ "$(show ExecStart)" != *python* && "$(show ExecStart)" != *".venv/"* ]]
 phase=enablement
 [[ "$(show UnitFileState)" == "$enabled" ]]
