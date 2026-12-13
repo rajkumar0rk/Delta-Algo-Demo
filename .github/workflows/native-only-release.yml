@@ -1,8 +1,10 @@
 name: Native-only release validation (no deployment)
 on:
   push:
-    branches: [rust-engine-migration]
+    branches: [rust-engine-migration, main]
     paths: ['rust-engine/**', '.github/workflows/native-only-release.yml', 'vps-btc-ema-st/dashboard*']
+  pull_request:
+    branches: [main]
   workflow_dispatch:
     inputs:
       reference_run_id:
