@@ -2,7 +2,7 @@
 //! Preserve full wire depth, invalidate on gaps, bound every client queue.
 use crate::{book::Book,production_ws,relay};
 use serde_json::{Value,json};
-use std::{io::{self,Write},net::{TcpListener,TcpStream},sync::{Arc,Mutex,atomic::{AtomicBool,AtomicUsize,Ordering},mpsc::{sync_channel,SyncSender,Receiver,RecvTimeoutError}},time::{Duration,Instant}};
+use std::{io::{self,Read,Write},net::{TcpListener,TcpStream},sync::{Arc,Mutex,atomic::{AtomicBool,AtomicUsize,Ordering},mpsc::{sync_channel,SyncSender,Receiver,RecvTimeoutError}},time::{Duration,Instant}};
 use tungstenite::{Message,Error,protocol::WebSocketConfig,handshake::server::{Request,Response,ErrorResponse}};
 type R<T>=Result<T,String>;
 const SYMS:[&str;2]=["BTCUSD","ETHUSD"];
@@ -103,6 +103,7 @@ fn serve(mut tcp:TcpStream,state:Arc<Mutex<State>>)->R<()>{
         std::thread::sleep(Duration::from_millis(10));
     };
     if first=="GET /health HTTP/1.1"||first=="GET /health HTTP/1.0"{
+        let end=buf.windows(4).position(|x|x==b"\r\n\r\n").ok_or("http_header")?+4;let mut header=vec![0;end];tcp.read_exact(&mut header).map_err(|_|"http_header_read")?;
         let body=state.lock().map_err(|_|"state_lock")?.status(Instant::now()).to_string();
         write!(tcp,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).map_err(|_|"health_write")?;
         return Ok(());
