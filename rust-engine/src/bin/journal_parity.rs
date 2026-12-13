@@ -131,11 +131,17 @@ fn collector_health(p:&Path,pid:u64,started:u64)->R<()>{
     for key in ["coverage","eth_coverage"]{let d=&h[key];let lane=d["selected"].as_str().ok_or("collector_coverage_unverified")?;if d["lanes"][lane]["fresh"]!=true||d["lanes"][lane]["connected"]!=true{return Err("collector_coverage_unverified".into());}}
     println!("COLLECTOR_HEALTH_PASS");Ok(())
 }
+fn ledger_flat(p:&Path)->R<()>{
+    let c=open_read(p)?;let mut s=err(c.prepare("SELECT state FROM lanes"))?;let mut rows=err(s.query([]))?;let mut count=0;
+    while let Some(r)=err(rows.next())?{let raw:String=err(r.get(0))?;let v:serde_json::Value=serde_json::from_str(&raw).map_err(|_|"ledger_state_json")?;if v.get("position").is_none()||!v["position"].is_null(){return Err("ledger_position_not_flat".into());}count+=1;}
+    if count!=8{return Err("ledger_lane_count".into());}println!("LEDGER_FLAT_VERIFIED");Ok(())
+}
 fn main(){let args:Vec<_>=std::env::args_os().skip(1).collect();
     let result=match args.first().and_then(|x|x.to_str()){
         Some("--offline-copies") if args.len()==3=>compare(Path::new(&args[1]),Path::new(&args[2])).map(|(t,r)|println!("SQLITE_LOGICAL_PARITY_PASS tables={t} rows={r}")),
         Some("--snapshot-audit") if args.len()==2=>audit(Path::new(&args[1])),
         Some("--copy-snapshot") if args.len()==3=>snapshot_to(Path::new(&args[1]),Some(Path::new(&args[2]))).map(|(t,r)|println!("SQLITE_SCRATCH_COPY_PASS tables={t} rows={r}")),
+        Some("--ledger-flat") if args.len()==2=>ledger_flat(Path::new(&args[1])),
         Some("--options-flat") if args.len()==3=>options_flat(Path::new(&args[1]),args[2].to_str().unwrap_or("")),
         Some("--options-health") if args.len()==4=>args[3].to_str().unwrap_or("").parse().map_err(|_|"invalid_start".to_owned()).and_then(|t|options_health(Path::new(&args[1]),args[2].to_str().unwrap_or(""),t)),
         Some("--collector-health") if args.len()==4=>args[2].to_str().unwrap_or("").parse::<u64>().map_err(|_|"invalid_pid".to_owned()).and_then(|pid|args[3].to_str().unwrap_or("").parse().map_err(|_|"invalid_start".to_owned()).and_then(|t|collector_health(Path::new(&args[1]),pid,t))),
