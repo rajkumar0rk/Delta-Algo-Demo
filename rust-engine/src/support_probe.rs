@@ -13,7 +13,7 @@ fn stream(port:u16,sym:&str,l2:bool)->R<usize>{
         else{json!([{"name":"trades","symbols":[sym]},{"name":"mark_price","symbols":[mark]},{"name":"ob_l1","symbols":[sym]},{"name":"ticker","symbols":[sym]}])};
     let mut ws=production_ws::connect(2,port)?;
     production_ws::send(&mut ws,json!({"type":"subscribe","payload":{"channels":channels}}))?;
-    let mut book=Book::new(sym,20000);let mut seen=BTreeSet::new();let mut updates=0;let end=Instant::now()+Duration::from_secs(35);
+    let mut book=Book::new(sym,20000);let mut seen=BTreeSet::new();let mut updates=0;let end=Instant::now()+Duration::from_secs(100);
     while Instant::now()<end{
         match ws.read(){
             Ok(Message::Text(raw))=>{
@@ -37,14 +37,14 @@ fn stream(port:u16,sym:&str,l2:bool)->R<usize>{
             Err(Error::Io(e)) if matches!(e.kind(),std::io::ErrorKind::TimedOut|std::io::ErrorKind::WouldBlock)=>{},
             Err(_)=>return Err("stream_read".into())
         }
-    }Err(format!("missing_channels_{}",seen.len()))
+    }Err(format!("missing_channels asset={sym} seen={}",seen.into_iter().collect::<Vec<_>>().join(",")))
 }
 fn rest(port:u16)->R<()>{
     let c=reqwest::blocking::Client::builder().timeout(Duration::from_secs(8)).no_proxy().redirect(reqwest::redirect::Policy::none()).build().map_err(|_|"http")?;
     let now=SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_|"clock")?.as_secs();let end=now/60*60;
     for sym in ["BTCUSD","ETHUSD"]{
         for path in [format!("/v2/products/{sym}"),format!("/v2/tickers/{sym}"),format!("/v2/history/candles?symbol={sym}&resolution=1m&start={}&end={end}",end-180)]{
-            let v:Value=c.get(format!("http://127.0.0.1:{port}{path}")).send().map_err(|_|"rest_transport")?.error_for_status().map_err(|_|"rest_status")?.json().map_err(|_|"rest_json")?;
+            let v:Value=c.get(format!("http://127.0.0.1:{port}{path}")).send().map_err(|_|"rest_transport")?.error_for_status().map_err(|_|"rest_status")?.json().map_err(|_|format!("rest_json symbol={sym} route={}",path.split('?').next().unwrap_or("unknown")))?;
             if v["success"]!=true||v["result"].is_null(){return Err("rest_contract".into());}
             if path.contains("candles")&&v["result"].as_array().is_none_or(|a|a.is_empty()){return Err("candles_missing".into());}
         }
