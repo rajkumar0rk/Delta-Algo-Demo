@@ -140,7 +140,7 @@ for asset in ETH BTC; do
     if [[ "$(show "$u" ActiveState)" != active ]]; then echo "INACTIVE_PRESERVED $u"; continue; fi
     db="$root/shared/state/demo/${asset}_options_1h/bot.sqlite3"
     scratch="$tmp/options-$asset"; mkdir "$scratch"
-    if ! "$journal" --options-flat "$db" "$asset" || ! "$journal" --copy-snapshot "$db" "$scratch/bot.sqlite3"; then report_block "$u" options_not_flat_or_copy_failed; continue; fi
+    if ! "$journal" --copy-snapshot "$db" "$scratch/bot.sqlite3"; then report_block "$u" options_copy_failed; continue; fi
     pid="$(show "$u" MainPID)"
     [[ "$pid" =~ ^[1-9][0-9]*$ && -r "/proc/$pid/environ" ]] || { report_block "$u" options_config_unverified; continue; }
     envs=()
@@ -160,8 +160,17 @@ for asset in ETH BTC; do
         sleep 2
     done
     cleanup_worker
-    if [[ "$ready" == yes ]] && "$journal" --snapshot-audit "$scratch" && "$journal" --options-flat "$db" "$asset"; then apply "$u" || report_block "$u" cutover_or_rollback
-    else report_block "$u" options_shadow_or_flat_unverified; fi
+    if [[ "$ready" == yes ]] && "$journal" --snapshot-audit "$scratch"; then
+        echo "OPTIONS_SCRATCH_RUNTIME_VERIFIED $u"
+        # Existing paper exposure belongs to the old owner until natural exit.
+        flat=no
+        for ((j=0;j<60;j++)); do
+            if "$journal" --options-flat "$db" "$asset" >/dev/null 2>&1; then flat=yes; break; fi
+            sleep 5
+        done
+        if [[ "$flat" == yes ]]; then apply "$u" || report_block "$u" cutover_or_rollback
+        else report_block "$u" existing_paper_position_preserved; fi
+    else report_block "$u" options_shadow_unverified; fi
 done
 # Authenticated read-only fill audit: same source journal and account, output isolated.
 u=delta-lead-lag-subaccount1-fill-audit.service
