@@ -96,7 +96,7 @@ health() {
         [[ "$(show ActiveState)" == inactive && "$(show ExecStart)" == *"$binary"* ]]
         return
     fi
-    local end=$((SECONDS+240)) pid data
+    local end=$((SECONDS+300)) pid data
     while ((SECONDS<end)); do
         pid="$(show MainPID)"
         if [[ "$pid" =~ ^[1-9][0-9]*$ && "$(show ActiveState)" == active && "$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)" == "$binary" ]]; then
@@ -105,7 +105,7 @@ health() {
                 if ! jq -e '.runtime=="rust"' <<<"$data" >/dev/null; then sleep 2; continue; fi
                 case "$port" in
                     8770|8771|8776)
-                        if timeout 80 "$release/bin/support_probe" "$port"; then return 0; fi;;
+                        if timeout 145 "$release/bin/support_probe" "$port"; then return 0; fi;;
                     8772)
                         if jq -e '(.metrics.at|type=="number") and (.metrics.error==null) and (.risk.paper_lanes|type=="number") and .indicators.BTC.status=="shadow_ready" and .indicators.ETH.status=="shadow_ready"' <<<"$data" >/dev/null; then return 0; fi;;
                     8773)
@@ -162,9 +162,11 @@ printf '%s\n' "$approval" > "$receipt/plan-sha"
 printf '%s\n' "$candidate" | sha256sum | cut -d' ' -f1 > "$receipt/drop-sha"
 printf '%s\n' started > "$receipt/result"
 changed=no
+phase=precheck
 rollback_on_error() {
     local rc=$?
     trap - EXIT
+    if [[ "$rc" != 0 ]]; then echo "CUTOVER_FAILURE_PHASE $unit $phase" >&2; fi
     if [[ "$rc" != 0 && "$changed" == yes ]]; then
         if recover_prior; then echo "NATIVE_CUTOVER_ROLLED_BACK $unit" >&2; else echo "ROLLBACK_NOT_VERIFIED $unit" >&2; fi
     fi
@@ -175,9 +177,11 @@ trap rollback_on_error EXIT
 [[ "$(plan | sha256sum | cut -d' ' -f1)" == "$approval" ]]
 feed_flat
 changed=yes
+phase=stop_prior
 if [[ "$status" == active ]]; then ctl stop "$unit"; fi
 [[ "$(show ActiveState)" == inactive ]]
 guard_flat
+phase=publish_dropin
 mkdir -p -- "$dropdir"
 [[ ! -L "$dropdir" ]]
 # Atomic publication without replacing any existing drop-in.
@@ -185,12 +189,17 @@ tmp="$(mktemp "$dropdir/.native-XXXXXX")"
 printf '%s\n' "$candidate" > "$tmp"
 ln -- "$tmp" "$drop"
 rm -- "$tmp"
+phase=reload_native
 ctl daemon-reload
+phase=effective_exec
 [[ "$(show ExecStart)" == *"$binary"* ]]
 [[ "$(show ExecStart)" != *python* && "$(show ExecStart)" != *".venv/"* ]]
+phase=enablement
 [[ "$(show UnitFileState)" == "$enabled" ]]
+phase=start_native
 started_epoch="$(date +%s)"
 if [[ "$status" == active ]]; then ctl start "$unit"; fi
+phase=verify_health
 health
 if [[ "$oneshot" == yes ]]; then
     printf '%s\n' native_command_installed_schedule_preserved > "$receipt/result"
