@@ -1,0 +1,83 @@
+name: M12-M14 isolated read-only validation (no service deployment)
+on:
+  push:
+    branches: [rust-engine-migration]
+    paths: ['rust-engine/validation/m12-m14-20261211.request']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: rust-vps-shadow
+  cancel-in-progress: false
+jobs:
+  validate:
+    if: github.ref_name == 'rust-engine-migration'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    env:
+      HOST: ${{ secrets.TARGET_VPS_HOST }}
+      USERNAME: ${{ secrets.TARGET_VPS_USER }}
+      KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      KNOWN: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Offline validation before any read-only VPS access
+        working-directory: rust-engine
+        run: |
+          cargo test
+          cargo build --release
+          python3 parity.py target/release/delta-rust-engine
+          python3 execution_parity.py target/release/delta-rust-engine
+          python3 r19_paper_parity.py target/release/delta-rust-engine
+          python3 oi_paper_parity.py target/release/delta-rust-engine
+          python3 lead_paper_parity.py target/release/delta-rust-engine
+          python3 eth_paper_parity.py target/release/delta-rust-engine
+      - name: Temporary isolated read-only diagnostics
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          d="$(mktemp -d)"
+          printf '%s\n' "$KEY" > "$d/key"
+          printf '%s\n' "$KNOWN" > "$d/known"
+          opts=(-i "$d/key" -o "UserKnownHostsFile=$d/known" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15)
+          host="$USERNAME@$HOST"
+          remote=""
+          cleanup() {
+            if [[ "$remote" =~ ^/tmp/rust-validation\.[A-Za-z0-9]+$ ]]; then
+              ssh "${opts[@]}" "$host" "rm -rf -- '$remote'" >/dev/null || true
+            fi
+            rm -rf -- "$d"
+          }
+          trap cleanup EXIT
+          remote="$(ssh "${opts[@]}" "$host" 'umask 077; mktemp -d /tmp/rust-validation.XXXXXXXX')"
+          [[ "$remote" =~ ^/tmp/rust-validation\.[A-Za-z0-9]+$ ]]
+          scp "${opts[@]}" rust-engine/target/release/delta-rust-engine rust-engine/tools/live_quote_parity.py rust-engine/tools/existing_demo_audit.py vps-btc-ema-st/lead_lag.py vps-btc-ema-st/eth_lead_lag.py "$host:$remote/"
+          ssh "${opts[@]}" "$host" "cd '$remote' && bash -s" <<'REMOTE'
+          set -Eeuo pipefail
+          umask 077
+          export TMPDIR="$PWD"
+          root="$HOME/delta-algo-demo"
+          chmod 700 delta-rust-engine
+          # Every command below is read-only with respect to trading services
+          # and their authoritative state. Only scratch traces are writable.
+          # No order writer CLI, systemctl mutation, cutover, or release install.
+          rc=0
+          probe() { local name="$1"; shift; if "$@"; then echo "VALIDATION_PASS $name"; else echo "VALIDATION_FAIL $name"; rc=1; fi; }
+          probe depth_bench nice -n 15 timeout 30s ./delta-rust-engine depth-bench
+          probe existing_demo_audit python3 existing_demo_audit.py "$root"
+          if nice -n 15 timeout 100s ./delta-rust-engine demo-read-preflight "$root"; then
+            echo "VALIDATION_PASS demo_identity"
+            probe xaut_closed_pair nice -n 15 timeout 120s ./delta-rust-engine xaut-closed-audit "$root"
+            probe lead_inventory nice -n 15 timeout 120s ./delta-rust-engine lead-native-shadow "$root"
+            probe demo_streams nice -n 15 timeout 100s ./delta-rust-engine demo-ws-shadow "$root" 30
+          else
+            echo "VALIDATION_FAIL demo_identity"
+            rc=1
+          fi
+          probe shared_market_soak nice -n 15 timeout 160s ./delta-rust-engine production-ws-shadow-capture 120 "$PWD/public-quotes.jsonl"
+          if [[ -f public-quotes.jsonl ]]; then probe live_quote_parity python3 live_quote_parity.py "$PWD" "$PWD/public-quotes.jsonl"; else rc=1; fi
+          probe r19_persistence nice -n 15 timeout 60s ./delta-rust-engine xaut-paper-shadow "$root" 30
+          echo "VALIDATION_SCOPE read_only_no_service_deployment_no_new_orders"
+          exit "$rc"
+          REMOTE

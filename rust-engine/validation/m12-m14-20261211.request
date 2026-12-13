@@ -1,0 +1,1 @@
+Read-only M12–M14 validation requested. The temporary diagnostic binary must not activate any trading service, submit any order, modify an authoritative journal, or install a release. This path alone triggers the bounded validation job. Future source commits do not trigger remote tests.

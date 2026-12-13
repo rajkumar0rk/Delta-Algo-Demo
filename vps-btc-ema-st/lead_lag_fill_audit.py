@@ -44,6 +44,23 @@ def fetch_fills(api,pid,start):
         require(cursor not in seen,"repeated_cursor");seen.add(cursor)
     raise ValueError("fill_pagination_limit")
 
+def native_terminal_order(db,cid,payload,action,pid):
+    """Historical terminal identity, not independent fill coverage."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='rust_terminal_proofs'").fetchone():return None
+    row=db.execute("SELECT payload FROM rust_terminal_proofs WHERE cid=?",(cid,)).fetchone()
+    if row is None:return None
+    proof=json.loads(row[0]);o=proof["order"];fills=proof["fills"]
+    require(str(o["client_order_id"])==cid and int(o["product_id"])==pid and o["side"]==payload["side"] and int(o["size"])==int(payload["size"]) and o["state"] in ("closed","cancelled"),"native_terminal_identity")
+    size=int(o["size"]);unfilled=int(o["unfilled_size"]);oid=str(o["id"])
+    require(0<=unfilled<=size and oid.isdigit() and int(oid)>0 and isinstance(fills,list),"native_terminal_quantity")
+    ids=set();total=0
+    for f in fills:
+        fid=str(f["id"]);qty=float(f["size"]);price=float(f["price"]);fee=float(f["commission"])
+        require(fid and fid not in ids and str(f["order_id"])==oid and int(f["product_id"])==pid and f["side"]==payload["side"] and f["fill_type"]=="normal" and all(map(math.isfinite,(qty,price,fee))) and qty>0 and qty.is_integer() and price>0 and fee>=0,"native_terminal_fill")
+        ids.add(fid);total+=qty
+    require(total==size-unfilled,"native_terminal_fill_coverage")
+    return dict(order_id=oid,state=o["state"],filled=size-unfilled,size=size,side=o["side"],action=action)
+
 def order_evidence(api,db,cache,asset,pid):
     rows=db.execute("SELECT cid,action,payload,status,created FROM intents ORDER BY created").fetchall()
     unknown=0;owned={};timeline=[];expected={}
@@ -60,8 +77,15 @@ def order_evidence(api,db,cache,asset,pid):
                 require(0<=unfilled<=size and o.get("id") is not None,"order_size_invalid")
                 order=dict(order_id=str(o["id"]),state=str(o["state"]),filled=size-unfilled,size=size,side=o["side"],action=r["action"])
                 cache[key]=order
-            except Exception:unknown+=1;order=None
+            except Exception as exc:
+                from delta import DeltaOrderNotFound
+                if isinstance(exc,DeltaOrderNotFound) and r["status"]=="reconciled":
+                    order=native_terminal_order(db,cid,payload,r["action"],pid)
+                    if order:cache[key]=order
+                else:order=None
+                if not order:unknown+=1
         if order:
+            require(order.get("side")==payload["side"] and order.get("action")==r["action"] and order.get("size")==int(payload["size"]) and 0<=order.get("filled",-1)<=int(payload["size"]),"cached_order_identity")
             oid=order["order_id"]
             require(oid not in owned,"duplicate_order_id")
             owned[oid]=order["action"];expected[oid]=order["filled"]
@@ -76,6 +100,24 @@ def order_evidence(api,db,cache,asset,pid):
     for k,v in cache.items():
         if k.startswith(asset+":stop:"):owned[v["order_id"]]="NATIVE_STOP"
     return owned,expected,timeline,unknown
+
+def verify_native_terminal_fills(db,fresh,pid):
+    """Require immutable native terminal fill records to match the fresh
+    independent exchange response, not merely an aggregate quantity."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='rust_terminal_proofs'").fetchone():return
+    by_id={f["fill_id"]:f for f in fresh}
+    require(len(by_id)==len(fresh),"native_duplicate_exchange_fill")
+    for cid,raw in db.execute("SELECT cid,payload FROM rust_terminal_proofs"):
+        row=db.execute("SELECT action,payload,status FROM intents WHERE cid=?",(cid,)).fetchone()
+        require(row is not None and row[2]=="reconciled","native_terminal_not_reconciled")
+        order=native_terminal_order(db,cid,json.loads(row[1]),row[0],pid)
+        proof=json.loads(raw)
+        class Source:
+            def fills_page(self,*args):
+                return {"result":proof["fills"],"meta":{"after":None}}
+        normalized=fetch_fills(Source(),pid,0)
+        require(all(by_id.get(f["fill_id"])==f for f in normalized),"native_terminal_fresh_fill_mismatch")
+        require({f["fill_id"] for f in normalized}=={f["fill_id"] for f in fresh if f["order_id"]==order["order_id"]},"native_terminal_extra_fill")
 
 def read_exit_proofs(db):
     """Read only the durable, previously reconciled exit evidence."""
@@ -190,6 +232,9 @@ def audit(root):
                 proofs=read_exit_proofs(db)
             db.close()
             fills=fetch_fills(api,pid,min(start,float(first)) if first is not None else start)
+            with connect_read(state/(asset+".sqlite3")) as db:
+                verify_native_terminal_fills(db,fills,pid)
+            db.close()
             pos=api.position(pid)
             if isinstance(pos,list):require(len(pos)<=1,"position_schema");pos=pos[0] if pos else {"size":0}
             size=float(pos["size"]);require(math.isfinite(size),"invalid_position")

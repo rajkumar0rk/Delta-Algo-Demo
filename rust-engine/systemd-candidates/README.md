@@ -1,0 +1,3 @@
+# Native support candidates (code-only)
+
+These drop-ins are deliberately outside any installation workflow. The stable binary and UI paths are candidate staging locations, not existing VPS paths. The activation procedure must preserve each existing unit's environment, user, sandbox, timers, and existing enabled/active state. Do not copy these files to systemd until a separate cutover has been authorized. Review the exact installed option lane configuration and current public hub ports before applying. No production order authority is introduced. Python source, test dependencies and OS Python remain untouched for validation and rollback.
