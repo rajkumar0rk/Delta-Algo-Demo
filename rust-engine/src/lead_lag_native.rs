@@ -787,3 +787,4 @@ pub fn run(root:&Path)->R<()>{
 #[path="native_fill_report.rs"]
 mod native_fill_report;
 pub use native_fill_report::publish as publish_fill_audit;
+pub fn shadow_fill_audit(root:&Path,out:&Path)->R<()>{let root=root.canonicalize().map_err(|_|"audit_root")?;let out=out.canonicalize().map_err(|_|"audit_scratch")?;if out.starts_with(&root)||!out.is_dir(){return Err("audit_scratch_required".into());}native_fill_report::publish_to(&root,&out)}
