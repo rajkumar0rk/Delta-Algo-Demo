@@ -78,20 +78,42 @@ exec 9>"$receipt_root/.lock"
 flock -n 9
 # All writes are scoped to a private receipt and a single new drop-in.
 guard_flat() {
-    if [[ -n "$options_db" ]]; then "$journal" --options-flat "$options_db" "$options_asset"; fi
+    if [[ -n "$options_db" ]]; then "$journal" --options-flat "$options_db" "$options_asset" || return 1; fi
+    if [[ "$port" == 8773 ]]; then "$journal" --ledger-flat "$HOME/delta-algo-demo/shared/paper-execution/state/execution.sqlite3" || return 1; fi
+}
+feed_flat() {
+    case "$port" in
+        8770|8771|8776)
+            local report
+            report="$(timeout 80 "$binary" demo-read-preflight "$HOME/delta-algo-demo" 2>/dev/null)" || return 1
+            printf '%s\n' "$report" | jq -e -s 'map(select(type=="object"))|last|.subaccount1_verified==true and .subaccount2_verified==true and .subaccount1_nonzero_positions==0 and .subaccount1_open_orders==0' >/dev/null 2>&1
+            ;;
+        *) return 0;;
+    esac
 }
 health() {
     if [[ "$oneshot" == yes ]]; then
-        # Never fire an existing timer early; confirm native command and keep inactive.
         [[ "$(show ActiveState)" == inactive && "$(show ExecStart)" == *"$binary"* ]]
         return
     fi
-    local end=$((SECONDS+120)) pid
+    local end=$((SECONDS+240)) pid data
     while ((SECONDS<end)); do
         pid="$(show MainPID)"
         if [[ "$pid" =~ ^[1-9][0-9]*$ && "$(show ActiveState)" == active && "$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)" == "$binary" ]]; then
             if [[ -n "$port" ]]; then
-                if curl --fail --silent --max-time 3 "http://127.0.0.1:$port$route" | grep -Eq '"runtime"[[:space:]]*:[[:space:]]*"rust"'; then return 0; fi
+                data="$(curl --noproxy '*' --fail --silent --max-time 8 "http://127.0.0.1:$port$route")" || { sleep 2; continue; }
+                if ! jq -e '.runtime=="rust"' <<<"$data" >/dev/null; then sleep 2; continue; fi
+                case "$port" in
+                    8770|8771|8776)
+                        if timeout 80 "$release/bin/support_probe" "$port"; then return 0; fi;;
+                    8772)
+                        if jq -e '(.metrics.at|type=="number") and (.metrics.error==null) and (.risk.paper_lanes|type=="number") and .indicators.BTC.status=="shadow_ready" and .indicators.ETH.status=="shadow_ready"' <<<"$data" >/dev/null; then return 0; fi;;
+                    8773)
+                        if jq -e '.model=="observed_executable_l1" and .source_lanes==8 and (.errors|length==0) and .actual_exchange_fills==false and (.lanes|length==8)' <<<"$data" >/dev/null; then return 0; fi;;
+                    8765)
+                        if curl --noproxy '*' --fail --silent --max-time 15 http://127.0.0.1:8765/api/dashboard | jq -e '.runtime=="rust" and (.lanes|length==19) and (.lanes|all(.state!="journal_error" and .service_state!="unknown"))' >/dev/null; then return 0; fi;;
+                    *) return 1;;
+                esac
             elif [[ -n "$options_db" ]]; then
                 if "$journal" --options-health "$options_db" "$options_asset" "$started_epoch"; then return 0; fi
             fi
@@ -151,6 +173,7 @@ rollback_on_error() {
 trap rollback_on_error EXIT
 # Recheck owner and inventory immediately before touching the service.
 [[ "$(plan | sha256sum | cut -d' ' -f1)" == "$approval" ]]
+feed_flat
 changed=yes
 if [[ "$status" == active ]]; then ctl stop "$unit"; fi
 [[ "$(show ActiveState)" == inactive ]]
