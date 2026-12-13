@@ -1,0 +1,32 @@
+name: Approved primary public feed HTTP repair
+on:
+  push:
+    branches: [main]
+    paths: ['rust-engine/activation/primary-feed-repair.request']
+permissions:
+  contents: read
+concurrency:
+  group: delta-algo-demo-vps-migration
+  cancel-in-progress: false
+jobs:
+  repair:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 12
+    env:
+      HOST: ${{ secrets.TARGET_VPS_HOST }}
+      USERNAME: ${{ secrets.TARGET_VPS_USER }}
+      KEY: ${{ secrets.TARGET_VPS_SSH_KEY }}
+      KNOWN: ${{ secrets.TARGET_VPS_KNOWN_HOSTS }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify fallback and upgrade primary only
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          test "$(cat rust-engine/activation/primary-feed-repair.request)" = APPROVED_PRIMARY_HTTP_REPAIR
+          bash -n rust-engine/tools/upgrade_primary_feed.sh
+          d="$(mktemp -d)"
+          trap 'rm -rf -- "$d"' EXIT
+          printf '%s\n' "$KEY" > "$d/key"
+          printf '%s\n' "$KNOWN" > "$d/known"
+          ssh -i "$d/key" -o "UserKnownHostsFile=$d/known" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 "$USERNAME@$HOST" 'bash -s' < rust-engine/tools/upgrade_primary_feed.sh
