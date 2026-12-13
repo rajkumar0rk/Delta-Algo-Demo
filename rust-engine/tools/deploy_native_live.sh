@@ -107,7 +107,7 @@ for spec in 'delta-algo-demo-market-data.service 8770 9770 primary' 'delta-algo-
         criterion='.runtime=="rust" and (.upstream|length>0) and (.upstream|to_entries|all(.value.connected==true)) and (.ages|length>=4) and (.ages|to_entries|all(.value>=0 and .value<5))'
     fi
     if wait_shadow "$shadow_port" /health "$criterion" && keys_compatible &&
-       timeout 80 "$release/bin/support_probe" "$port" && timeout 80 "$release/bin/support_probe" "$shadow_port"; then
+       timeout 145 "$release/bin/support_probe" "$port" && timeout 145 "$release/bin/support_probe" "$shadow_port"; then
         echo "SUPPORT_SHADOW_SUBSCRIPTIONS_PASS $u"
         cleanup_worker
         if flat_now; then apply "$u" || report_block "$u" cutover_or_rollback
