@@ -16,7 +16,7 @@ flock -x 9
 tmp="$(mktemp -d "$root/.incoming-$sha-XXXXXXXX")"
 trap 'rm -rf -- "$tmp"; rm -f -- "$tmp.manifest"' EXIT
 mkdir -p "$tmp/bin" "$tmp/systemd-candidates"
-for name in delta-rust-engine journal_parity strategy_parity; do
+for name in delta-rust-engine journal_parity strategy_parity support_probe; do
     [[ -f "$bin/$name" && ! -L "$bin/$name" && -x "$bin/$name" ]]
     install -m 0755 "$bin/$name" "$tmp/bin/$name"
 done
