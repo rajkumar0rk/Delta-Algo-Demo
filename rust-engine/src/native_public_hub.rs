@@ -156,6 +156,7 @@ impl Hub{
         r.cache.insert(key,(Instant::now(),Arc::new(text.clone())));(200,text)
     }
 }
+fn consume_header(tcp:&mut TcpStream,peeked:&[u8])->R<()>{let end=peeked.windows(4).position(|x|x==b"\r\n\r\n").ok_or("http_header")?+4;let mut header=vec![0;end];tcp.read_exact(&mut header).map_err(|_|"http_header_read")?;Ok(())}
 fn response(tcp:&mut TcpStream,code:u16,body:&str)->R<()>{
     let extra=if code==429{"Retry-After: 1\r\n"}else{""};
     write!(tcp,"HTTP/1.1 {code} Response\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{body}",body.len()).map_err(|_|"http_write".into())
@@ -165,6 +166,9 @@ fn serve(mut tcp:TcpStream,hub:Arc<Hub>)->R<()>{
     let mut buf=[0u8;8192];let started=Instant::now();
     let first=loop{let n=tcp.peek(&mut buf).map_err(|_|"http_read")?;if n==0{return Ok(());}if let Some(i)=buf[..n].windows(4).position(|x|x==b"\r\n\r\n"){break std::str::from_utf8(&buf[..i]).map_err(|_|"http_header")?.lines().next().unwrap_or("").to_owned();}if n==buf.len()||started.elapsed()>Duration::from_secs(5){return Err("http_header_limit".into());}std::thread::sleep(Duration::from_millis(10));};
     let parts:Vec<_>=first.split_whitespace().collect();
+    // Closing with an unread request can reset TCP and truncate the JSON body.
+    // Websocket handshake must retain the bytes for tungstenite.
+    if parts.get(1)!=Some(&"/ws"){consume_header(&mut tcp,&buf)?;}
     if parts.len()!=3||parts[0]!="GET"||!matches!(parts[2],"HTTP/1.1"|"HTTP/1.0"){return response(&mut tcp,403,"{}");}
     if parts[1]=="/health"{let cache=hub.rest.lock().map_err(|_|"rest_lock")?.cache.len();let body=hub.feed.lock().map_err(|_|"feed_lock")?.status(cache,hub.budget.is_some(),hub.resilient).to_string();return response(&mut tcp,200,&body);}
     if parts[1]!="/ws"{let(code,body)=hub.get(parts[1]);return response(&mut tcp,code,&body);}
