@@ -61,6 +61,11 @@ fn main(){
             if a.next().as_deref()!=Some("--enable-demo-orders"){eprintln!("explicit Demo-only flag required");std::process::exit(2);}
             if let Err(e)=delta_rust_engine::lead_lag_native::run(&root){eprintln!("LEAD_NATIVE_RUNTIME_FAILED {e}");std::process::exit(1);}
         },
+        Some("lead-shadow-fill-audit")=>{
+            let mut a=std::env::args().skip(2);let root=std::path::PathBuf::from(a.next().expect("root"));let out=std::path::PathBuf::from(a.next().expect("scratch"));
+            if a.next().as_deref()!=Some("--read-only-exchange")||a.next().is_some(){std::process::exit(2);}
+            if let Err(e)=delta_rust_engine::lead_lag_native::shadow_fill_audit(&root,&out){eprintln!("LEAD_SHADOW_AUDIT_FAILED {e}");std::process::exit(1);}
+        },
         Some("lead-publish-fill-audit")=>{
             let mut a=std::env::args().skip(2);let root=std::path::PathBuf::from(a.next().expect("root"));
             if a.next().as_deref()!=Some("--read-only-exchange"){eprintln!("explicit read-only audit flag required");std::process::exit(2);}
