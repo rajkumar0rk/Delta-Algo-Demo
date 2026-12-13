@@ -11,7 +11,7 @@ concurrency:
 jobs:
   deploy:
     runs-on: ubuntu-22.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       HOST: ${{ secrets.TARGET_VPS_HOST }}
       USERNAME: ${{ secrets.TARGET_VPS_USER }}
@@ -23,7 +23,7 @@ jobs:
         working-directory: rust-engine
         run: |
           set -Eeuo pipefail
-          test "$(cat activation/native-live.request)" = "APPROVED_NATIVE_SUPPORT_ONLY"
+          test "$(cat activation/native-live.request)" = "APPROVED_NATIVE_SUPPORT_REVALIDATION"
           cargo test --all-targets
           cargo build --release --bins
           bash -n tools/deploy_native_live.sh
