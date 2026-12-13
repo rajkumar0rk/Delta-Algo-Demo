@@ -1,0 +1,1 @@
+fn main(){let args:Vec<_>=std::env::args().collect();let Some(port)=args.get(1).and_then(|s|s.parse::<u16>().ok())else{std::process::exit(2);};if args.len()!=2{std::process::exit(2);}if let Err(e)=delta_rust_engine::support_probe::run(port){eprintln!("PUBLIC_SUBSCRIPTION_FAILED {e}");std::process::exit(1);}}
