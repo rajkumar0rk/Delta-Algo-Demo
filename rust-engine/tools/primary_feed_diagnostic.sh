@@ -16,7 +16,7 @@ for pair in '8770 delta-algo-demo-market-data.service' '8771 delta-algo-demo-res
     exe="$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)"
     echo "FEED_OWNER port=$port state=$(ctl show "$u" -p ActiveState --value) mode=$mode exe=${exe##*/} restarts=$(ctl show "$u" -p NRestarts --value)"
     if [[ -x "$exe" && "$exe" == */delta-rust-engine ]]; then echo "FEED_BINARY port=$port sha256=$(sha256sum "$exe" | cut -d' ' -f1) release=$(basename "$(dirname "$(dirname "$exe")")")"; fi
-    ss -H -ltnp "sport = :$port" | awk -v p="$port" -v pid="$pid" '{printf "FEED_LISTENER port=%s address=%s own_pid=%s\n",p,$4,index($0,"pid="pid",")>0?"yes":"no"}'
+    ss -H -ltnp "sport = :$port" | awk -v p="$port" -v pid="$pid" '{printf "FEED_LISTENER port=%s address=%s own_pid=%s\n",p,$4,(index($0,"pid="pid",")>0?"yes":"no")}'
     for route in /health /healthz /api/health /v2/tickers/BTCUSD /v2/tickers/ETHUSD; do
         rc=0
         http="$(curl --noproxy '*' -s --connect-timeout 2 --max-time 15 -o "$scratch/body" -w '%{http_code} %{time_total}' "http://127.0.0.1:$port$route")" || rc=$?
