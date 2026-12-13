@@ -166,8 +166,9 @@ fn lane(api:&DemoReader,uid:&str,dir:&Path,asset:&str,p:Product,start:f64,cache:
     let size=s.size()?;let mut item=analyze(&fresh,&owned,&expected,unknown,size as f64,p.lot)?;
     timeline.reverse();item["status"]=json!("checked");item["position_contracts"]=json!(size);item["position_entry_price"]=json!(if size!=0{Some(n(&s.position["entry_price"])?)}else{None});item["open_orders"]=json!(s.orders.len());item["order_intents"]=json!(timeline.len());item["orders"]=json!(timeline);item["recovered_exit_fills"]=json!(recovered_count);Ok(item)
 }
-pub fn publish(root:&Path)->R<()>{
-    let dir=root.join("shared/lead-lag-subaccount1");let _lock=lock(&dir.join("audit.lock"))?;
+pub fn publish(root:&Path)->R<()>{let dir=root.join("shared/lead-lag-subaccount1");publish_to(root,&dir)}
+pub fn publish_to(root:&Path,output:&Path)->R<()>{
+    let dir=root.join("shared/lead-lag-subaccount1");let _lock=lock(&output.join("audit.lock"))?;
     let (api,uid)=identity(root)?;let products=products(&api)?;
     let cache_path=dir.join("audit-order-cache.json");let mut cache=private_cache(&cache_path,&uid)?;
     let home=std::env::var_os("HOME").ok_or("audit_home")?;let unit=std::path::PathBuf::from(home).join(".config/systemd/user/delta-algo-demo-lead-lag-subaccount1.service");
@@ -180,7 +181,7 @@ pub fn publish(root:&Path)->R<()>{
         let item=match lane(&api,&uid,&dir,asset,products[i],start,&mut candidate){Ok(v)=>{cache=candidate;v},Err(e)=>{failed=true;json!({"status":"unavailable","error_type":"RustAuditError","error_code":e.chars().filter(|c|c.is_ascii_alphanumeric()||"_:/.-".contains(*c)).take(150).collect::<String>()})}};
         report["lanes"][*asset]=item;
     }
-    atomic(&cache_path,&json!({"uid":uid,"orders":cache}))?;atomic(&dir.join("fill-audit.json"),&report)?;
+    atomic(&output.join("audit-order-cache.json"),&json!({"uid":uid,"orders":cache}))?;atomic(&output.join("fill-audit.json"),&report)?;
     println!("{}",json!({"event":"LEAD_LAG_FILL_AUDIT","identity_verified":true,"runtime":"rust","lanes":(["BTC","ETH"].map(|a|json!({"asset":a,"status":report["lanes"][a]["status"],"coverage_complete":report["lanes"][a]["coverage_complete"],"closed_trades":report["lanes"][a]["closed_trades"],"actual_fills_verified":report["lanes"][a]["actual_fills_verified"]}))),"orders_enabled":false}));
     if failed{Err("audit_incomplete".into())}else{Ok(())}
 }
