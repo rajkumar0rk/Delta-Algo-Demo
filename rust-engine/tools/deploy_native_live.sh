@@ -53,8 +53,8 @@ apply(){ local u="$1" plan approval
 # Compare existing live schema to candidate; a missing route/field is a blocker.
 keys_compatible(){ jq -e -s '(.[0] | keys) - (.[1] | keys) | length == 0' "$old_health" "$new_health" >/dev/null; }
 start_shadow(){ cleanup_worker; nice -n 15 "$bin" "$@" >"$tmp/shadow.log" 2>&1 & worker=$!; }
-wait_shadow(){ local port="$1" route="$2" test="$3" tries=0
-    while ((tries<30)); do
+wait_shadow(){ local port="$1" route="$2" test="$3" tries=0 max="${4:-30}"
+    while ((tries<max)); do
         kill -0 "$worker" 2>/dev/null || return 1
         if get "$port" "$route" > "$new_health" && jq -e "$test" "$new_health" >/dev/null 2>&1; then return 0; fi
         tries=$((tries+1)); sleep 2
@@ -83,20 +83,21 @@ u=delta-algo-demo-runtime-observer.service
 if [[ "$(show "$u" ActiveState)" == active && "$(show "$u" ExecStart)" == *python* ]]; then
     if get 8772 /health >"$old_health"; then
         start_shadow native-observer 9772 --read-only
-        if wait_shadow 9772 /health '.runtime=="rust" and (.metrics.at|type=="number") and (.metrics.error==null) and (.risk.paper_lanes|type=="number") and (.indicators.BTC.status=="shadow_ready") and (.indicators.ETH.status=="shadow_ready")' && keys_compatible; then
+        if wait_shadow 9772 /health '.runtime=="rust" and (.metrics.at|type=="number") and (.metrics.error==null) and (.risk.paper_lanes|type=="number") and (.indicators.BTC.status=="shadow_ready") and (.indicators.ETH.status=="shadow_ready")' 120 && keys_compatible; then
             cleanup_worker; apply "$u" || report_block "$u" cutover_or_rollback
         else cleanup_worker; report_block "$u" observer_shadow_contract; fi
     else report_block "$u" old_observer_unavailable; fi
 fi
 # A feed service outage can affect order protection. Never switch hubs with unresolved exposure.
-flat=no
-if timeout 80 "$bin" demo-read-preflight "$root" > "$tmp/preflight" 2>/dev/null; then
-    if jq -e -s 'map(select(type=="object"))|last|.subaccount1_verified==true and .subaccount2_verified==true and .subaccount1_nonzero_positions==0 and .subaccount1_open_orders==0' "$tmp/preflight" >/dev/null 2>&1; then flat=yes; fi
-fi
+flat_now(){
+    if timeout 80 "$bin" demo-read-preflight "$root" > "$tmp/preflight" 2>/dev/null; then
+        jq -e -s 'map(select(type=="object"))|last|.subaccount1_verified==true and .subaccount2_verified==true and .subaccount1_nonzero_positions==0 and .subaccount1_open_orders==0' "$tmp/preflight" >/dev/null 2>&1
+    else return 1; fi
+}
 for spec in 'delta-algo-demo-market-data.service 8770 9770 primary' 'delta-algo-demo-resilient-market-data.service 8771 9771 resilient' 'delta-algo-demo-shared-l2.service 8776 9776 l2'; do
     read -r u port shadow_port role <<<"$spec"
     [[ "$(show "$u" ActiveState)" == active && "$(show "$u" ExecStart)" == *python* ]] || continue
-    if [[ "$flat" != yes ]]; then report_block "$u" demo_exposure_not_verified_flat; continue; fi
+    if ! flat_now; then report_block "$u" demo_exposure_not_verified_flat; continue; fi
     if ! get "$port" /health > "$old_health"; then report_block "$u" old_health_unavailable; continue; fi
     if [[ "$role" == l2 ]]; then
         start_shadow native-l2-relay "$shadow_port" --public-only
@@ -105,22 +106,79 @@ for spec in 'delta-algo-demo-market-data.service 8770 9770 primary' 'delta-algo-
         start_shadow native-public-hub "$shadow_port" "$role" --public-only
         criterion='.runtime=="rust" and (.upstream|length>0) and (.upstream|to_entries|all(.value.connected==true)) and (.ages|length>=4) and (.ages|to_entries|all(.value>=0 and .value<5))'
     fi
-    if wait_shadow "$shadow_port" /health "$criterion" && keys_compatible; then
-        # Endpoint shape alone does not prove consumer subscription parity.
-        echo "SUPPORT_SHADOW_HEALTH_PASS $u"
-        report_block "$u" downstream_subscription_parity_required
-    else report_block "$u" public_shadow_contract; fi
-    cleanup_worker
+    if wait_shadow "$shadow_port" /health "$criterion" && keys_compatible &&
+       timeout 80 "$release/bin/support_probe" "$port" && timeout 80 "$release/bin/support_probe" "$shadow_port"; then
+        echo "SUPPORT_SHADOW_SUBSCRIPTIONS_PASS $u"
+        cleanup_worker
+        if flat_now; then apply "$u" || report_block "$u" cutover_or_rollback
+        else report_block "$u" demo_exposure_changed; fi
+    else cleanup_worker; report_block "$u" public_shadow_contract_or_subscriptions; fi
 done
-# Preserve current owners for stateful services until exact configuration and scratch
-# journal compatibility are independently demonstrated. No forced paper exits.
-for u in delta-algo-demo-paper-execution-ledger.service delta-algo-demo@ETH_options_1h.service delta-algo-demo@BTC_options_1h.service delta-lead-lag-subaccount1-fill-audit.service; do
+# Paper execution ledger: only isolated consistent copy can acquire the shadow writer lock.
+u=delta-algo-demo-paper-execution-ledger.service
+if [[ "$(show "$u" ActiveState)" == active && "$(show "$u" ExecStart)" == *python* ]]; then
+    original="$root/shared/paper-execution/state/execution.sqlite3"
+    mkdir "$tmp/ledger"
+    if get 8773 /health > "$old_health" && jq -e '.positions==0 and .actual_exchange_fills==false' "$old_health" >/dev/null &&
+       "$journal" --copy-snapshot "$original" "$tmp/ledger/execution.sqlite3"; then
+        start_shadow native-execution-ledger "$root/shared/state/demo" "$tmp/ledger/execution.sqlite3" 9773 8 800 --paper-only
+        if wait_shadow 9773 /health '.runtime=="rust" and .model=="observed_executable_l1" and .source_lanes==8 and (.errors|length==0) and .positions==0 and .actual_exchange_fills==false and (.lanes|length==8)' 60 &&
+           keys_compatible &&
+           jq -e -s 'def ids:[.lanes[].id]|sort; (.[0]|ids)==(.[1]|ids)' "$old_health" "$new_health" >/dev/null; then
+            cleanup_worker
+            if get 8773 /health | jq -e '.positions==0 and .actual_exchange_fills==false' >/dev/null; then apply "$u" || report_block "$u" cutover_or_rollback
+            else report_block "$u" ledger_position_changed; fi
+        else cleanup_worker; report_block "$u" ledger_shadow_contract; fi
+    else report_block "$u" ledger_flat_or_copy_unverified; fi
+fi
+# Options paper runtime: identical existing lane configuration, verified scratch journal,
+# no private credentials in the shadow environment and no forced close.
+for asset in ETH BTC; do
+    u="delta-algo-demo@${asset}_options_1h.service"
     [[ "$(show "$u" LoadState)" == loaded ]] || continue
-    if [[ "$(show "$u" ExecStart)" == *python* ]]; then
-        if [[ "$(show "$u" ActiveState)" == inactive && "$u" == *options_1h.service ]]; then echo "INACTIVE_PRESERVED $u"
-        else report_block "$u" stateful_shadow_or_scheduled_execution_not_verified; fi
-    fi
+    [[ "$(show "$u" ExecStart)" == *python* ]] || continue
+    if [[ "$(show "$u" ActiveState)" != active ]]; then echo "INACTIVE_PRESERVED $u"; continue; fi
+    db="$root/shared/state/demo/${asset}_options_1h/bot.sqlite3"
+    scratch="$tmp/options-$asset"; mkdir "$scratch"
+    if ! "$journal" --options-flat "$db" "$asset" || ! "$journal" --copy-snapshot "$db" "$scratch/bot.sqlite3"; then report_block "$u" options_not_flat_or_copy_failed; continue; fi
+    pid="$(show "$u" MainPID)"
+    [[ "$pid" =~ ^[1-9][0-9]*$ && -r "/proc/$pid/environ" ]] || { report_block "$u" options_config_unverified; continue; }
+    envs=()
+    while IFS= read -r -d '' item; do
+        key="${item%%=*}"; val="${item#*=}"
+        case "$key" in PORTFOLIO_BUDGET_USD|OPTION_PREMIUM_BUDGET_USD|MAX_MARK_STALENESS_SECONDS|OPTION_MIN_DTE_HOURS|OPTION_MAX_DTE_DAYS|OPTION_MAX_SPREAD_PCT|OPTION_TAKER_FEE_RATE|OPTION_PREMIUM_FEE_CAP_PCT|POLL_SECONDS|MAX_TRADES_PER_DAY|DAILY_LOSS_LIMIT_USD)
+            if [[ "$val" =~ ^[0-9]+([.][0-9]+)?$ ]]; then envs+=("$key=$val"); else report_block "$u" options_numeric_config_invalid; continue 2; fi;;
+        esac
+    done < "/proc/$pid/environ"
+    began="$(date +%s)"
+    cleanup_worker
+    env -i HOME="$HOME" PATH=/usr/bin:/bin MODE=demo MARKET=options ASSET="$asset" OPTIONS_TIMEFRAME=1h TRADING_ENABLED=false STATE_DIR="$scratch" "${envs[@]}" nice -n 15 "$bin" native-options-paper "$scratch" "$asset" 1h --paper-only >"$tmp/options.log" 2>&1 & worker=$!
+    ready=no
+    for ((i=0;i<60;i++)); do
+        kill -0 "$worker" 2>/dev/null || break
+        if "$journal" --options-health "$scratch/bot.sqlite3" "$asset" "$began" >/dev/null 2>&1; then ready=yes; break; fi
+        sleep 2
+    done
+    cleanup_worker
+    if [[ "$ready" == yes ]] && "$journal" --snapshot-audit "$scratch" && "$journal" --options-flat "$db" "$asset"; then apply "$u" || report_block "$u" cutover_or_rollback
+    else report_block "$u" options_shadow_or_flat_unverified; fi
 done
+# Authenticated read-only fill audit: same source journal and account, output isolated.
+u=delta-lead-lag-subaccount1-fill-audit.service
+if [[ "$(show "$u" LoadState)" == loaded && "$(show "$u" ExecStart)" == *python* ]]; then
+    audit_scratch="$(mktemp -d /tmp/native-fill-audit.XXXXXXXX)"
+    if timeout 150 "$bin" lead-shadow-fill-audit "$root" "$audit_scratch" --read-only-exchange &&
+       jq -e '.identity_verified==true and .runtime=="rust" and .lanes.BTC.status=="checked" and .lanes.ETH.status=="checked"' "$audit_scratch/fill-audit.json" >/dev/null; then
+        # Allow the active scheduled run to finish; do not stop an existing audit.
+        for ((i=0;i<30;i++)); do [[ "$(show "$u" ActiveState)" == inactive ]] && break; sleep 2; done
+        if [[ "$(show "$u" ActiveState)" == inactive ]]; then
+            if apply "$u"; then
+                if ctl start "$u"; then echo "FILL_AUDIT_NATIVE_EXECUTION_PASS"; else report_block "$u" native_scheduled_execution_failed; fi
+            else report_block "$u" cutover_denied; fi
+        else report_block "$u" scheduled_job_busy; fi
+    else report_block "$u" native_read_only_audit_unverified; fi
+    rm -rf -- "$audit_scratch"
+fi
 owners > "$tmp/after-owners"
 while read -r u state rt pid; do echo "AFTER_OWNER $u state=$state runtime=$rt"; done < "$tmp/after-owners"
 # Refuse to report completion when any application Python owner remains active.
