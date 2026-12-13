@@ -66,12 +66,12 @@ fn compare_connections(a:&Connection,b:&Connection)->R<(usize,usize)>{let sa=sch
 }
 // Pin a read transaction, copy it with the SQLite backup API, and compare
 // against that exact snapshot. No database bytes or paths are exported.
-fn snapshot(p:&Path)->R<(usize,usize)>{
+fn snapshot_to(p:&Path,output:Option<&Path>)->R<(usize,usize)>{
     let src=open_read(p)?;
     let pages:u64=err(src.query_row("PRAGMA page_count",[],|r|r.get(0)))?;
     let size:u64=err(src.query_row("PRAGMA page_size",[],|r|r.get(0)))?;
     if pages.saturating_mul(size)>128*1024*1024{return Err("snapshot_size_limit".into());}
-    let mut dst=err(Connection::open_in_memory())?;
+    let mut dst=match output{Some(path)=>{use std::os::unix::fs::OpenOptionsExt;std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(path).map_err(|_|"snapshot_destination_exists_or_unavailable")?;err(Connection::open(path))?},None=>err(Connection::open_in_memory())?};
     {
         let copy=err(rusqlite::backup::Backup::new(&src,&mut dst))?;
         let start=std::time::Instant::now();
@@ -85,6 +85,7 @@ fn snapshot(p:&Path)->R<(usize,usize)>{
     }
     integrity(&dst)?;compare_connections(&src,&dst)
 }
+fn snapshot(p:&Path)->R<(usize,usize)>{snapshot_to(p,None)}
 fn inventory(root:&Path,depth:usize,paths:&mut Vec<std::path::PathBuf>)->R<()>{
     if depth>16{return Err("inventory_depth_limit".into());}
     for e in std::fs::read_dir(root).map_err(|_|"inventory_read")?{
@@ -134,6 +135,7 @@ fn main(){let args:Vec<_>=std::env::args_os().skip(1).collect();
     let result=match args.first().and_then(|x|x.to_str()){
         Some("--offline-copies") if args.len()==3=>compare(Path::new(&args[1]),Path::new(&args[2])).map(|(t,r)|println!("SQLITE_LOGICAL_PARITY_PASS tables={t} rows={r}")),
         Some("--snapshot-audit") if args.len()==2=>audit(Path::new(&args[1])),
+        Some("--copy-snapshot") if args.len()==3=>snapshot_to(Path::new(&args[1]),Some(Path::new(&args[2]))).map(|(t,r)|println!("SQLITE_SCRATCH_COPY_PASS tables={t} rows={r}")),
         Some("--options-flat") if args.len()==3=>options_flat(Path::new(&args[1]),args[2].to_str().unwrap_or("")),
         Some("--options-health") if args.len()==4=>args[3].to_str().unwrap_or("").parse().map_err(|_|"invalid_start".to_owned()).and_then(|t|options_health(Path::new(&args[1]),args[2].to_str().unwrap_or(""),t)),
         Some("--collector-health") if args.len()==4=>args[2].to_str().unwrap_or("").parse::<u64>().map_err(|_|"invalid_pid".to_owned()).and_then(|pid|args[3].to_str().unwrap_or("").parse().map_err(|_|"invalid_start".to_owned()).and_then(|t|collector_health(Path::new(&args[1]),pid,t))),
@@ -146,7 +148,7 @@ fn main(){let args:Vec<_>=std::env::args_os().skip(1).collect();
     #[test]fn exact_typed_rows_and_read_only(){let root=std::env::temp_dir().join(format!("journal-parity-{}",uuid::Uuid::new_v4()));std::fs::create_dir(&root).unwrap();
         let a=root.join("a.sqlite3");let b=root.join("b.sqlite3");
         for (p,rows) in [(&a,"(1,'x',NULL),(2,x'78',1.25),(2,x'78',1.25)"),(&b,"(2,x'78',1.25),(1,'x',NULL),(2,x'78',1.25)")]{let db=Connection::open(p).unwrap();db.execute_batch(&format!("CREATE TABLE ledger(a,b,c); INSERT INTO ledger VALUES {rows};")).unwrap();}
-        assert_eq!(snapshot(&a).unwrap(),(1,3));let before=std::fs::read(&a).unwrap();assert_eq!(compare(&a,&b).unwrap(),(1,3));assert_eq!(std::fs::read(&a).unwrap(),before);assert!(compare(&a,&a).is_err());
+        assert_eq!(snapshot(&a).unwrap(),(1,3));let copy=root.join("copy.sqlite3");assert_eq!(snapshot_to(&a,Some(&copy)).unwrap(),(1,3));assert_eq!(compare(&a,&copy).unwrap(),(1,3));assert!(snapshot_to(&a,Some(&copy)).is_err());let before=std::fs::read(&a).unwrap();assert_eq!(compare(&a,&b).unwrap(),(1,3));assert_eq!(std::fs::read(&a).unwrap(),before);assert!(compare(&a,&a).is_err());
         let db=Connection::open(&b).unwrap();db.execute("UPDATE ledger SET b='x' WHERE a=2",[]).unwrap();drop(db);assert!(compare(&a,&b).is_err());
         std::fs::remove_dir_all(root).unwrap();}
 }
