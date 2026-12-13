@@ -23,7 +23,7 @@ jobs:
         working-directory: rust-engine
         run: |
           set -Eeuo pipefail
-          test "$(cat activation/native-live.request)" = "APPROVED_NATIVE_SUPPORT_REVALIDATION"
+          test "$(cat activation/native-live.request)" = "APPROVED_NATIVE_SUPPORT_FINAL_REPAIR"
           cargo test --all-targets
           cargo build --release --bins
           bash -n tools/deploy_native_live.sh
