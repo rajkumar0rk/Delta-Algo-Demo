@@ -59,7 +59,25 @@ Kind::Demo=>return Err("authenticated audit required".into())}
 if out.len()>LIMIT{return Err("trade history exceeds bound".into());}if out.iter().any(|v|dt(&v["closed_at_utc"]).is_none()){return Err("invalid trade timestamps".into());}out.sort_by_key(|v|dt(&v["closed_at_utc"]));Ok(out)}
 fn ist(v:&Value)->Option<String>{Some(dt(v)?.with_timezone(&FixedOffset::east_opt(19800)?).format("%Y-%m-%d").to_string())}
 fn performance(rows:&[Value],paper:bool)->R<Value>{let mut total=0.;let mut peak=0f64;let mut dd=0f64;let mut dd_pct=0f64;let mut wins=0;let mut losses=0;let mut pos=0.;let mut neg=0.;let mut points=Vec::new();let mut daily:BTreeMap<String,(f64,usize)>=BTreeMap::new();let mut monthly:BTreeMap<String,(f64,usize)>=BTreeMap::new();for v in rows{let p=num(&v["net_pnl_usd"]).ok_or("incomplete net P&L")?;let day=ist(&v["closed_at_utc"]).ok_or("invalid timestamp")?;total+=p;peak=peak.max(total);dd=dd.max(peak-total);dd_pct=dd_pct.max((peak-total)/(100.+peak)*100.);if p>0.{wins+=1;pos+=p;}if p<0.{losses+=1;neg+=p;}for b in [daily.entry(day.clone()).or_default(),monthly.entry(day[..7].to_string()).or_default()]{b.0+=p;b.1+=1;}points.push(json!({"at":v["closed_at_utc"],"day_ist":day,"cumulative_net":total,"drawdown_usd":peak-total,"net":p,"equity":paper.then_some(100.+total)}));}let n=rows.len();Ok(json!({"source":if paper{"paper_closed"}else{"exchange_instrument_estimate"},"attribution":if paper{"simulated_paper_only"}else{"verified_strategy_order_ids"},"funding_included":false,"basis":"Closed trade P&L; not current account equity","summary":{"trades":n,"wins":wins,"losses":losses,"net_pnl_usd":total,"win_rate_pct":(n>0).then(||wins as f64/n as f64*100.),"avg_win_usd":(wins>0).then(||pos/wins as f64),"avg_loss_usd":(losses>0).then(||neg/losses as f64),"profit_factor":(neg<0.).then(||pos/(-neg)),"max_closed_drawdown_usd":dd,"max_closed_drawdown_pct":paper.then_some(dd_pct)},"points":points,"daily":daily.into_iter().map(|(d,(p,n))|json!({"date_ist":d,"net_pnl_usd":p,"trades":n})).collect::<Vec<_>>(),"monthly":monthly.into_iter().map(|(d,(p,n))|json!({"month":d,"net_pnl_usd":p,"net":p,"trades":n})).collect::<Vec<_>>()}))}
-fn units()->BTreeMap<String,String>{let mut out=BTreeMap::new();if let Ok(p)=Command::new("timeout").args(["5","systemctl","--user","list-units","--all","--plain","--no-legend","--no-pager","delta-algo-demo*"]).stderr(Stdio::null()).output(){if p.status.success(){for line in String::from_utf8_lossy(&p.stdout).lines(){let f:Vec<_>=line.split_whitespace().collect();if f.len()>=4&&f[0].starts_with("delta-algo-demo"){out.insert(f[0].into(),f[2].into());}}}}out}
+fn unit_states(s:&str)->BTreeMap<String,String>{
+    let mut out=BTreeMap::new();
+    for block in s.split("\n\n"){
+        let f:BTreeMap<_,_>=block.lines().filter_map(|l|l.split_once('=')).collect();
+        if let (Some(id),Some(load),Some(state))=(f.get("Id"),f.get("LoadState"),f.get("ActiveState")){
+            if matches!(*load,"loaded"|"masked")&&matches!(*state,"active"|"inactive"|"activating"|"deactivating"|"failed"|"reloading"){out.insert((*id).into(),(*state).into());}
+        }
+    }
+    out
+}
+fn units()->BTreeMap<String,String>{
+    // list-units omits installed but unloaded inactive units (notably paused RSI).
+    // Explicitly query every known owner; missing units remain unknown.
+    let names:BTreeSet<_>=LANES.iter().map(|l|l.unit).chain(std::iter::once("delta-algo-demo-dashboard.service")).collect();
+    if let Ok(p)=Command::new("timeout").args(["5","systemctl","--user","show","--no-pager","-p","Id","-p","LoadState","-p","ActiveState"]).args(names).stderr(Stdio::null()).output(){
+        return unit_states(&String::from_utf8_lossy(&p.stdout));
+    }
+    BTreeMap::new()
+}
 fn audit(root:&Path,l:Lane,t:f64)->R<Value>{let v=read(&root.join("shared/lead-lag-subaccount1/fill-audit.json"))?;if v["schema"]!=1||v["mode"]!="demo"||v["identity_verified"]!=true||!fresh(&v["checked_at"],t,180.)||v["lanes"][l.asset]["status"]!="checked"{return Err("authenticated audit unavailable or stale".into());}Ok(v)}
 fn records(root:&Path,l:Lane,t:f64)->R<Vec<Value>>{if l.kind!=Kind::Demo{return trades(&db(&root_db(root,l))?,l);}let v=audit(root,l,t)?;let a=&v["lanes"][l.asset];if a["coverage_complete"]!=true{return Err("incomplete fill ownership".into());}let raw=a["round_trips"].as_array().ok_or("round trips unavailable")?;if raw.len()>LIMIT||a["closed_trades"].as_u64()!=Some(raw.len() as u64){return Err("incomplete history".into());}let mut rows:Vec<_>=raw.iter().map(trade).collect();if rows.iter().any(|v|dt(&v["closed_at_utc"]).is_none()){return Err("invalid timestamp".into());}rows.sort_by_key(|v|dt(&v["closed_at_utc"]));Ok(rows)}
 fn snapshot(root:&Path,l:Lane,service:&str,t:f64,http:&reqwest::blocking::Client)->R<Value>{
@@ -146,6 +164,7 @@ let file=match path{"/"=>Some(("dashboard_v2.html","text/html; charset=utf-8")),
 pub fn run(root:&Path,ui:&Path,port:u16)->R<()>{if ![8765,9765].contains(&port){return Err("dashboard port denied".into());}let listener=TcpListener::bind(("127.0.0.1",port)).map_err(|_|"dashboard bind")?;let http=reqwest::blocking::Client::builder().timeout(Duration::from_secs(1)).no_proxy().redirect(reqwest::redirect::Policy::none()).build().map_err(|_|"local client")?;for s in listener.incoming(){if let Ok(s)=s{serve(s,root,ui,&http);}}Ok(())}
 #[cfg(test)]mod tests{use super::*;
 #[test]fn performance_ist_drawdown_and_unknown(){let rows=vec![json!({"closed_at_utc":"2026-12-01T20:00:00Z","net_pnl_usd":10}),json!({"closed_at_utc":"2026-12-02T03:00:00Z","net_pnl_usd":-5})];let p=performance(&rows,true).unwrap();assert_eq!(p["summary"]["net_pnl_usd"],5.);assert_eq!(p["daily"].as_array().unwrap().len(),1);assert_eq!(p["daily"][0]["date_ist"],"2026-12-02");assert!(performance(&[json!({"closed_at_utc":"2026-12-01T20:00:00Z","net_pnl_usd":null})],true).is_err());}
+#[test]fn installed_inactive_units_not_unknown(){let v=unit_states("Id=paused.service\nLoadState=loaded\nActiveState=inactive\n\nId=active.service\nLoadState=loaded\nActiveState=active\n\nId=missing.service\nLoadState=not-found\nActiveState=inactive\n");assert_eq!(v.get("paused.service").map(String::as_str),Some("inactive"));assert_eq!(v.get("active.service").map(String::as_str),Some("active"));assert!(!v.contains_key("missing.service"));}
 #[test]fn fixed_inventory_and_secret_projection(){assert_eq!(LANES.iter().filter(|l|paper(**l)).count(),16);assert_eq!(LANES.iter().map(|l|l.id).collect::<BTreeSet<_>>().len(),19);let p=position(&json!({"side":1,"api_key":"secret","order_id":"private","entry":100}));assert_eq!(p["side"],"buy");assert!(p.get("api_key").is_none());assert!(p.get("order_id").is_none());}
 #[test]fn query_and_date_validation(){assert!(query("lane=a&lane=b").is_err());let mut r=vec![json!({"closed_at_utc":"2026-12-01T20:00:00Z","side":"buy","net_pnl_usd":1})];filters(&mut r,&query("start=2026-12-02&side=long&outcome=profit").unwrap()).unwrap();assert_eq!(r.len(),1);}
 
