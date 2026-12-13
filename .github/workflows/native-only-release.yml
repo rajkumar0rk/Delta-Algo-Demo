@@ -69,9 +69,10 @@ jobs:
           test -x "$root/$GITHUB_SHA/bin/delta-rust-engine"
           test -x "$root/$GITHUB_SHA/bin/journal_parity"
           test -x "$root/$GITHUB_SHA/bin/strategy_parity"
+          test -x "$root/$GITHUB_SHA/bin/support_probe"
           grep -Fq /native-support/bin/delta-rust-engine "$root/$GITHUB_SHA/systemd-candidates/manifest.json"
           mkdir "$RUNNER_TEMP/changed-binaries"
-          cp target/release/{delta-rust-engine,journal_parity,strategy_parity} "$RUNNER_TEMP/changed-binaries/"
+          cp target/release/{delta-rust-engine,journal_parity,strategy_parity,support_probe} "$RUNNER_TEMP/changed-binaries/"
           printf 'different' >> "$RUNNER_TEMP/changed-binaries/delta-rust-engine"
           if bash tools/native_release.sh "$RUNNER_TEMP/changed-binaries" "$root" "$GITHUB_SHA"; then
             echo "mutable release accepted" >&2
